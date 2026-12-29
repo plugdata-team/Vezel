@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.22)
+project(Vezel VERSION 0.1.0 LANGUAGES C CXX)
+
+# When you add this folder to your own project, add JUCE before it
+if(PROJECT_IS_TOP_LEVEL)
+    if(APPLE)
+        enable_language(OBJC OBJCXX)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "")
+    endif()
+    set(VEZEL_JUCE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../plugdata/Libraries/JUCE" CACHE PATH "Folder with JUCE")
+    add_subdirectory("${VEZEL_JUCE_PATH}" JUCE EXCLUDE_FROM_ALL)
+endif()
+
+juce_add_module(vezel)
+
+option(VEZEL_BUILD_EXAMPLE "Build the example app" ${PROJECT_IS_TOP_LEVEL})
+if(VEZEL_BUILD_EXAMPLE)
+    add_subdirectory(example)
+endif()
+
+option(VEZEL_BUILD_TESTS "Build the rendering tests" OFF)
+if(VEZEL_BUILD_TESTS)
+    enable_testing()
+    juce_add_console_app(VezelTests PRODUCT_NAME "Vezel Tests")
+    target_sources(VezelTests PRIVATE tests/RenderingTests.cpp)
+    target_compile_features(VezelTests PRIVATE cxx_std_20)
+    target_compile_definitions(VezelTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(VezelTests PRIVATE vezel juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+    add_test(NAME VezelTests COMMAND VezelTests)
+endif()

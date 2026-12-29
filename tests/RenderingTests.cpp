@@ -1,0 +1,212 @@
+#include <vezel/vezel.h>
+
+using namespace juce;
+JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wsign-conversion", "-Wfloat-equal")
+#if JUCE_CLANG
+JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wimplicit-int-float-conversion")
+#endif
+#include <vezel/source/VZGraphicsContext.h>
+#include <vezel/source/VZSoftwareRenderers.h>
+#if JUCE_CLANG
+JUCE_END_IGNORE_WARNINGS_GCC_LIKE
+#endif
+JUCE_END_IGNORE_WARNINGS_GCC_LIKE
+
+#include <iostream>
+#include <thread>
+
+namespace {
+int failures = 0;
+
+void expect(bool condition, char const* message)
+{
+    if (!condition) {
+        std::cerr << message << '\n';
+        ++failures;
+    }
+}
+
+// Exercise the real recorder and renderer without a GPU or a window.
+struct TestBackend final : VZBackend {
+    int created = 0, updated = 0, deleted = 0;
+    Uniforms uniforms {};
+
+    void createImage(int, Image::PixelFormat, int, int, int, void const*) override { ++created; }
+    void updateImage(int, int, int, int, int, int, void const*) override { ++updated; }
+    void deleteImage(int) override { ++deleted; }
+
+    bool createFramebuffer(int, int) override { return true; }
+    void readPixels(Rectangle<int>, uint32_t*) override { }
+    void present(int, int, float, Colour) override { }
+    void beginFrame(float, float, bool) override { }
+    void endFrame(std::span<Rectangle<int> const>) override { clearBatches(); }
+    void beginTimer() override { }
+    void endTimer() override { }
+    std::optional<double> getTimerResult() override { return {}; }
+
+    uint32_t addVertices(std::span<VZVertex const>) override { return 0; }
+    std::pair<Uniforms&, int> addUniforms(Batch&) override { return { uniforms, 0 }; }
+    void setScissor(Rectangle<int>) override { }
+    void prepareToDraw(Batch const&) override { }
+    void draw(Batch const&) override { }
+    void drawStencilFills(Batch const&) override { }
+};
+
+void testTextureCache()
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto& backend = static_cast<TestBackend&>(renderer->getBackend());
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+
+    constexpr int count = 300;
+    std::vector<Image> images;
+    for (int i = 0; i < count; ++i)
+        images.emplace_back(Image::ARGB, 4, 4, true, SoftwareImageType());
+
+    for (int frame = 0; frame < 3; ++frame) {
+        context.beginFrame(g, 1.0f);
+        for (auto const& image : images)
+            g.drawImageTransformed(image, {});
+        renderer->runTasks();
+    }
+    expect(backend.created == count && backend.deleted == 0, "Unchanged images were uploaded again");
+
+    images.front().setPixelAt(0, 0, Colours::red);
+    context.beginFrame(g, 1.0f);
+    g.drawImageTransformed(images.front(), {});
+    renderer->runTasks();
+    expect(backend.updated == 1, "A changed image wasn't updated");
+
+    context.beginFrame(g, 1.0f);
+    renderer->runTasks();
+    expect(backend.deleted == count - 1, "Unused textures weren't released");
+}
+
+void testRecordingReuse()
+{
+    VZGraphicsContext context(nullptr);
+    VZGraphics g(context);
+    for (int frame = 0; frame < 3; ++frame) {
+        context.beginFrame(g, 1.0f);
+        // Fill several blocks with header-only commands, then check state and layer replay.
+        for (int i = 0; i < 512; ++i) {
+            g.saveState();
+            g.restoreState();
+        }
+        g.setColour(Colours::red);
+        g.beginTransparencyLayer(0.5f);
+        g.setColour(Colours::blue);
+        g.fillRect(Rectangle<int>(1, 1));
+        g.endTransparencyLayer();
+        g.fillRect(Rectangle<int>(1, 0, 1, 1));
+
+        Image image(Image::ARGB, 2, 1, true, SoftwareImageType());
+        {
+            Graphics graphics(image);
+            VZFallbackRenderer(graphics).draw(g);
+        }
+        auto const pixel = image.getPixelAt(0, 0);
+        expect(pixel.getBlue() == 255 && std::abs(pixel.getAlpha() - 128) <= 1, "Incorrect layer opacity");
+        expect(image.getPixelAt(1, 0) == Colours::red, "Layer didn't restore the fill colour");
+    }
+}
+
+void testParallelText()
+{
+    VZTextOutlines cache;
+    cache.beginFrame();
+
+    // Tiles share some labels and encounter others in a different order.
+    Font const font(FontOptions(14.0f));
+    std::array<std::array<Path, 128>, 4> paths;
+    std::vector<std::thread> threads;
+    for (size_t tile = 0; tile < paths.size(); ++tile) {
+        threads.emplace_back([&, tile] {
+            auto& results = paths[tile];
+            for (size_t i = 0; i < results.size(); ++i) {
+                auto const index = tile % 2 == 0 ? i : results.size() - i - 1;
+                VZGraphics::Text const label { font, "osc~ " + String(static_cast<int>(index)), { 0, 0, 100, 20 }, Justification::centredLeft, false, {} };
+                results[index] = cache.get(label).path;
+            }
+        });
+    }
+    for (auto& thread : threads)
+        thread.join();
+
+    for (auto const& path : paths.front())
+        expect(!path.isEmpty(), "Missing text outline");
+    for (auto const& tile : paths)
+        expect(tile == paths.front(), "Tiles got different outlines for the same text");
+}
+
+void testTextAcrossTiles()
+{
+    VZGraphicsContext context(nullptr);
+    VZGraphics g(context);
+    context.beginFrame(g, 1.0f);
+    g.setFont(FontOptions(24.0f));
+    g.setColour(Colours::white);
+    // The text box starts on the second tile, but the tops of the letters are on the first.
+    g.drawText("ABC", { 0.0f, 32.0f, 96.0f, 2.0f }, Justification::centred);
+
+    VZTextOutlines cache;
+    cache.beginFrame();
+    auto const draw = [&](int tileHeight) {
+        Image image(Image::ARGB, 96, 64, true, SoftwareImageType());
+        for (int y = 0; y < image.getHeight(); y += tileHeight) {
+            Graphics graphics(image);
+            graphics.reduceClipRegion(0, y, image.getWidth(), tileHeight);
+            VZFallbackRenderer(graphics, &cache).draw(g);
+        }
+        return image;
+    };
+
+    auto const whole = draw(64);
+    auto const tiled = draw(32);
+    bool hasOverhang = false;
+    bool same = true;
+    for (int y = 0; y < whole.getHeight(); ++y) {
+        for (int x = 0; x < whole.getWidth(); ++x) {
+            auto const pixel = whole.getPixelAt(x, y);
+            if (y < 32 && !pixel.isTransparent())
+                hasOverhang = true;
+            if (pixel != tiled.getPixelAt(x, y))
+                same = false;
+        }
+    }
+    expect(hasOverhang && same, "A tile clipped part of a label");
+}
+
+void testImageClips()
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    context.beginFrame(g, 1.0f, { { 32, 32 } });
+    Graphics graphics(context);
+    {
+        Graphics::ScopedSaveState const state(graphics);
+        expect(!graphics.reduceClipRegion(Image(), {}), "An invalid mask must empty the clip");
+    }
+    {
+        Graphics::ScopedSaveState const state(graphics);
+        Image mask(Image::ARGB, 4, 4, true, SoftwareImageType());
+        expect(!graphics.reduceClipRegion(mask, AffineTransform::translation(50.0f, 50.0f)), "An offscreen mask must empty the clip");
+    }
+    renderer->runTasks();
+    expect(static_cast<TestBackend&>(renderer->getBackend()).created == 0, "An invisible mask was uploaded");
+    expect(!graphics.isClipEmpty(), "Restoring graphics state lost the original clip");
+}
+}
+
+int main()
+{
+    ScopedJuceInitialiser_GUI juce;
+    testRecordingReuse();
+    testTextureCache();
+    testImageClips();
+    testParallelText();
+    testTextAcrossTiles();
+    return failures == 0 ? 0 : 1;
+}
