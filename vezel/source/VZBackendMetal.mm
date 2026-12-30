@@ -5,21 +5,10 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#include "VZBackend.h"
-
 #include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <unordered_map>
-
-#import <Metal/Metal.h>
-#import <QuartzCore/CAMetalLayer.h>
-#import <objc/runtime.h>
-#if JUCE_MAC
-#    import <AppKit/AppKit.h>
-#else
-#    import <UIKit/UIKit.h>
-#endif
 
 // Keeps an object alive, because JUCE modules get compiled without automatic reference counting
 template<typename T>
@@ -94,7 +83,10 @@ public:
         layer.device = nil;
     }
 
-    bool isValid() const { return vertexFunction != nil; }
+    bool isValid() const
+    {
+        return vertexFunction != nil;
+    }
 
     void createImage(int const image, juce::Image::PixelFormat const format, int const width, int const height, int const flags, void const* data) override
     {
@@ -107,7 +99,10 @@ public:
             upload(texture->texture, MTLRegionMake2D(x, y, width, height), bytesPerRow, data, false);
     }
 
-    void deleteImage(int const image) override { textures.erase(image); }
+    void deleteImage(int const image) override
+    {
+        textures.erase(image);
+    }
 
     bool createFramebuffer(int const width, int const height) override
     {
@@ -218,7 +213,11 @@ public:
         frame = nullptr;
     }
 
-    void beginTimer() override { measureNextFrame = true; }
+    void beginTimer() override
+    {
+        measureNextFrame = true;
+    }
+
     void endTimer() override { }
 
     std::optional<double> getTimerResult() override
@@ -610,7 +609,10 @@ public:
     }
 
     // Normally the vblank wakes the render thread. Doing that for every mouse event fills up the queue of drawables, so dragging lags behind
-    void triggerRender() override { renderRequested = true; }
+    void triggerRender() override
+    {
+        renderRequested = true;
+    }
 
     float getScale() override
     {
@@ -707,7 +709,10 @@ private:
     }
 
     // The other version isn't called if only a parent changes, for example when a host scales the editor
-    void componentMovedOrResized(juce::Component&, bool, bool) override { componentMovedOrResized(true, true); }
+    void componentMovedOrResized(juce::Component&, bool, bool) override
+    {
+        componentMovedOrResized(true, true);
+    }
 
     void componentMovedOrResized(bool, bool) override
     {
@@ -730,7 +735,10 @@ private:
         componentVisibilityChanged();
     }
 
-    void componentVisibilityChanged() override { view.hidden = !component.isShowing(); }
+    void componentVisibilityChanged() override
+    {
+        view.hidden = !component.isShowing();
+    }
 
     juce::Component& component;
     Callbacks& callbacks;

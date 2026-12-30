@@ -1,20 +1,11 @@
-#include "vezel.h"
-
-#include <Foundation/Foundation.h>
-#include <CoreText/CoreText.h>
-
-JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wsign-conversion", "-Wfloat-conversion", "-Wfloat-equal", "-Wshadow", "-Wswitch-enum")
-#if JUCE_CLANG
-JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wimplicit-int-float-conversion", "-Wimplicit-float-conversion", "-Wnullable-to-nonnull-conversion", "-Wgnu-statement-expression", "-Wdeprecated-anon-enum-enum-conversion")
-#endif
-
-#if VEZEL_METAL
-#    include "source/VZBackendMetal.mm"
-#endif
+/*
+ // Copyright (c) 2026 Timothy Schoen
+ // For information on usage and redistribution, and for a DISCLAIMER OF ALL
+ // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
+ */
 
 // JUCE can't read the outlines of some system fonts, for example PingFang
-juce::Path getSystemOutline(juce::Typeface const& typeface, int const glyph);
-juce::Path getSystemOutline(juce::Typeface const& typeface, int const glyph)
+static juce::Path getSystemOutline(juce::Typeface const& typeface, int const glyph)
 {
     __block juce::Path outline;
     @autoreleasepool {

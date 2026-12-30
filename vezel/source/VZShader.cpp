@@ -4,10 +4,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#include "VZShader.h"
-#include "VZBackend.h"
-#include "VZShaders.h"
-
 VZShader::VZShader(String const& name, String const& metalSource, String const& openGLSource, Fallback fallbackFunction)
     : fallback(std::move(fallbackFunction))
 {

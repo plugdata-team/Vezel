@@ -1,20 +1,9 @@
-#include <vezel/vezel.h>
-
-using namespace juce;
-JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wsign-conversion", "-Wfloat-equal")
-#if JUCE_CLANG
-JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wimplicit-int-float-conversion")
-#endif
-#include <vezel/source/VZGraphicsContext.h>
-#include <vezel/source/VZPathEncoder.h>
-#include <vezel/source/VZSoftwareRenderers.h>
-#if JUCE_CLANG
-JUCE_END_IGNORE_WARNINGS_GCC_LIKE
-#endif
-JUCE_END_IGNORE_WARNINGS_GCC_LIKE
+#include <vezel/vezel.cpp>
 
 #include <iostream>
 #include <thread>
+
+using namespace juce;
 
 namespace {
 int failures = 0;
@@ -621,7 +610,11 @@ void testFonts()
 void testRenderToImage()
 {
     struct Content final : Component {
-        Content() { setSize(100, 80); }
+        Content()
+        {
+            setSize(100, 80);
+        }
+
         void paint(Graphics& g) override
         {
             g.setColour(Colours::red);

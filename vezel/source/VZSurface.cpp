@@ -4,10 +4,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#include "VZSurface.h"
-#include "VZGraphicsContext.h"
-#include "VZSoftwareRenderers.h"
-
 // Only plugdata's version of JUCE has this flag
 template<typename Peer>
 static bool skipsCoreGraphics(Peer const& peer)
@@ -110,7 +106,10 @@ struct VZSurface::Impl final : private VZBackendContext::Callbacks
         triggerAsyncUpdate();
     }
 
-    void invalidateAll() { invalidateArea(surface.getLocalBounds()); }
+    void invalidateAll()
+    {
+        invalidateArea(surface.getLocalBounds());
+    }
 
     Image renderToImage(Rectangle<int> logicalArea) const
     {
@@ -178,7 +177,10 @@ private:
         std::vector<Rectangle<int>> undrawnDamage; // the part that no earlier frame draws
         float scale;
 
-        bool isComplete() const { return damage.front() == bounds; }
+        bool isComplete() const
+        {
+            return damage.front() == bounds;
+        }
     };
 
     void addInvalidArea(Rectangle<int> const area)
@@ -272,7 +274,10 @@ private:
         }
     }
 
-    void handleAsyncUpdate() override { recordFrame(); }
+    void handleAsyncUpdate() override
+    {
+        recordFrame();
+    }
 
     bool isThreaded() const
     {
@@ -607,7 +612,6 @@ private:
             currentRenderer->draw(frame->graphics);
             currentRenderer->endFrame();
             recycle(std::move(frame));
-
             if (showFrameTimes) {
                 backend.endTimer();
                 frameTimeOverlay.addFrame(Time::getMillisecondCounterHiRes() - startTime);
@@ -869,18 +873,72 @@ char const* VZSurface::getRendererName(RendererType const type)
     }
 }
 
-void VZSurface::attachTo(Component& component) { impl->attachTo(component); }
-void VZSurface::detach() { impl->detach(); }
-void VZSurface::releaseContext() { impl->releaseContext(); }
-void VZSurface::setPreferredRenderer(RendererType const type) { impl->setPreferredRenderer(type); }
-VZSurface::RendererType VZSurface::getCurrentRenderer() const { return impl->getCurrentRenderer(); }
-bool VZSurface::usesJUCE() const { return impl->usesJUCE(); }
-void VZSurface::setVsyncEnabled(bool const shouldBeEnabled) { impl->setVsyncEnabled(shouldBeEnabled); }
-void VZSurface::setFrameTimeOverlayVisible(bool const shouldBeVisible) { impl->setFrameTimeOverlayVisible(shouldBeVisible); }
-void VZSurface::setBottomCornerRadius(float const radius) { impl->bottomCornerRadius.store(radius); }
-Image VZSurface::renderToImage(Rectangle<int> const logicalArea) { return impl->renderToImage(logicalArea); }
+void VZSurface::attachTo(Component& component)
+{
+    impl->attachTo(component);
+}
 
-void VZSurface::resized() { impl->resized(); }
-void VZSurface::parentSizeChanged() { impl->parentSizeChanged(); }
-void VZSurface::parentHierarchyChanged() { impl->invalidateAll(); }
-void VZSurface::lookAndFeelChanged() { impl->invalidateAll(); }
+void VZSurface::detach()
+{
+    impl->detach();
+}
+
+void VZSurface::releaseContext()
+{
+    impl->releaseContext();
+}
+
+void VZSurface::setPreferredRenderer(RendererType const type)
+{
+    impl->setPreferredRenderer(type);
+}
+
+VZSurface::RendererType VZSurface::getCurrentRenderer() const
+{
+    return impl->getCurrentRenderer();
+}
+
+bool VZSurface::usesJUCE() const
+{
+    return impl->usesJUCE();
+}
+
+void VZSurface::setVsyncEnabled(bool const shouldBeEnabled)
+{
+    impl->setVsyncEnabled(shouldBeEnabled);
+}
+
+void VZSurface::setFrameTimeOverlayVisible(bool const shouldBeVisible)
+{
+    impl->setFrameTimeOverlayVisible(shouldBeVisible);
+}
+
+void VZSurface::setBottomCornerRadius(float const radius)
+{
+    impl->bottomCornerRadius.store(radius);
+}
+
+Image VZSurface::renderToImage(Rectangle<int> const logicalArea)
+{
+    return impl->renderToImage(logicalArea);
+}
+
+void VZSurface::resized()
+{
+    impl->resized();
+}
+
+void VZSurface::parentSizeChanged()
+{
+    impl->parentSizeChanged();
+}
+
+void VZSurface::parentHierarchyChanged()
+{
+    impl->invalidateAll();
+}
+
+void VZSurface::lookAndFeelChanged()
+{
+    impl->invalidateAll();
+}

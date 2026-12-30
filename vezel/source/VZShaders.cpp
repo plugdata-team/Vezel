@@ -5,8 +5,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#pragma once
-
 // The shader that draws everything, for both Metal and OpenGL. It's written in GLSL, and Metal gets the types and functions that
 // have another name there. OpenGL compiles it once per stage, with VERTEX_SHADER or FRAGMENT_SHADER defined, and these options:
 // PATHS         if there are cells of paths, other shapes are faster without this

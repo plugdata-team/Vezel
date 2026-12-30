@@ -5,7 +5,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#include <juce_opengl/juce_opengl.h>
 using namespace juce::gl;
 
 #if (JUCE_LINUX || JUCE_BSD) && JUCE_MAJOR_VERSION >= 9
@@ -13,8 +12,6 @@ using namespace juce::gl;
 #    include <EGL/egl.h>
 #    include <EGL/eglext.h>
 #endif
-
-#include "VZBackend.h"
 
 #include <cstddef>
 #include <cstring>
@@ -150,7 +147,10 @@ public:
         glDeleteFramebuffers(1, &layerFramebuffer);
     }
 
-    bool isValid() const { return emptyTexture.texture != 0; }
+    bool isValid() const
+    {
+        return emptyTexture.texture != 0;
+    }
 
     void createImage(int const image, juce::Image::PixelFormat const format, int const width, int const height, int const flags, void const* data) override
     {
@@ -720,9 +720,15 @@ public:
         renderIfPossible();
     }
 
-    float getScale() override { return scale; }
+    float getScale() override
+    {
+        return scale;
+    }
 
-    void setVsyncEnabled(bool const shouldBeEnabled) override { swapInterval = shouldBeEnabled ? 1 : 0; }
+    void setVsyncEnabled(bool const shouldBeEnabled) override
+    {
+        swapInterval = shouldBeEnabled ? 1 : 0;
+    }
 
 private:
     void renderIfPossible()
@@ -773,7 +779,10 @@ private:
         callbacks.renderFrame(scale, true);
     }
 
-    void openGLContextClosing() override { callbacks.contextClosing(); }
+    void openGLContextClosing() override
+    {
+        callbacks.contextClosing();
+    }
 
     static bool isVersionSupported()
     {

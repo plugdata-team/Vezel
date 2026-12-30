@@ -4,10 +4,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#include "VZGraphics.h"
-#include "VZGraphicsContext.h"
-#include "VZSoftwareRenderers.h"
-
 // What makes two typefaces the same font. JUCE often makes a new one, for example every time that you look up an embedded font by its name
 struct FontIdentity {
     explicit FontIdentity(Typeface const& typeface)
@@ -119,15 +115,31 @@ std::vector<VZGraphics::Glyph> VZGraphics::GlyphRun::layout(FindGlyph const& fin
 }
 
 #if JUCE_MAC || JUCE_IOS
-Path getSystemOutline(Typeface const& typeface, int glyph); // in vezel_metal.mm
+static Path getSystemOutline(Typeface const& typeface, int glyph); // in VZSystemOutlines.mm
 #endif
 
 // EdgeTable::iterate() calls these
 struct EdgeTableFiller {
-    void setEdgeTableYPos(int const newY) { y = newY; }
-    void handleEdgeTablePixel(int const x, int const alpha) const { reinterpret_cast<PixelARGB*>(pixels.getPixelPointer(x, y))->blend(colour, static_cast<uint32>(alpha)); }
-    void handleEdgeTablePixelFull(int const x) const { handleEdgeTablePixel(x, 255); }
-    void handleEdgeTableLineFull(int const x, int const width) const { handleEdgeTableLine(x, width, 255); }
+    void setEdgeTableYPos(int const newY)
+    {
+        y = newY;
+    }
+
+    void handleEdgeTablePixel(int const x, int const alpha) const
+    {
+        reinterpret_cast<PixelARGB*>(pixels.getPixelPointer(x, y))->blend(colour, static_cast<uint32>(alpha));
+    }
+
+    void handleEdgeTablePixelFull(int const x) const
+    {
+        handleEdgeTablePixel(x, 255);
+    }
+
+    void handleEdgeTableLineFull(int const x, int const width) const
+    {
+        handleEdgeTableLine(x, width, 255);
+    }
+
     void handleEdgeTableLine(int const x, int const width, int const alpha) const
     {
         for (int i = 0; i < width; i++)
@@ -157,8 +169,15 @@ static void getOutline(Typeface const& typeface, int const glyph, Path& outline)
     outline.applyTransform(getEmTransform(typeface));
 }
 #else
-static std::vector<GlyphLayer> getLayers(Typeface const& typeface, int const glyph, AffineTransform const& transform) { return typeface.getLayersForGlyph(glyph, transform); }
-static void getOutline(Typeface const& typeface, int const glyph, Path& outline) { typeface.getOutlineForGlyph(glyph, outline); }
+static std::vector<GlyphLayer> getLayers(Typeface const& typeface, int const glyph, AffineTransform const& transform)
+{
+    return typeface.getLayersForGlyph(glyph, transform);
+}
+
+static void getOutline(Typeface const& typeface, int const glyph, Path& outline)
+{
+    typeface.getOutlineForGlyph(glyph, outline);
+}
 #endif
 
 VZGraphics::GlyphShape VZGraphics::getGlyphShape(Typeface const& typeface, int const glyph)
@@ -215,7 +234,10 @@ VZGraphics* VZGraphics::from(Graphics const& g)
     return graphicsContext ? &graphicsContext->getTarget() : nullptr;
 }
 
-float VZGraphics::getPhysicalPixelScaleFactor() const { return context.pixelScale; }
+float VZGraphics::getPhysicalPixelScaleFactor() const
+{
+    return context.pixelScale;
+}
 
 void VZGraphics::addToLayers(Rectangle<float> const& area, Rectangle<float> const& bounds)
 {
@@ -462,6 +484,60 @@ String VZGraphics::createSVG(Rectangle<int> const area, DrawFunction const& draw
     VZSVGRenderer renderer(area);
     renderer.draw(g);
     return renderer.toString();
+}
+
+VZComponentPainter::VZComponentPainter(Component& componentToDraw, Caching const cachingMode, DrawFunction draw)
+    : component(componentToDraw)
+    , caching(cachingMode)
+    , drawFunction(std::move(draw))
+{
+}
+
+void VZComponentPainter::paint(Graphics& g)
+{
+    // Snapshots of the component use another kind of context
+    auto* vz = VZGraphics::from(g);
+    if (!vz && !drawFunction) {
+        component.paintEntireComponent(g, false);
+        return;
+    }
+
+    auto const alpha = component.getAlpha();
+    if (alpha < 1.0f)
+        g.beginTransparencyLayer(alpha);
+
+    if (vz)
+        draw(*vz);
+    else
+        VZGraphics::draw(g, drawFunction);
+
+    if (alpha < 1.0f)
+        g.endTransparencyLayer();
+}
+
+bool VZComponentPainter::invalidate(Rectangle<int> const&)
+{
+    return invalidateAll();
+}
+
+bool VZComponentPainter::invalidateAll()
+{
+    releaseResources();
+    return true;
+}
+
+void VZComponentPainter::releaseResources()
+{
+    recording = nullptr;
+    recordedScale = 0.0f;
+}
+
+void VZComponentPainter::drawUncached(VZGraphics& g)
+{
+    if (drawFunction)
+        drawFunction(g);
+    else
+        g.drawComponent(component);
 }
 
 void VZComponentPainter::draw(VZGraphics& g)

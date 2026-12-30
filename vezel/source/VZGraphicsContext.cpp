@@ -4,10 +4,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#pragma once
-
-#include "VZRenderer.h"
-
 #include <bit>
 #include <unordered_map>
 

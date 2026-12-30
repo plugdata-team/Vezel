@@ -4,11 +4,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#pragma once
-
-#include "VZBackend.h"
-#include "VZGraphics.h"
-
 #include <mutex>
 #include <unordered_map>
 
@@ -78,7 +73,10 @@ private:
     };
 
     struct KeyHash {
-        size_t operator()(Key const& key) const { return std::hash<std::string>()(key.contents); }
+        size_t operator()(Key const& key) const
+        {
+            return std::hash<std::string>()(key.contents);
+        }
     };
 
     struct Entry {

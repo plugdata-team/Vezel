@@ -5,10 +5,6 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-#pragma once
-
-#include "VZShader.h"
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -89,14 +85,15 @@ struct VZPaint {
     juce::Colour innerColour;
     union {
         juce::Colour outerColour {};
-        juce::Colour outlineColour;
-        juce::Colour backgroundColour;
         uint32_t ramp;
     };
     juce::Colour majorDotColour;
     int image = 0;
 
-    static VZPaint colour(juce::Colour const c) { return { .type = VZPaintType::Colour, .innerColour = c }; }
+    static VZPaint colour(juce::Colour const c)
+    {
+        return { .type = VZPaintType::Colour, .innerColour = c };
+    }
 };
 
 namespace VZImageFlags {
@@ -253,7 +250,10 @@ public:
     virtual ~VZBackend() = default;
 
     // Gives an id for a new image, this is safe to call from any thread
-    int reserveImage() { return ++lastImage; }
+    int reserveImage()
+    {
+        return ++lastImage;
+    }
 
     // Only supports ARGB and SingleChannel. The rows of single-channel images need to be padded to 4 bytes
     virtual void createImage(int image, juce::Image::PixelFormat format, int width, int height, int flags, void const* data) = 0;
@@ -261,7 +261,10 @@ public:
     virtual void deleteImage(int image) = 0;
 
     // Larger ones have to be split up. This is safe to call from any thread
-    int getMaxImageSize() const { return maxImageSize; }
+    int getMaxImageSize() const
+    {
+        return maxImageSize;
+    }
 
     static int getBytesPerRow(juce::Image::PixelFormat const format, int const width)
     {
@@ -269,12 +272,19 @@ public:
     }
 
     // The size of the window at the start of a frame, or nothing if present() can choose it
-    virtual juce::Rectangle<int> getWindowBounds() const { return {}; }
+    virtual juce::Rectangle<int> getWindowBounds() const
+    {
+        return {};
+    }
 
     // Everything gets drawn to the framebuffer, which stays the same until the next frame. Only the GPU can use it. If this fails,
     // the old one is still there
     virtual bool createFramebuffer(int width, int height) = 0;
-    juce::Rectangle<int> getFramebufferBounds() const { return framebufferBounds; }
+
+    juce::Rectangle<int> getFramebufferBounds() const
+    {
+        return framebufferBounds;
+    }
 
     // Puts the framebuffer on the screen, or a plain colour if there isn't one yet. If the window's buffer still has an older
     // frame in it, this only copies what changed since then
@@ -580,8 +590,15 @@ protected:
         }
     }
 
-    float getPixelWidth() const { return viewSize[0] / static_cast<float>(framebufferBounds.getWidth()); }
-    float getPixelHeight() const { return viewSize[1] / static_cast<float>(framebufferBounds.getHeight()); }
+    float getPixelWidth() const
+    {
+        return viewSize[0] / static_cast<float>(framebufferBounds.getWidth());
+    }
+
+    float getPixelHeight() const
+    {
+        return viewSize[1] / static_cast<float>(framebufferBounds.getHeight());
+    }
 
     // Moves everything that is still there to a larger piece of memory
     void movePoints(VZPoint* const target, int const capacity)
@@ -763,7 +780,10 @@ private:
         return points + getIndex(address);
     }
 
-    size_t getCurrentPass() const { return layers.empty() ? 0 : layers.back().pass; }
+    size_t getCurrentPass() const
+    {
+        return layers.empty() ? 0 : layers.back().pass;
+    }
 
     void addCall(Call const& call, Batch newBatch)
     {

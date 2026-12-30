@@ -8,6 +8,7 @@
 
 #include "VZShader.h"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -686,63 +687,18 @@ public:
     };
 
     // Without a function, it paints the component as usual
-    explicit VZComponentPainter(juce::Component& componentToDraw, Caching const cachingMode, DrawFunction draw = nullptr)
-        : component(componentToDraw)
-        , caching(cachingMode)
-        , drawFunction(std::move(draw))
-    {
-    }
+    explicit VZComponentPainter(juce::Component& componentToDraw, Caching cachingMode, DrawFunction draw = nullptr);
 
     void draw(VZGraphics& g);
 
     // JUCE calls this instead of painting the component
-    void paint(juce::Graphics& g) override
-    {
-        // Snapshots of the component use another kind of context
-        auto* vz = VZGraphics::from(g);
-        if (!vz && !drawFunction) {
-            component.paintEntireComponent(g, false);
-            return;
-        }
-
-        auto const alpha = component.getAlpha();
-        if (alpha < 1.0f)
-            g.beginTransparencyLayer(alpha);
-
-        if (vz)
-            draw(*vz);
-        else
-            VZGraphics::draw(g, drawFunction);
-
-        if (alpha < 1.0f)
-            g.endTransparencyLayer();
-    }
-
-    bool invalidate(juce::Rectangle<int> const&) override
-    {
-        return invalidateAll();
-    }
-
-    bool invalidateAll() override
-    {
-        releaseResources();
-        return true;
-    }
-
-    void releaseResources() override
-    {
-        recording = nullptr;
-        recordedScale = 0.0f;
-    }
+    void paint(juce::Graphics& g) override;
+    bool invalidate(juce::Rectangle<int> const& area) override;
+    bool invalidateAll() override;
+    void releaseResources() override;
 
 private:
-    void drawUncached(VZGraphics& g)
-    {
-        if (drawFunction)
-            drawFunction(g);
-        else
-            g.drawComponent(component);
-    }
+    void drawUncached(VZGraphics& g);
 
     juce::Component& component;
     Caching const caching;
