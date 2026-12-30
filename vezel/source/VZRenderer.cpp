@@ -2464,65 +2464,87 @@ void VZRenderer::draw(VZGraphics const& graphics)
     graphics.replay(*impl);
 }
 
-// Copies the pixels without any space between the rows, except that rows of alpha images are padded to 4 bytes
-static std::vector<juce::uint8> getPackedPixels(juce::Image const& image, juce::Rectangle<int> const area)
-{
-    juce::Image::BitmapData const source(image, area, juce::Image::BitmapData::readOnly);
-    auto const bytesPerRow = VZBackend::getBytesPerRow(image.getFormat(), area.getWidth());
-
-    std::vector<juce::uint8> pixels(static_cast<size_t>(bytesPerRow) * area.getHeight());
-    for (int y = 0; y < area.getHeight(); y++)
-        std::memcpy(pixels.data() + static_cast<size_t>(y) * bytesPerRow, source.getLinePointer(y), static_cast<size_t>(area.getWidth()) * source.pixelStride);
-    return pixels;
-}
-
-static juce::Image withSupportedFormat(juce::Image const& image)
-{
-    return image.isRGB() ? image.convertedToFormat(juce::Image::ARGB) : image;
-}
-
-VZTexture::VZTexture(std::shared_ptr<VZRenderer> const& targetRenderer, juce::Image const& source, int const flags)
+VZTexture::VZTexture(std::shared_ptr<VZRenderer> const& targetRenderer, juce::Image const& image, int const flags, bool const shouldCopy)
     : renderer(targetRenderer)
-    , bounds(source.getBounds())
-    , alphaOnly(source.isSingleChannel())
+    , bounds(image.getBounds())
+    , alphaOnly(image.isSingleChannel())
 {
-    if (!targetRenderer) {
-        image = source;
-        return;
+    if (targetRenderer) {
+        auto& backend = targetRenderer->getBackend();
+        auto const maxSize = backend.getMaxImageSize();
+        for (int y = 0; y < bounds.getHeight(); y += maxSize)
+            for (int x = 0; x < bounds.getWidth(); x += maxSize)
+                tiles.push_back({ backend.reserveImage(), juce::Rectangle<int>(x, y, maxSize, maxSize).getIntersection(bounds) });
     }
-
-    auto const maxTextureSize = targetRenderer->getBackend().getMaxImageSize();
-    auto const pixelImage = withSupportedFormat(source);
-    for (int y = 0; y < bounds.getHeight(); y += maxTextureSize) {
-        for (int x = 0; x < bounds.getWidth(); x += maxTextureSize) {
-            auto const area = juce::Rectangle<int>(x, y, maxTextureSize, maxTextureSize).getIntersection(bounds);
-            auto const id = targetRenderer->getBackend().reserveImage();
-            targetRenderer->addTask([=, format = pixelImage.getFormat(), pixels = getPackedPixels(pixelImage, area)](VZBackend& backend) {
-                backend.createImage(id, format, area.getWidth(), area.getHeight(), flags, pixels.data());
-            });
-            tiles.push_back({ id, area });
-        }
-    }
+    setImage(image, shouldCopy, flags);
 }
 
 VZTexture::~VZTexture()
 {
+    {
+        std::lock_guard const guard(pixels->lock);
+        pixels->image = {};
+    }
     if (auto const target = renderer.lock())
         for (auto const& tile : tiles)
             target->addTask([id = tile.image](VZBackend& backend) { backend.deleteImage(id); });
 }
 
-void VZTexture::update(juce::Image const& source)
+void VZTexture::update(juce::Image const& image, bool const shouldCopy)
 {
-    jassert(source.getBounds() == bounds && source.isSingleChannel() == alphaOnly);
+    jassert(image.getBounds() == bounds && image.isSingleChannel() == alphaOnly);
+    setImage(image, shouldCopy, {});
+}
 
-    if (auto const target = renderer.lock()) {
-        auto const pixelImage = withSupportedFormat(source);
-        for (auto const& [id, area] : tiles) {
-            auto const width = area.getWidth(), height = area.getHeight(), bytesPerRow = VZBackend::getBytesPerRow(pixelImage.getFormat(), width);
-            target->addTask([=, pixels = getPackedPixels(pixelImage, area)](VZBackend& backend) { backend.updateImage(id, 0, 0, width, height, bytesPerRow, pixels.data()); });
-        }
-    } else {
-        image = source;
+void VZTexture::detach()
+{
+    std::lock_guard const guard(pixels->lock);
+    if (!pixels->isNeeded) {
+        pixels->image = {};
+    } else if (!pixels->isCopy) {
+        pixels->image = pixels->image.createCopy();
+        pixels->isCopy = true;
     }
+}
+
+// Only software images work on every thread
+static juce::Image getSoftwareCopy(juce::Image const& image)
+{
+    auto const softwareImage = juce::SoftwareImageType().convert(image);
+    return softwareImage == image ? image.createCopy() : softwareImage;
+}
+
+void VZTexture::setImage(juce::Image const& image, bool const shouldCopy, std::optional<int> const newFlags)
+{
+    auto const target = renderer.lock();
+    auto newImage = shouldCopy ? getSoftwareCopy(image) : image;
+    if (target && image.isRGB())
+        newImage = newImage.convertedToFormat(juce::Image::ARGB);
+
+    // If the previous image is still waiting, this one takes its place
+    std::lock_guard const guard(pixels->lock);
+    auto const isWaiting = pixels->isNeeded.exchange(true);
+    pixels->image = newImage;
+    pixels->isCopy = shouldCopy;
+    if (isWaiting || !target)
+        return;
+
+    target->addTask([pixels = pixels, tiles = tiles, newFlags](VZBackend& backend) {
+        std::lock_guard const uploadGuard(pixels->lock);
+        if (pixels->image.isNull()) // the texture is already deleted
+            return;
+
+        for (auto const& [id, area] : tiles) {
+            auto const width = area.getWidth(), height = area.getHeight();
+            juce::Image::BitmapData const data(pixels->image, area, juce::Image::BitmapData::readOnly);
+            auto const canCreateWithPixels = data.lineStride == VZBackend::getBytesPerRow(data.pixelFormat, width);
+            if (newFlags)
+                backend.createImage(id, data.pixelFormat, width, height, *newFlags, canCreateWithPixels ? data.data : nullptr);
+            if (!newFlags || !canCreateWithPixels)
+                backend.updateImage(id, 0, 0, width, height, data.lineStride, data.data);
+        }
+        if (pixels->isCopy)
+            pixels->image = {};
+        pixels->isNeeded = false;
+    });
 }

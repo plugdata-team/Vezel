@@ -11,6 +11,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -30,11 +31,20 @@ public:
         juce::Rectangle<int> bounds;
     };
 
-    VZTexture(std::shared_ptr<VZRenderer> const& renderer, juce::Image const& image, int flags);
+    // Without a copy, the renderer reads from the image itself later. Then you have to call detach()
+    VZTexture(std::shared_ptr<VZRenderer> const& renderer, juce::Image const& image, int flags, bool shouldCopy = true);
     ~VZTexture();
 
     // Replaces the pixels, with an image of the same size and format
-    void update(juce::Image const& image);
+    void update(juce::Image const& image, bool shouldCopy = true);
+
+    // Lets go of the image, with a copy if it's still necessary. Do that on the message thread before the image changes, and after needsImage() is false
+    void detach();
+
+    bool needsImage() const
+    {
+        return pixels->isNeeded;
+    }
 
     // Textures are lost when their renderer gets deleted, for example when the window closes
     bool belongsTo(std::shared_ptr<VZRenderer> const& other) const
@@ -58,18 +68,28 @@ public:
         return bounds;
     }
 
-    // These are only for when there is no renderer
+    // Only for when there is no renderer
     juce::Image const& getImage() const
     {
-        return image;
+        return pixels->image;
     }
 
 private:
+    // The render thread uses this as well
+    struct Pixels {
+        std::mutex lock;
+        juce::Image image;
+        bool isCopy = false;
+        std::atomic<bool> isNeeded = false; // until they're on the GPU
+    };
+
+    void setImage(juce::Image const& image, bool shouldCopy, std::optional<int> newFlags);
+
     std::weak_ptr<VZRenderer> const renderer;
     juce::Rectangle<int> const bounds;
     bool const alphaOnly;
     std::vector<Tile> tiles;
-    juce::Image image;
+    std::shared_ptr<Pixels> const pixels = std::make_shared<Pixels>();
 
     JUCE_DECLARE_NON_COPYABLE(VZTexture)
 };

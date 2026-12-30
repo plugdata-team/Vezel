@@ -1,6 +1,7 @@
 #include <vezel/vezel.cpp>
 
 #include <iostream>
+#include <map>
 #include <thread>
 
 using namespace juce;
@@ -22,6 +23,8 @@ struct TestBackend final : VZBackend {
     int combinedLines = 0; // batches that keep the strongest colour of every pixel
     int layerPixels = 0; // in the textures of layers
     int solidBatches = 0; // that don't need blending
+    PixelARGB firstPixel; // of the last image
+    std::map<int, PixelARGB> firstPixels; // of every image
     std::vector<Rectangle<int>> scissors;
     Uniforms uniforms {};
     int numUploaded = 0; // points, in the last frame
@@ -29,8 +32,22 @@ struct TestBackend final : VZBackend {
 
     using VZBackend::limitPointCapacity;
 
-    void createImage(int, Image::PixelFormat, int, int, int, void const*) override { ++created; }
-    void updateImage(int, int, int, int, int, int, void const*) override { ++updated; }
+    void createImage(int id, Image::PixelFormat, int, int, int, void const* data) override
+    {
+        ++created;
+        if (data)
+            setFirstPixel(id, data);
+    }
+    void updateImage(int id, int, int, int, int, int, void const* data) override
+    {
+        ++updated;
+        setFirstPixel(id, data);
+    }
+    void setFirstPixel(int id, void const* data)
+    {
+        std::memcpy(&firstPixel, data, sizeof(firstPixel));
+        firstPixels[id] = firstPixel;
+    }
     void deleteImage(int) override { ++deleted; }
 
     bool createFramebuffer(int width, int height) override
@@ -158,6 +175,59 @@ void testTextureCache()
     context.beginFrame(g, 1.0f);
     renderer->runTasks();
     expect(backend.deleted == count - 1, "Unused textures weren't released");
+}
+
+void testImageUploads()
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto& backend = static_cast<TestBackend&>(renderer->getBackend());
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    auto const drawImage = [&](Image const& image) {
+        context.beginFrame(g, 1.0f);
+        g.drawImageTransformed(image, {});
+    };
+    auto const getColour = [&] {
+        renderer->runTasks();
+        return Colour(backend.firstPixel);
+    };
+
+    Image image(Image::ARGB, 300, 300, true, SoftwareImageType());
+    image.clear(image.getBounds(), Colours::red);
+    drawImage(image);
+    image.clear(image.getBounds(), Colours::blue);
+    expect(getColour() == Colours::red, "An image changed after it was drawn");
+    drawImage(image);
+    expect(getColour() == Colours::blue, "A changed image has its old pixels");
+
+    drawImage(image.getClippedImage({ 0, 0, 280, 280 }));
+    image.clear(image.getBounds(), Colours::lime);
+    expect(getColour() == Colours::blue, "A part of an image changed after it was drawn");
+
+    drawImage(image.createCopy());
+    expect(getColour() == Colours::lime, "A deleted image wasn't drawn");
+
+    drawImage(image);
+    renderer->runTasks();
+    context.beginFrame(g, 1.0f);
+    expect(image.getReferenceCount() == 1, "An image is still in use after its upload");
+
+    // The renderer reads it on another thread, every image has to arrive with a single colour
+    std::atomic<bool> isDone = false;
+    std::thread thread([&] {
+        while (!isDone)
+            renderer->runTasks();
+    });
+    for (int i = 0; i < 500; ++i) {
+        image.clear(image.getBounds(), Colour(static_cast<uint8>(i), 0, 0));
+        drawImage(image);
+        if (i % 3 == 0)
+            drawImage(image.createCopy());
+    }
+    isDone = true;
+    thread.join();
+    renderer->runTasks();
+    expect(Colour(backend.firstPixels.begin()->second) == Colour(static_cast<uint8>(499), 0, 0), "The last change of an image got lost");
 }
 
 void testTransparentLines()
@@ -879,6 +949,7 @@ int main()
     ScopedJuceInitialiser_GUI juce;
     testRecordingReuse();
     testTextureCache();
+    testImageUploads();
     testTransparentLines();
     testImageClips();
     testParallelText();

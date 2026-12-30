@@ -22,15 +22,24 @@ public:
     {
         for (auto const& [pixelData, texture] : textures)
             pixelData->listeners.remove(this);
+        for (auto const& texture : uploads)
+            texture->detach();
     }
 
     // Clears the target, and draws to it after this. If you know which areas are visible, that saves drawing the rest
     void beginFrame(VZGraphics& target, float const newPixelScale, std::vector<Rectangle<int>> visibleAreas = {})
     {
+        std::erase_if(uploads, [](auto const& texture) {
+            if (texture->needsImage() && texture.use_count() > 1)
+                return false;
+            texture->detach();
+            return true;
+        });
+
         // Keep the previous frame's textures. Sweeping on each lookup would evict them before they can be reused.
         if (textures.size() >= maxTextures)
             std::erase_if(textures, [this](auto const& item) {
-                if (item.second.lastFrame == frame)
+                if (item.second.lastFrame == frame || (renderer && item.second.texture->needsImage()))
                     return false;
                 item.first->listeners.remove(this);
                 return true;
@@ -354,10 +363,10 @@ private:
         if (it == textures.end())
             return;
 
-        // Without a renderer, the texture shares its pixels with the image. This gets called before they change
+        // The texture can share its pixels with the image. This gets called before they change
         auto& cached = it->second;
-        if (!renderer && !copyImages && !cached.isOutdated && cached.lastFrame == frame)
-            cached.texture->update(cached.texture->getImage().createCopy());
+        if (renderer || (!copyImages && cached.lastFrame == frame))
+            cached.texture->detach();
         cached.isOutdated = true;
     }
 
@@ -426,10 +435,16 @@ private:
         if (needsNewTexture || cached.isOutdated) {
             auto const source = alphaOnly && !image.isSingleChannel() ? image.convertedToFormat(Image::SingleChannel) : image;
             auto const isUsed = cached.lastFrame == frame; // by an earlier command, which needs the old pixels
-            if (needsNewTexture || copyImages || isUsed)
-                cached.texture = std::make_shared<VZTexture>(renderer, copyImages ? getSoftwareCopy(source) : source, flags);
-            else
-                cached.texture->update(source);
+            auto const shouldCopy = renderer ? !canUploadLater(source) : copyImages;
+            if (needsNewTexture || copyImages || isUsed) {
+                if (renderer && cached.texture)
+                    cached.texture->detach();
+                cached.texture = std::make_shared<VZTexture>(renderer, source, flags, shouldCopy);
+            } else {
+                cached.texture->update(source, shouldCopy);
+            }
+            if (renderer && !shouldCopy)
+                uploads.push_back(cached.texture);
         }
 
         if (cached.isOutdated)
@@ -440,11 +455,16 @@ private:
         return cached.texture;
     }
 
-    // Only software images work on every thread
-    static Image getSoftwareCopy(Image const& image)
+    // Not for small images, because those need to be deleted quickly to find them back in deletedImages. And not for a part of another
+    // image, because nothing tells us when that changes
+    static bool canUploadLater(Image const& image)
     {
-        auto const softwareImage = SoftwareImageType().convert(image);
-        return softwareImage == image ? image.createCopy() : softwareImage;
+        auto const pixels = image.getPixelData();
+#if JUCE_WINDOWS
+        if (pixels->createType()->getTypeID() != SoftwareImageType().getTypeID())
+            return false;
+#endif
+        return image.getWidth() * image.getHeight() > maxDeletedImageSize && pixels->getSharedCount() == pixels->getReferenceCount();
     }
 
     static constexpr size_t maxTextures = 256, maxDeletedImages = 64;
@@ -460,6 +480,7 @@ private:
 
     std::unordered_map<ImagePixelData*, CachedTexture> textures;
     std::unordered_map<uint64_t, CachedTexture> deletedImages; // by the hash of their pixels
+    std::vector<std::shared_ptr<VZTexture>> uploads; // that read from the image itself, until the next frame after they're done
 
     // VZGraphics uses this, so it doesn't need to allocate one every time
     Font const defaultFont { FontOptions() };

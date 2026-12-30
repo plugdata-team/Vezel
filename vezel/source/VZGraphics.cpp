@@ -461,7 +461,7 @@ bool VZGraphics::drawTexture(VZTexture::Ptr& texture, Point<float> const positio
 {
     if (!texture || !texture->belongsTo(context.renderer)) {
         auto const image = loadImage();
-        texture = image.isValid() ? std::make_shared<VZTexture>(context.renderer, image, VZImageFlags::GenerateMipmaps) : nullptr;
+        texture = image.isValid() ? std::make_shared<VZTexture>(context.renderer, image, VZImageFlags::GenerateMipmaps, context.renderer != nullptr) : nullptr;
     }
     if (texture) {
         ScopedSaveState const savedState(*this);
