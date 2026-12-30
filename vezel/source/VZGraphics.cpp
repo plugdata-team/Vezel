@@ -82,6 +82,14 @@ float VZGraphics::getPhysicalPixelScaleFactor() const
     return context.pixelScale;
 }
 
+void VZGraphics::addBounds(VZRectangle<float> const& area, VZRectangle<float> const& bounds)
+{
+    if (!layers.empty())
+        addToLayers(area, bounds);
+    if (canMove)
+        add(DrawCall::Bounds, bounds); // we don't know yet which part will be visible
+}
+
 void VZGraphics::addToLayers(VZRectangle<float> const& area, VZRectangle<float> const& bounds)
 {
     auto const getVisible = [&](VZRectangle<float> const& r) {
@@ -262,7 +270,7 @@ void VZGraphics::strokeWithShader(VZShader const& shader, std::shared_ptr<VZPath
 {
     auto const area = path->getBounds().expanded(thickness * 0.5f);
     if (context.supports(shader.index))
-        addDraw(area, DrawCall::StrokeWithShader, static_cast<size_t>(shader.index), std::move(path), thickness, parameters);
+        addDraw(area.expanded(thickness * 1.5f), DrawCall::StrokeWithShader, static_cast<size_t>(shader.index), std::move(path), thickness, parameters); // sharp corners stick out
     else
         drawFallback(shader, { .area = area, .path = std::move(path), .thickness = thickness }, parameters);
 }
@@ -288,9 +296,9 @@ void VZGraphics::drawText(VZString const& text, VZRectangle<float> const area, V
         return;
     }
 
-    if (!layers.empty()) {
+    if (!layers.empty() || canMove) {
         auto const line = justification.appliedToRectangle(area.withHeight(font.getHeight()), area);
-        addToLayers(line, line.expanded(font.getHeight()));
+        addBounds(line, line.expanded(font.getHeight()));
     }
     add(DrawCall::DrawString, Text { font, text, area, justification, useEllipsis, {} });
 }
@@ -301,19 +309,20 @@ void VZGraphics::drawGlyphs(std::span<uint16_t const> const glyphs, std::span<VZ
         return;
 
     auto const& font = state().font;
-    if (!layers.empty()) {
+    if (!layers.empty() || canMove) {
         // The position is on the left of the baseline
         auto const height = font.getHeight(), width = height * std::max(1.0f, font.getHorizontalScale());
         auto const points = VZRectangle<float>::findAreaContainingPoints(positions.data(), static_cast<int>(positions.size()));
         auto const line = points.withTrimmedRight(-width).withTrimmedTop(-font.getAscent()).withTrimmedBottom(-font.getDescent());
-        addToLayers(line.transformedBy(transform), line.expanded(width, height).transformedBy(transform));
+        addBounds(line.transformedBy(transform), line.expanded(width, height).transformedBy(transform));
     }
     add(DrawCall::DrawGlyphRun, GlyphRun { font, copy(glyphs), copy(positions), {} }, transform);
 }
 
 void VZGraphics::drawImageTransformed(VZImage const& image, VZTransform const& transform, bool const fillAlphaChannelWithCurrentBrush)
 {
-    if (!image.isValid())
+    // Checks this first, because a new texture gets uploaded even if nothing draws it
+    if (!image.isValid() || !isVisible(image.getBounds().toFloat().transformedBy(transform)))
         return;
 
     // Making an image smaller only looks good with mipmaps, the other qualities don't need another texture

@@ -902,6 +902,32 @@ struct CachedPanels final : Component {
     OwnedArray<CachedPanel> panels;
 };
 
+// One large component, so JUCE can't skip a part of it
+struct CachedCanvas final : Component {
+    CachedCanvas()
+    {
+        setSize(Benchmarks::width, Benchmarks::height);
+        setCachedComponentImage(new VZComponentPainter(*this, VZComponentPainter::CacheUntilRepaint));
+    }
+
+    void paint(Graphics& g) override
+    {
+        g.fillAll(Colour(0xff30333a));
+        g.setFont(font);
+        forGrid(1500, 28.0f, 30.0f, [&](int const i, Rectangle<float> const cell) {
+            g.setColour(getHue(i));
+            auto const& icon = icons[static_cast<size_t>(i) % icons.size()];
+            auto const transform = AffineTransform::rotation(static_cast<float>(i)).translated(cell.getCentre());
+            g.fillPath(icon, transform);
+            g.strokePath(icon, PathStrokeType(1.5f), transform);
+            g.drawText(String(i), cell, Justification::centred);
+        });
+    }
+
+    std::vector<Path> const icons = createIcons();
+    Font const font { FontOptions(10.0f) };
+};
+
 void addRegressionBenchmarks(Benchmarks& b)
 {
     b.add("regression/empty", Benchmarks::Essential, "What a frame costs when there's almost nothing to draw", [] {
@@ -935,6 +961,32 @@ void addRegressionBenchmarks(Benchmarks& b)
             drawCircles(g, frame);
         };
     }, { { 10, 10, 60, 40 }, { 1330, 850, 60, 40 } });
+
+    b.add("regression/partial-cached", Benchmarks::Essential, "VZComponentPainter: one small area changes in front of a component with 1500 icons and labels", [] {
+        auto const parent = std::make_shared<Component>(); // JUCE only uses the cache of a child
+        auto const canvas = std::make_shared<CachedCanvas>();
+        parent->setSize(Benchmarks::width, Benchmarks::height);
+        parent->addAndMakeVisible(*canvas);
+        return [parent, canvas](auto& g, int const frame) {
+            g.drawComponent(*parent);
+            g.setColour(getHue(frame));
+            g.fillRect(Rectangle<int>(410, 310, 40, 20));
+        };
+    }, { { 400, 300, 60, 40 } });
+
+    b.add("regression/partial-images", Benchmarks::Full, "One small area changes, and 100 images outside of it also change", [] {
+        std::vector<Image> images;
+        for (int i = 0; i < 100; i++)
+            images.emplace_back(Image::ARGB, 128, 128, true, SoftwareImageType());
+        return [images](auto& g, int const frame) mutable {
+            fillBackground(g);
+            forGrid(100, 100.0f, 80.0f, [&](int const i, Rectangle<float> const cell) {
+                auto& image = images[static_cast<size_t>(i)];
+                image.setPixelAt(0, 0, getHue(i + frame));
+                g.drawImage(image, cell.reduced(4.0f));
+            });
+        };
+    }, { { 1330, 850, 60, 40 } });
 
     // Caches
 
@@ -1982,6 +2034,13 @@ void checkClips()
     Graphics(juceContext).reduceClipRegion(Image(Image::ARGB, 4, 4, true, SoftwareImageType()), AffineTransform::translation(50.0f, 50.0f));
     renderer->runTasks();
     expect(getBackend(renderer).created == 0, "An invisible mask was uploaded");
+
+    context.beginFrame(g, 1.0f, { { 32, 32 } });
+    g.fillEllipse({ 50.0f, 50.0f, 20.0f, 30.0f });
+    renderer->beginFrame(32.0f, 32.0f, 1.0f, true, { { 32, 32 } });
+    renderer->draw(g);
+    renderer->endFrame();
+    expect(getBackend(renderer).numUploaded == 0, "An invisible shape was prepared");
 }
 
 void checkShadows()

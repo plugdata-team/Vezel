@@ -89,6 +89,44 @@ void testRecordingReuse()
     }
 }
 
+void testHiddenDraws()
+{
+    auto const renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto const& backend = getBackend(renderer);
+    renderer->getBackend().createFramebuffer(400, 400);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    Component component;
+    VZComponentPainter painter(component, VZComponentPainter::CacheUntilRepaint, [](VZGraphics& graphics) {
+        Path star;
+        star.addStar({ 20.0f, 20.0f }, 5, 6.0f, 16.0f);
+        for (int i = 0; i < 100; i++)
+            graphics.fillPath(star, AffineTransform::translation(static_cast<float>(i % 10) * 40.0f, static_cast<float>(i / 10) * 40.0f));
+    });
+    auto const getNumShapes = [&](Rectangle<int> const area, auto const& clip) {
+        context.beginFrame(g, 1.0f, { area });
+        clip();
+        painter.draw(g);
+        renderer->beginFrame(400.0f, 400.0f, 1.0f, false, { area });
+        renderer->draw(g);
+        renderer->endFrame();
+        return backend.chunks.size();
+    };
+    expect(getNumShapes({ 400, 400 }, [] { }) == 100, "A recording doesn't draw all of its shapes");
+    expect(getNumShapes({ 50, 50, 20, 20 }, [] { }) == 1, "A recording draws shapes outside of the repainted area");
+    expect(getNumShapes({ 400, 400 }, [&] { g.reduceClipRegion(Rectangle<int>(50, 50, 20, 20)); }) == 1, "A recording draws shapes outside of the clip region");
+
+    Image const image(Image::ARGB, 10, 10, true, SoftwareImageType());
+    auto const numImages = backend.created;
+    context.beginFrame(g, 1.0f, { { 100, 100 } });
+    g.drawImage(image, { 200.0f, 200.0f, 10.0f, 10.0f });
+    renderer->runTasks();
+    expect(backend.created == numImages, "An image that isn't visible gets uploaded");
+    g.drawImage(image, { 95.0f, 95.0f, 10.0f, 10.0f });
+    renderer->runTasks();
+    expect(backend.created == numImages + 1, "An image that's partly visible doesn't get uploaded");
+}
+
 void testParallelText()
 {
     VZTextOutlines cache;
@@ -420,17 +458,20 @@ public:
         offscreen.activate();
     }
 
-    Image drawWithGPU(auto const& draw, float const alpha = 1.0f)
+    // Repaints these areas one by one, or everything if there are none
+    Image drawWithGPU(auto const& draw, float const alpha = 1.0f, std::vector<Rectangle<int>> const& areas = {})
     {
         Image image;
         withAutoreleasePool([&] {
             offscreen.activate();
-            context.beginFrame(graphics, 1.0f);
-            drawOnBlack(graphics, draw, alpha);
-            renderer->runTasks();
-            renderer->beginFrame(size, size, 1.0f, true, { { size, size } });
-            renderer->draw(graphics);
-            renderer->endFrame();
+            for (auto const& area : areas.empty() ? std::vector { Rectangle<int>(size, size) } : areas) {
+                context.beginFrame(graphics, 1.0f, { area });
+                drawOnBlack(graphics, draw, alpha);
+                renderer->runTasks();
+                renderer->beginFrame(size, size, 1.0f, areas.empty(), { area });
+                renderer->draw(graphics);
+                renderer->endFrame();
+            }
             offscreen.finish();
             image = offscreen.capture(size, size);
         });
@@ -570,6 +611,52 @@ void testUnevenStrokes(PixelTest& test)
     }
 }
 
+// Repainting a part of a recording shouldn't change any pixels, also not next to shapes that stick out of their path or text area
+void testPartialRecordings(PixelTest& test)
+{
+    Component component;
+    VZComponentPainter painter(component, VZComponentPainter::CacheUntilRepaint, [](VZGraphics& g) {
+        Path star;
+        star.addStar({}, 5, 6.0f, 16.0f);
+        for (int i = 0; i < 64; i++) {
+            VZGraphics::ScopedSaveState const state(g);
+            g.addTransform(AffineTransform::rotation(static_cast<float>(i % 7) * 0.2f).translated(static_cast<float>(i % 8) * 48.0f + 24.3f, static_cast<float>(i / 8) * 48.0f + 24.7f));
+            switch (i % 8) {
+            case 0: g.fillPath(star); break;
+            case 1: g.strokePath(star, PathStrokeType(3.0f)); break;
+            case 2: g.setFont(FontOptions(40.0f)); g.drawText("fjÅ", { -8.0f, -5.0f, 16.0f, 10.0f }, Justification::centred, false); break;
+            case 3: g.drawShadow({ -8.0f, -8.0f, 16.0f, 16.0f }, 4.0f, 8.0f, Colours::white); break;
+            case 4: g.drawLine(-15.0f, -12.0f, 15.0f, 12.0f, 5.0f); break;
+            case 5: g.reduceClipRegion(star); g.fillRect(Rectangle<float>(-20.0f, -20.0f, 30.0f, 30.0f)); break;
+            case 6:
+                g.beginTransparencyLayer(0.5f);
+                g.fillPath(star);
+                g.fillEllipse({ -8.0f, -8.0f, 24.0f, 16.0f });
+                g.endTransparencyLayer();
+                break;
+            default: g.drawRoundedRectangle({ -15.0f, -10.0f, 30.0f, 20.0f }, 5.0f, 2.0f); break;
+            }
+        }
+    });
+    std::vector<Rectangle<int>> areas;
+    for (int i = 0; i < 256; i++)
+        areas.emplace_back(i % 16 * 25, i / 16 * 25, 25, 25);
+    for (auto const& transform : { AffineTransform(), AffineTransform::scale(0.7f, 1.2f).translated(20.5f, -30.0f), AffineTransform::rotation(0.5f, 200.0f, 200.0f) }) {
+        auto const draw = [&](VZGraphics& g) {
+            g.addTransform(transform);
+            painter.draw(g);
+        };
+        test.drawWithGPU(draw);
+        auto const expected = test.drawWithGPU(draw);
+        auto const image = test.drawWithGPU(draw, 1.0f, areas);
+        int numDifferent = 0;
+        for (int y = 0; y < image.getHeight(); ++y)
+            for (int x = 0; x < image.getWidth(); ++x)
+                numDifferent += std::abs(image.getPixelAt(x, y).getRed() - expected.getPixelAt(x, y).getRed()) > 2;
+        expect(numDifferent == 0, "Repainting parts of a recording changes pixels");
+    }
+}
+
 void testPixels()
 {
     std::vector<std::pair<char const*, std::function<OffscreenBackend()>>> const backends {
@@ -589,6 +676,7 @@ void testPixels()
         auto const numFailures = failures;
         PixelTest test(std::move(backend));
         testUnevenStrokes(test);
+        testPartialRecordings(test);
         if (failures > numFailures)
             std::cerr << "That was with " << name << '\n';
     }
@@ -761,6 +849,7 @@ int main()
     ScopedJuceInitialiser_GUI juce;
     runSharedTests();
     testRecordingReuse();
+    testHiddenDraws();
     testImageUploads();
     testImageClips();
     testParallelText();

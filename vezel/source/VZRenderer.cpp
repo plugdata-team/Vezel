@@ -1632,6 +1632,15 @@ struct VZRenderer::Impl final {
         states.pop_back();
     }
 
+    // The margin is for the antialiasing, and for windows that get rounded to whole pixels
+    bool isVisible(VZRectangle<float> const& area) const
+    {
+        auto const& scissor = state().scissor;
+        auto const bounds = (area.transformedBy(state().transform) * pixelRatio).expanded(2.0f);
+        auto const isInside = [&bounds](VZRectangle<int> const& visible) { return bounds.intersects(visible.toFloat()); };
+        return isInside(scissor.cut) && bounds.intersects(scissor.getBounds() * pixelRatio) && std::ranges::any_of(damage, isInside);
+    }
+
     // With space for the antialiasing
     VZRectangle<float> getAreaWithEdges(VZRectangle<float> const& area) const
     {

@@ -8,6 +8,7 @@
 
 #include "VZShader.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -467,18 +468,30 @@ public:
         DrawString,
         DrawGlyphRun,
         DrawRecording,
-        Data // something that the next command uses
+        Data, // something that the next command uses
+        Bounds // of the next command, only in recordings
     };
 
     // Calls the function of the renderer that belongs to each command, with the arguments that add() got
     template<typename Renderer>
     void replay(Renderer& renderer) const
     {
+        bool isNextVisible = true;
         for (auto const& block : std::span(blocks).first(numUsedBlocks)) {
             for (auto const *next = block.data.get(), *end = next + block.used; next != end;) {
                 auto const& command = *reinterpret_cast<Command const*>(next);
                 auto const call = [&](auto const function) { callWithArguments(renderer, function, command); };
                 next += command.size;
+
+                if (command.type == DrawCall::Data)
+                    continue;
+                if (command.type == DrawCall::Bounds) {
+                    if constexpr (requires { renderer.isVisible(VZRectangle<float>()); })
+                        isNextVisible = renderer.isVisible(std::get<0>(getArguments<VZRectangle<float>>(command)));
+                    continue;
+                }
+                if (!std::exchange(isNextVisible, true))
+                    continue;
 
                 switch (command.type) {
                 case DrawCall::Save: call(&Renderer::save); break;
@@ -515,7 +528,8 @@ public:
                 case DrawCall::DrawString: call(&Renderer::drawString); break;
                 case DrawCall::DrawGlyphRun: call(&Renderer::drawGlyphRun); break;
                 case DrawCall::DrawRecording: std::get<0>(getArguments<std::shared_ptr<VZGraphics const>>(command))->replay(renderer); break;
-                case DrawCall::Data: break;
+                case DrawCall::Data:
+                case DrawCall::Bounds: break;
                 }
             }
         }
@@ -610,6 +624,15 @@ private:
         return result;
     }
 
+    // The margin is for the antialiasing of thin lines. As a function call, skipping a shape would take three times as long
+    forcedinline bool isVisible(VZRectangle<float> const& area) const
+    {
+        auto const& t = state().transform;
+        auto const bounds = (t.isOnlyTranslation() ? area.translated(t.mat02, t.mat12) : area.transformedBy(t)).expanded(1.0f); // the first one is much faster
+        auto const isInside = [&](VZRectangle<int> const& visible) { return bounds.intersects(visible.toFloat()); };
+        return isInside(state().clip) && (visibleAreas.size() < 2 || std::ranges::any_of(visibleAreas, isInside)); // the clip never gets larger than a single one
+    }
+
     void setGradientFill(VZGradient const& gradient, VZTransform const& transform, float const opacity)
     {
         state().colour = VZColours::black.withAlpha(opacity);
@@ -689,12 +712,18 @@ private:
     template<typename... Args>
     void addDraw(VZRectangle<float> const& area, DrawCall const type, Args&&... args)
     {
-        if (!layers.empty())
-            addToLayers(area, area);
+        if (!isVisible(area))
+            return;
+
+        if (!layers.empty() || canMove)
+            addBounds(area, area);
         add(type, std::forward<Args>(args)...);
     }
 
-    // The bounds can be larger than the area, for text with letters that stick out of the line
+    // Layers and recordings need this right before something that draws. The bounds can be larger than the area, for text with letters that
+    // stick out of the line
+    void addBounds(VZRectangle<float> const& area, VZRectangle<float> const& bounds);
+
     void addToLayers(VZRectangle<float> const& area, VZRectangle<float> const& bounds);
 
     static VZRectangle<float> getLineBounds(VZPoint<float> const start, VZPoint<float> const end, float const thickness)
