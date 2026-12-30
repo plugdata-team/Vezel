@@ -430,6 +430,14 @@ private:
         if (!target || bounds.isEmpty())
             return;
 
+#if !(JUCE_LINUX || JUCE_BSD) // Wayland only knows that we asked for it, the window can still be visible
+        // You can't see a minimised window. JUCE doesn't always tell us when it comes back, so check again later
+        if (auto const* peer = surface.getPeer(); peer && peer->isMinimised()) {
+            startTimer(200);
+            return;
+        }
+#endif
+
         backgroundColour.store(surface.findColour(ResizableWindow::backgroundColourId).getARGB());
         if (usesJUCE() ? !prepareJUCE(bounds) : !prepareGPU())
             return;
