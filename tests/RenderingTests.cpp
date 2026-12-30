@@ -82,16 +82,16 @@ struct TestBackend final : VZBackend {
 };
 
 // Draws one frame with a new renderer
-std::shared_ptr<VZRenderer> drawFrame(std::function<void(VZGraphics&)> const& draw)
+std::shared_ptr<VZRenderer> drawFrame(std::function<void(VZGraphics&)> const& draw, float const scale = 1.0f)
 {
     auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
     renderer->getBackend().createFramebuffer(400, 400);
     VZGraphicsContext context(renderer);
     VZGraphics g(context);
-    context.beginFrame(g, 1.0f);
+    context.beginFrame(g, scale);
     draw(g);
     renderer->runTasks();
-    renderer->beginFrame(400.0f, 400.0f, 1.0f, true, { { 400, 400 } });
+    renderer->beginFrame(400.0f / scale, 400.0f / scale, scale, true, { { 400, 400 } });
     renderer->draw(g);
     renderer->endFrame();
     return renderer;
@@ -307,6 +307,19 @@ void testLayers()
         painter.draw(g);
     });
     expect(recordedSize >= 60 * 40 && recordedSize <= 66 * 46, "A layer in a recording is in the wrong place");
+
+    // From pixel 38.75 to 76.25, so the clip region is from 38 to 77
+    VZComponentPainter panel(component, VZComponentPainter::CacheUntilRepaint, [](VZGraphics& g) {
+        g.reduceClipRegion(Rectangle<int>(30, 20));
+        g.fillAll();
+    });
+    auto const moved = drawFrame([&](VZGraphics& g) {
+        g.addTransform(AffineTransform::translation(31.0f, 11.0f));
+        panel.draw(g);
+    }, 1.25f);
+    auto const& filled = getBackend(moved).drawn.at(0);
+    auto const& t = getBackend(moved).uniforms.transform;
+    expect(std::min(filled.x, filled.z) * t[0] + t[2] <= 38.01f / 1.25f && std::max(filled.x, filled.z) * t[0] + t[2] >= 76.99f / 1.25f, "Filling a component in a recording leaves out a part of its edge");
 }
 
 void testClips()
@@ -330,6 +343,28 @@ void testClips()
         g.excludeClipRegion({ 0, 40, 100, 5 });
     });
     expect(getBackend(nested).scissors.size() == 4, "Rectangles inside of each other aren't combined");
+
+    // Just like in JUCE, only the pixels that are completely covered by an excluded rectangle are left out
+    auto const rounded = drawFrame([](VZGraphics& g) {
+        g.reduceClipRegion(Rectangle<int>(7, 9, 143, 181));
+        g.excludeClipRegion({ 21, 21, 71, 31 });
+        g.excludeClipRegion({ 34, 76, 71, 31 });
+        g.fillAll();
+    }, 1.5f);
+    auto const isDrawn = [&](int x, int y) { return std::ranges::count_if(getBackend(rounded).scissors, [&](auto const& area) { return area.contains(x, y); }) == 1; };
+    expect(isDrawn(31, 31) && !isDrawn(32, 32) && !isDrawn(137, 77) && isDrawn(138, 77) && isDrawn(157, 159) && !isDrawn(156, 159), "An excluded rectangle isn't rounded like in JUCE");
+
+    // The edges don't change if only one of the rectangles gets drawn again
+    auto const drawList = [&](Rectangle<int> const visible) {
+        return getBackend(drawFrame([&](VZGraphics& g) {
+            g.reduceClipRegion(visible);
+            RectangleList<int> list(Rectangle<int>(11, 11, 20, 15));
+            list.add(Rectangle<int>(51, 11, 20, 15));
+            g.reduceClipRegion(list);
+            g.fillAll();
+        }, 1.5f)).layerPixels > 0;
+    };
+    expect(drawList({ 0, 0, 200, 200 }) == drawList({ 0, 0, 40, 40 }), "The edges of a clip region depend on what is visible");
 
     auto const usesTexture = [&](Rectangle<float> const& inside, float const cornerSize) {
         return getBackend(drawClipped([&](VZGraphics& g) {

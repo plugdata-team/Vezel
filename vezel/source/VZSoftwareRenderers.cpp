@@ -196,6 +196,11 @@ public:
         graphics.reduceClipRegion(areas);
     }
 
+    void excludeClip(Rectangle<float> const& area, Rectangle<float> const&)
+    {
+        graphics.excludeClipRegion(area.toNearestInt());
+    }
+
     void clipToImage(VZTexture::Ptr const& texture, AffineTransform const& transform)
     {
         graphics.reduceClipRegion(texture->getImage(), transform);
@@ -629,6 +634,13 @@ public:
     void clipToRectangles(RectangleList<int> const& areas)
     {
         clipToPath(areas.toPath());
+    }
+
+    void excludeClip(Rectangle<float> const& area, Rectangle<float> const& clipBounds)
+    {
+        RectangleList<int> remaining(clipBounds.toNearestInt());
+        remaining.subtract(area.toNearestInt());
+        clipToRectangles(remaining);
     }
 
     void clipToImage(VZTexture::Ptr const& texture, AffineTransform const& transform)

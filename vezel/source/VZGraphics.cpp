@@ -330,7 +330,7 @@ bool VZGraphics::reduceClipRegion(RectangleList<int> const& areas)
 {
     auto visible = areas;
     visible.clipTo(getClipBounds());
-    if (visible.getNumRectangles() <= 1)
+    if (areas.getNumRectangles() <= 1 || visible.isEmpty()) // a single one has other edges, so that can't depend on what is visible
         return reduceClipRegion(visible.getBounds());
 
     state().clip = getVisiblePart(getTransformedBounds(visible.getBounds().toFloat()));
@@ -346,7 +346,13 @@ void VZGraphics::excludeClipRegion(Rectangle<int> const area)
 
     RectangleList<int> remaining(bounds);
     remaining.subtract(area);
-    reduceClipRegion(remaining);
+    if (remaining.getNumRectangles() <= 1) {
+        reduceClipRegion(remaining);
+        return;
+    }
+
+    state().clip = getVisiblePart(getTransformedBounds(remaining.getBounds().toFloat()));
+    add(DrawCall::ExcludeClip, area.toFloat(), bounds.toFloat());
 }
 
 void VZGraphics::setImageFill(Image const& image, AffineTransform const& transform, float const opacity)
@@ -560,6 +566,7 @@ void VZComponentPainter::draw(VZGraphics& g)
 
         // Isn't affected by the current state
         auto const newRecording = std::make_shared<VZGraphics>(g.context);
+        newRecording->canMove = true;
         newRecording->saveState();
         newRecording->setColour(Colours::black);
         drawUncached(*newRecording);

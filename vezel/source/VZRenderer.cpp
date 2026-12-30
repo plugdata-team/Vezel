@@ -1281,19 +1281,68 @@ struct VZRenderer::Impl final {
         states.pop_back();
     }
 
+    // With space for the antialiasing
+    juce::Rectangle<float> getAreaWithEdges(juce::Rectangle<float> const& area) const
+    {
+        return area.expanded(1.0f / std::max(0.001f, getAverageScale(state().transform)));
+    }
+
+    // JUCE rounds the edges of rectangles to whole pixels, unless they are rotated or mirrored
+    bool hasSharpClips() const
+    {
+        auto const& t = state().transform;
+        return isUpright(t) && t.mat00 > 0.0f && t.mat11 > 0.0f;
+    }
+
+    // The tolerance is for edges that are on whole pixels, apart from rounding errors
+    juce::Rectangle<int> getPixels(juce::Rectangle<float> const& area) const
+    {
+        return (area.transformedBy(state().transform) * pixelRatio).reduced(0.01f).getSmallestIntegerContainer();
+    }
+
+    juce::Rectangle<float> fromPixels(juce::Rectangle<int> const& pixels) const
+    {
+        return (pixels.toFloat() / pixelRatio).transformedBy(state().transform.inverted());
+    }
+
+    // The same as fromPixels(getPixels(area)), but without inverting the transform. Only for hasSharpClips()
+    juce::Rectangle<float> roundToPixels(juce::Rectangle<float> const& area) const
+    {
+        auto const& t = state().transform;
+        auto const round = [this](float const start, float const end, float const scale, float const offset) {
+            // Converting to int and back is a lot faster than std::floor() and std::ceil() if those are function calls
+            auto const floor = [](float const position) {
+                auto const whole = static_cast<float>(static_cast<int>(position));
+                return whole > position ? whole - 1.0f : whole;
+            };
+            constexpr float tolerance = 0.01f;
+            auto const first = (start * scale + offset) * pixelRatio, last = (end * scale + offset) * pixelRatio;
+            auto const firstPixel = floor(first + tolerance), lastPixel = -floor(tolerance - last);
+            if (first == firstPixel && last == lastPixel)
+                return juce::Range<float>(start, end); // it already is on whole pixels
+
+            return juce::Range<float>((firstPixel / pixelRatio - offset) / scale, (lastPixel / pixelRatio - offset) / scale);
+        };
+        auto const x = round(area.getX(), area.getRight(), t.mat00, t.mat02);
+        auto const y = round(area.getY(), area.getBottom(), t.mat11, t.mat12);
+        return juce::Rectangle<float>::leftTopRightBottom(x.getStart(), y.getStart(), x.getEnd(), y.getEnd());
+    }
+
     void clipToPath(juce::Path const& path)
     {
-        reduceClip(path.getBounds().expanded(1.0f / std::max(0.001f, getAverageScale(state().transform))), 0.0f); // with space for the antialiasing
+        reduceClip(getAreaWithEdges(path.getBounds()), 0.0f);
         beginClip([this, &path] { fillPath(path, {}); });
     }
 
+    // It's faster to draw everything in each part of a clip region than to use a texture, unless there are a lot
+    static constexpr int maxParts = 8;
+
     void clipToRectangles(juce::RectangleList<int> const& areas)
     {
-        reduceClip(areas.getBounds().toFloat(), 0.0f);
         auto const areOnWholePixels = std::ranges::all_of(areas, [this](auto const& area) { return isOnWholePixels(area.toFloat(), state().transform); });
+        auto const bounds = areas.getBounds().toFloat();
+        reduceClip(areOnWholePixels ? bounds : getAreaWithEdges(bounds), 0.0f);
 
-        // It's faster to draw everything in each of them than to use a texture, unless there are a lot
-        constexpr int maxParts = 8;
         if (areOnWholePixels && areas.getNumRectangles() <= maxParts) {
             auto parts = std::make_shared<juce::RectangleList<int>>();
             for (auto const& area : areas)
@@ -1322,6 +1371,28 @@ struct VZRenderer::Impl final {
                 }
                 fillPath(path, {});
             }
+        });
+    }
+
+    void excludeClip(juce::Rectangle<float> const& area, juce::Rectangle<float> const& clipBounds)
+    {
+        if (!hasSharpClips()) {
+            juce::RectangleList<int> remaining(clipBounds.toNearestInt());
+            remaining.subtract(area.toNearestInt());
+            clipToRectangles(remaining);
+            return;
+        }
+
+        auto parts = state().scissor.parts ? *state().scissor.parts : juce::RectangleList<int>(getPixels(clipBounds));
+        parts.subtract((area.transformedBy(state().transform) * pixelRatio).expanded(0.01f).getLargestIntegerWithin());
+        if (parts.getNumRectangles() <= maxParts) {
+            state().scissor.parts = std::make_shared<juce::RectangleList<int>>(std::move(parts));
+            return;
+        }
+
+        beginClip([this, parts] {
+            for (auto const& part : parts)
+                fillRect(fromPixels(part));
         });
     }
 
@@ -1363,8 +1434,11 @@ struct VZRenderer::Impl final {
         });
     }
 
-    void reduceClip(juce::Rectangle<float> const area, float const cornerSize)
+    void reduceClip(juce::Rectangle<float> area, float const cornerSize)
     {
+        if (cornerSize <= 0.0f && !area.isEmpty() && area.toNearestInt().toFloat() == area && hasSharpClips())
+            area = roundToPixels(area);
+
         auto const radius = std::min({ cornerSize, area.getWidth() * 0.5f, area.getHeight() * 0.5f });
 
         // Bring the current scissor into the current transform. This is an approximation if the rotation is different

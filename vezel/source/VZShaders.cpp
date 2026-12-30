@@ -736,11 +736,21 @@ float getPathCoverage()
     return (cell.w & OVERLAPS) != 0 && max(heights.x, heights.y) > 1.01f ? getOverlapCoverage(area, pixel, scale) : area; // edges that are connected are never higher than the pixel
 }
 
+// How much of the pixel is inside of the clip region
+float getScissorCoverage()
+{
+    if (uniforms.scissorRadius > 0.0f)
+        return getCoverage(sdRoundedRect(scissorPos, uniforms.scissorExtent, uniforms.scissorRadius) - 0.04f);
+
+    vec2 coverage = clamp((uniforms.scissorExtent - abs(scissorPos)) / max(fwidth(scissorPos), vec2(2e-6f)) + 0.5f, vec2(0.0f), vec2(1.0f));
+    return coverage.x * coverage.y;
+}
+
 vec4 shade(bool hasPaths)
 {
     pathCoverage = hasPaths && cell.w != 0 ? getPathCoverage() : 1.0f;
     vec4 colour = hasPaths && uniforms.type == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
-    return colour * getCoverage(sdRoundedRect(scissorPos, uniforms.scissorExtent, uniforms.scissorRadius) - 0.04f);
+    return colour * getScissorCoverage();
 }
 
 #    ifdef __METAL_VERSION__

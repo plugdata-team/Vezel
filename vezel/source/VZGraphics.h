@@ -184,7 +184,11 @@ public:
         if (state().clip.isEmpty() || state().transform.isSingularity())
             return {};
 
-        return state().clip.toFloat().transformedBy(state().transform.inverted()).getSmallestIntegerContainer();
+        // Clip regions get rounded to whole pixels, so their edges can be a bit further away. The tolerance is for rounding errors
+        auto const scale = getPhysicalPixelScaleFactor();
+        auto const margin = canMove && scale > std::floor(scale) ? 1 : 0;
+        auto const pixels = (state().clip.toFloat() * scale).reduced(0.01f).getSmallestIntegerContainer().expanded(margin).toFloat() / scale;
+        return pixels.transformedBy(state().transform.inverted()).reduced(0.0001f).getSmallestIntegerContainer();
     }
 
     void beginTransparencyLayer(float const opacity)
@@ -342,6 +346,7 @@ public:
         ReduceClip,
         ClipToPath,
         ClipToRectangles,
+        ExcludeClip, // the other argument is what the clip region was before
         ClipToImage,
         SetBlendMode,
 
@@ -391,6 +396,7 @@ public:
                 case DrawCall::ReduceClip: call(&Renderer::reduceClip); break;
                 case DrawCall::ClipToPath: call(&Renderer::clipToPath); break;
                 case DrawCall::ClipToRectangles: call(&Renderer::clipToRectangles); break;
+                case DrawCall::ExcludeClip: call(&Renderer::excludeClip); break;
                 case DrawCall::ClipToImage: call(&Renderer::clipToImage); break;
                 case DrawCall::SetBlendMode: call(&Renderer::setBlendMode); break;
                 case DrawCall::SetColour: call(&Renderer::setColour); break;
@@ -672,6 +678,7 @@ private:
     std::vector<Layer> layers;
     std::vector<juce::Rectangle<float>> drawnAreas; // by everything in a layer, in the coordinates of the window
     std::vector<juce::Rectangle<int>> visibleAreas; // everything is visible if this is empty
+    bool canMove = false; // this gets drawn in another place, so the edges can end up in between pixels
 
     JUCE_DECLARE_NON_COPYABLE(VZGraphics)
 };
