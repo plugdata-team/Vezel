@@ -1161,10 +1161,18 @@ struct VZRenderer::Impl final {
         return (std::hypot(t.mat00, t.mat01) + std::hypot(t.mat10, t.mat11)) * 0.5f;
     }
 
-    // By anything other than a quarter turn
+    // By anything other than a quarter turn, or skewed
     static bool isRotated(juce::AffineTransform const& t)
     {
-        return std::min(std::abs(t.mat00), std::abs(t.mat01)) > 0.001f * std::max(std::abs(t.mat00), std::abs(t.mat01));
+        auto const [smallest, largest] = std::minmax({ std::max(std::abs(t.mat00), std::abs(t.mat11)), std::max(std::abs(t.mat01), std::abs(t.mat10)) });
+        return smallest > 0.001f * largest;
+    }
+
+    // Whether the scale isn't the same in every direction
+    static bool isStretched(juce::AffineTransform const& t)
+    {
+        auto const x = t.mat00 * t.mat00 + t.mat10 * t.mat10, y = t.mat01 * t.mat01 + t.mat11 * t.mat11;
+        return std::max(std::abs(x - y), std::abs(t.mat00 * t.mat01 + t.mat10 * t.mat11)) > 0.02f * std::max(x, y);
     }
 
     static void applyAlpha(VZPaint& paint, float const alpha)
@@ -1330,8 +1338,10 @@ struct VZRenderer::Impl final {
         state().blendMode = mode;
     }
 
-    void reduceClip(juce::Rectangle<float> const area, float const radius)
+    void reduceClip(juce::Rectangle<float> const area, float const cornerSize)
     {
+        auto const radius = std::min({ cornerSize, area.getWidth() * 0.5f, area.getHeight() * 0.5f });
+
         // Bring the current scissor into the current transform. This is an approximation if the rotation is different
         auto& scissor = state().scissor;
         auto const t = scissor.transform.followedBy(state().transform.inverted());
@@ -1377,8 +1387,8 @@ struct VZRenderer::Impl final {
         }
 
         // If the corners aren't visible, it can become a normal rectangle
-        auto const cornerSize = scissor.radius * getAverageScale(t);
-        if (scissor.radius > 0.0f && !current.reduced(cornerSize, 0.0f).contains(visible) && !current.reduced(0.0f, cornerSize).contains(visible)) {
+        auto const corner = scissor.radius * getAverageScale(t);
+        if (scissor.radius > 0.0f && !current.reduced(corner, 0.0f).contains(visible) && !current.reduced(0.0f, corner).contains(visible)) {
             if (!area.contains(current))
                 cutScissor(area);
             return;
@@ -1479,8 +1489,22 @@ struct VZRenderer::Impl final {
         return { std::max(scaledWidth, fringe), alpha * alpha };
     }
 
+    // If a line isn't equally wide everywhere, only a fill can have its shape. But a fill can't be thinner than a pixel, so thin lines stay a stroke
+    bool needsOutline(float const thickness) const
+    {
+        auto const& t = state().transform;
+        return isStretched(t) && thickness * std::max(std::hypot(t.mat00, t.mat10), std::hypot(t.mat01, t.mat11)) >= 2.0f * paths.getFringeWidth();
+    }
+
     void strokePath(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform)
     {
+        if (needsOutline(type.getStrokeThickness())) {
+            juce::Path outline;
+            type.createStrokedPath(outline, path, transform, getAverageScale(state().transform) * pixelRatio);
+            fillPath(outline, {});
+            return;
+        }
+
         auto paint = getPaint(state().paint);
         auto const isTransparent = VEZEL_ACCURATE_STROKES && !(paint.innerColour.isOpaque() && (paint.type == VZPaintType::Colour || (paint.type == VZPaintType::Gradient && paint.outerColour.isOpaque())));
         auto const [width, alpha] = getVisibleWidth(type.getStrokeThickness());
@@ -1491,6 +1515,13 @@ struct VZRenderer::Impl final {
 
     void drawLine(juce::Line<float> const line, float const thickness)
     {
+        if (needsOutline(thickness)) {
+            juce::Path outline;
+            outline.addLineSegment(line, thickness);
+            fillPath(outline, {});
+            return;
+        }
+
         auto paint = getPaint(state().paint);
         auto const [width, alpha] = getVisibleWidth(thickness);
         applyAlpha(paint, alpha);
