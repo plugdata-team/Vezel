@@ -397,6 +397,9 @@ private:
     // Lets JUCE paint this part, without recording a new frame
     void showFrame(Rectangle<int> const area)
     {
+        if (!target)
+            return;
+
         ScopedValueSetter const setter(isShowingFrame, true);
         target->repaint(area);
         if (frameTimeOverlay.isVisible()) {
