@@ -157,6 +157,86 @@ public:
         }
     }
 
+    // The outline of the lines for a fill, without holes in wide bends. `width` is half of the line
+    juce::Path getOutline(float const width, juce::PathStrokeType const& type) const
+    {
+        constexpr float maxError = 0.1f;
+        auto const joint = type.getJointStyle();
+        auto const cap = type.getEndStyle();
+        auto const maxAngle = std::max(0.01f, 2.0f * std::acos(std::max(0.0f, 1.0f - maxError / width))); // for one line of a round corner
+
+        // If a corner is almost straight, all types look the same
+        auto const miterLimit = std::max(1.0f + maxError / width, joint == juce::PathStrokeType::mitered ? getMiterLimit(type) : 0.0f);
+
+        juce::Path outline;
+        auto isNew = true;
+        auto const add = [&](Point const p) {
+            if (std::exchange(isNew, false))
+                outline.startNewSubPath(p);
+            else
+                outline.lineTo(p);
+        };
+        auto const getNormal = [](Point const direction) { return Point(direction.y, -direction.x); };
+        auto const addArc = [&](Point const centre, Point const direction, float const angle) { // from the left side to the front
+            auto const n = std::ceil(angle / maxAngle);
+            for (float i = 0.0f; i <= n; i++)
+                add(centre + (getNormal(direction) * std::cos(angle * i / n) + direction * std::sin(angle * i / n)) * width);
+        };
+
+        // The left side of a corner
+        auto const addCorner = [&](Point const before, Point const p, Point const after) {
+            auto const length1 = p.getDistanceFrom(before), length2 = after.getDistanceFrom(p);
+            auto const d1 = (p - before) / length1, d2 = (after - p) / length2;
+            auto const n1 = getNormal(d1) * width, n2 = getNormal(d2) * width;
+            auto const cross = d1.x * d2.y - d1.y * d2.x, cosine = 1.0f + d1.getDotProduct(d2);
+
+            if (cross < 0.0f && cosine > 1.0e-5f) { // otherwise it goes straight back, and both of these are rounding errors
+                // On the inside, both edges can only be cut off where they meet if they are long enough
+                if (-cross * width * 2.0f <= cosine * std::min(length1, length2)) {
+                    add(p + (n1 + n2) / cosine);
+                } else {
+                    for (auto const& offset : { n1, Point(), n2 })
+                        add(p + offset);
+                }
+            } else if (cosine * miterLimit * miterLimit >= 2.0f) {
+                add(p + (n1 + n2) / cosine);
+            } else if (joint == juce::PathStrokeType::curved) {
+                addArc(p, d1, std::atan2(std::abs(cross), cosine - 1.0f)); // cross can be -0
+            } else {
+                add(p + n1);
+                add(p + n2);
+            }
+        };
+
+        for (auto const& subpath : subpaths) {
+            auto const n = subpath.numPoints;
+            if (n < 2 || width <= 0.0f)
+                continue;
+
+            for (auto const goesBack : { false, true }) {
+                auto const get = [&](size_t const i) { return points[subpath.first + (goesBack ? n - 1 - i % n : i % n)]; };
+                for (size_t i = 1; i < (subpath.closed ? n + 1 : n - 1); i++)
+                    addCorner(get(i - 1), get(i), get(i + 1));
+
+                if (!subpath.closed) {
+                    auto const end = get(n - 1), direction = (end - get(n - 2)) / end.getDistanceFrom(get(n - 2));
+                    if (cap == juce::PathStrokeType::rounded) {
+                        addArc(end, direction, pi);
+                    } else {
+                        auto const middle = cap == juce::PathStrokeType::square ? end + direction * width : end;
+                        add(middle + getNormal(direction) * width);
+                        add(middle - getNormal(direction) * width);
+                    }
+                }
+                if (subpath.closed || goesBack) {
+                    outline.closeSubPath();
+                    isNew = true;
+                }
+            }
+        }
+        return outline;
+    }
+
     std::span<VZPoint const> getLine() const
     {
         return line;
@@ -288,7 +368,7 @@ private:
             if (closed || i > 0) {
                 // In a sharp corner, both sides overlap for a while
                 auto const cross = next.x * last.y - last.x * next.y, dot = last.getDotProduct(next);
-                if (std::abs(cross) * width * 2.0f >= (1.0f + dot) * std::min(lastLength, length))
+                if (dot < -0.9999f || std::abs(cross) * width * 2.0f >= (1.0f + dot) * std::min(lastLength, length))
                     return true;
 
                 minCross = std::min(minCross, cross);
@@ -819,6 +899,7 @@ public:
         juce::AffineTransform transform; // to where the path is now
         bool crossesItself = false;
         float miter = 0.0f; // the longest one of a wide line
+        float length = 0.0f; // only for lines that may cross themselves
     };
 
     void beginFrame()
@@ -835,10 +916,7 @@ public:
         auto const scaleY = getPowerOfTwo(determinant / std::hypot(transform.mat10, transform.mat00) * 1.01f);
 
         auto const& entry = findEntry(getHash(pathHash, std::array { 1.0f, scaleX, scaleY }), [&](Entry& e) {
-            encoder.encode(path, juce::AffineTransform::scale(scaleX, scaleY));
-            auto const curves = encoder.getCurves(), cells = encoder.getCells();
-            e.geometry = { .kind = VZGeometry::Kind::Cells, .numParts = static_cast<int>(cells.size() / 2), .numCurvePoints = static_cast<int>(curves.size()), .numInnerParts = encoder.getNumInnerCells(), .innerArea = encoder.getInnerArea(), .bounds = encoder.getBounds() };
-            backend.store(e.geometry, curves, cells);
+            saveFill(e, path, juce::AffineTransform::scale(scaleX, scaleY));
         });
         return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(transform) };
     }
@@ -856,7 +934,25 @@ public:
             lineEncoder.makeLine(halfWidth, type, isTransparent);
             saveLine(e);
         });
-        return { entry.geometry, juce::AffineTransform::scale(1.0f / scale).followedBy(transform), entry.crossesItself };
+        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .crossesItself = entry.crossesItself, .length = entry.length / scale * size };
+    }
+
+    // A line as a shape to fill. It gets its width in between the two transforms, and the second one can stretch it
+    Shape getOutline(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform, juce::AffineTransform const& toView, float const pixelRatio)
+    {
+        // If it's stretched, only this exact shape stays the same
+        auto const scale = getPowerOfTwo(getAverageScale(toView) * pixelRatio * 1.01f);
+        auto const toPixels = isStretched(toView) ? toView.withAbsoluteTranslation(0.0f, 0.0f).scaled(pixelRatio) : juce::AffineTransform::scale(scale);
+        auto const position = isStretched(toView) ? juce::AffineTransform::scale(1.0f / pixelRatio).translated(toView.getTranslationX(), toView.getTranslationY()) : juce::AffineTransform::scale(1.0f / scale).followedBy(toView);
+
+        auto const joint = static_cast<float>(type.getJointStyle()), cap = static_cast<float>(type.getEndStyle()), miterLimit = getMiterLimit(type);
+        auto const hash = getHash(getHash(getHash(getPathHash(path), std::array { 5.0f, type.getStrokeThickness(), joint, cap, miterLimit }), transform), toPixels);
+        auto const& entry = findEntry(hash, [&](Entry& e) {
+            auto const outlineScale = getAverageScale(toPixels) * 2.0f; // so that the curves are smooth enough
+            lineEncoder.flatten(path, transform.scaled(outlineScale));
+            saveFill(e, lineEncoder.getOutline(type.getStrokeThickness() * 0.5f * outlineScale, type), juce::AffineTransform::scale(1.0f / outlineScale).followedBy(toPixels));
+        });
+        return { .geometry = entry.geometry, .transform = position };
     }
 
     Shape getWideLine(juce::Path const& path, juce::AffineTransform const& transform, float const pixelRatio)
@@ -910,7 +1006,7 @@ private:
         uint64_t hash = 0;
         uint64_t lastFrame = 0; // that used it
         VZGeometry geometry;
-        float miter = 0.0f;
+        float miter = 0.0f, length = 0.0f;
         bool crossesItself = false;
     };
 
@@ -940,11 +1036,21 @@ private:
         return *entry;
     }
 
+    void saveFill(Entry& entry, juce::Path const& path, juce::AffineTransform const& transform)
+    {
+        encoder.encode(path, transform);
+        auto const curves = encoder.getCurves(), cells = encoder.getCells();
+        entry.geometry = { .kind = VZGeometry::Kind::Cells, .numParts = static_cast<int>(cells.size() / 2), .numCurvePoints = static_cast<int>(curves.size()), .numInnerParts = encoder.getNumInnerCells(), .innerArea = encoder.getInnerArea(), .bounds = encoder.getBounds() };
+        backend.store(entry.geometry, curves, cells);
+    }
+
     void saveLine(Entry& entry)
     {
         auto const line = lineEncoder.getLine();
         entry.geometry = { .kind = VZGeometry::Kind::Line, .numParts = static_cast<int>(line.size()), .bounds = lineEncoder.getBounds() };
         entry.crossesItself = lineEncoder.doesCrossItself();
+        if (entry.crossesItself)
+            lineEncoder.forEachSegment([&](float const x1, float const y1, float const x2, float const y2) { entry.length += std::hypot(x2 - x1, y2 - y1); });
         backend.store(entry.geometry, line);
     }
 
@@ -1683,13 +1789,12 @@ struct VZRenderer::Impl final {
     // same pixel twice. So there are a few ways to draw one:
     // - Stretched more in one direction: fills its outline, because the width isn't the same everywhere
     // - Opaque, or it can't cross itself: draws the parts directly. If it's transparent, the corners also don't overlap with the rest
-    // - Transparent and may cross itself: keeps the strongest colour of every pixel in a texture, and then draws that
+    // - Transparent and may cross itself, with a large area for its length: fills its outline, which draws every pixel once
+    // - Any other transparent line that may cross itself: keeps the strongest colour of every pixel in a texture, and then draws that
     void strokePath(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform)
     {
         if (isStretched(state().transform)) { // then it isn't equally wide everywhere, and only a fill can have its shape
-            juce::Path outline;
-            type.createStrokedPath(outline, path, transform, getAverageScale(state().transform) * pixelRatio);
-            fillPath(outline, {});
+            drawOutline(path, type, transform, state().transform);
             return;
         }
 
@@ -1710,17 +1815,33 @@ struct VZRenderer::Impl final {
             return;
         }
 
-        // Every part of the line that goes over a pixel draws it again, but only the strongest one should count. That needs a texture,
-        // so that it doesn't include what is behind the line
         auto const [x1, y1, x2, y2] = shape.geometry.bounds;
         auto const extra = width * 0.5f * std::max(1.5f, type.getJointStyle() == juce::PathStrokeType::mitered ? getMiterLimit(type) : 0.0f) + 1.0f / pixelRatio;
         auto const area = juce::Rectangle<float>::leftTopRightBottom(x1, y1, x2, y2).transformedBy(shape.transform).expanded(extra) * pixelRatio;
+        auto const visibleArea = area.getIntersection(backend->getFramebufferBounds().toFloat());
+
+        // The time for a texture depends on the area, and the time for an outline depends on the length of the line
+        if (visibleArea.getWidth() * visibleArea.getHeight() > shape.length * pixelRatio * 128.0f) {
+            auto outlineType = type;
+            outlineType.setStrokeThickness(type.getStrokeThickness() / getAverageScale(transform));
+            drawOutline(path, outlineType, {}, transform.followedBy(state().transform));
+            return;
+        }
+
+        // Every part of the line that goes over a pixel draws it again, but only the strongest one should count. That needs a texture,
+        // so that it doesn't include what is behind the line
         save();
         state().alpha = 1.0f; // the paint has it already
         state().blendMode = juce::BlendMode::sourceOver; // that's only for images
         if (beginTexture(nullptr, nullptr, area.getSmallestIntegerContainer()))
             drawLineShape(paint, shape.geometry, shape.transform, width, type, false, maximumBlendMode);
         restore();
+    }
+
+    void drawOutline(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform, juce::AffineTransform const& toView)
+    {
+        auto const outline = paths.getOutline(path, type, transform, toView, pixelRatio);
+        backend->draw(getStyle(getPaint(state().paint)), outline.geometry, outline.transform);
     }
 
     void drawLineShape(VZPaint const& paint, VZGeometry const& geometry, juce::AffineTransform const& transform, float const width, juce::PathStrokeType const& type, bool const isSeparate, std::optional<juce::BlendMode> const blendMode = {})

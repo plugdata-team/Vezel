@@ -8,6 +8,7 @@
 
 #include "VZShader.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>

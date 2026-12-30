@@ -25,7 +25,7 @@ struct TestBackend final : VZBackend {
     std::vector<Rectangle<int>> scissors;
     Uniforms uniforms {};
     int numUploaded = 0; // points, in the last frame
-    std::vector<VZPoint> memory, drawn; // everything for the GPU, and the points of the shapes in the last frame
+    std::vector<VZPoint> memory, drawn, chunks; // everything for the GPU, and the points and chunks of the shapes in the last frame
 
     using VZBackend::limitPointCapacity;
 
@@ -50,6 +50,7 @@ struct TestBackend final : VZBackend {
         numUploaded = 0;
         uploadPoints([this](int, int n) { numUploaded += n; });
         drawn.clear();
+        chunks.clear();
         for (auto const& pass : passes) {
             combinedLines += static_cast<int>(std::ranges::count(pass.batches, maximumBlendMode, &Batch::blendMode));
             layerPixels += pass.rows.next.x * pass.rows.rowHeight;
@@ -77,7 +78,33 @@ struct TestBackend final : VZBackend {
             auto const numPoints = VZGeometry { .kind = static_cast<VZGeometry::Kind>(static_cast<int>(chunk.z) % 4), .numParts = static_cast<int>(chunk.z) / 4 }.getNumPoints();
             auto const points = std::span(memory).subspan(static_cast<size_t>(chunk.y), static_cast<size_t>(numPoints));
             drawn.insert(drawn.end(), points.begin(), points.end());
+            chunks.push_back(chunk);
         }
+    }
+
+    // How many times the last path goes around this point of the view, if it only has straight lines
+    int getWinding(Point<float> const position) const
+    {
+        auto const& t = uniforms.transform;
+        auto const p = position.transformedBy(AffineTransform(t[0], t[1], t[2], t[3], t[4], t[5]).inverted());
+        for (auto const& chunk : chunks) {
+            for (int i = 0; i < static_cast<int>(chunk.z) / 4; i++) {
+                auto const* const cell = &memory[static_cast<size_t>(chunk.y) + static_cast<size_t>(i) * 2];
+                if (p.x < cell[0].x || p.y < cell[0].y || p.x >= cell[0].z || p.y >= cell[0].w)
+                    continue;
+
+                auto const isSwapped = (static_cast<int>(cell[1].w) & static_cast<int>(VZCellFlags::Swapped)) != 0;
+                auto const x = isSwapped ? p.y : p.x, y = isSwapped ? p.x : p.y;
+                auto winding = static_cast<int>(cell[1].z);
+                for (int j = 0; j < static_cast<int>(cell[1].y); j++) {
+                    auto const& [x1, y1, x2, y2] = memory[static_cast<size_t>(chunk.w + cell[1].x) + static_cast<size_t>(j)];
+                    if ((y1 <= y) != (y2 <= y) && x1 + (x2 - x1) * (y - y1) / (y2 - y1) < x)
+                        winding += y1 <= y ? 1 : -1;
+                }
+                return winding;
+            }
+        }
+        return 0;
     }
 };
 
@@ -554,6 +581,67 @@ void testStrokes()
     expect(countParts(1.0f, mitered) == std::pair(size_t(6), std::ptrdiff_t(0)), "A line has the wrong number of parts");
     expect(countParts(0.5f, mitered) == std::pair(size_t(7), std::ptrdiff_t(1)), "The inside of a transparent corner is missing");
     expect(countParts(1.0f, round).second == 0 && countParts(0.5f, round).second == 3, "The inside of a transparent round end is missing");
+
+    // Most of a small circle, with corners that are closer together than the line is wide
+    Path bend;
+    bend.startNewSubPath(200.0f, 190.0f);
+    for (float angle = 0.2f; angle < 4.6f; angle += 0.2f)
+        bend.lineTo(200.0f + 10.0f * std::sin(angle), 200.0f - 10.0f * std::cos(angle));
+
+    for (auto const joint : { PathStrokeType::mitered, PathStrokeType::curved, PathStrokeType::beveled }) {
+        for (auto const& scale : { AffineTransform(), AffineTransform::scale(1.0f, 1.25f) }) {
+            auto const line = drawFrame([&](VZGraphics& g) {
+                g.addTransform(scale);
+                g.setColour(Colours::white.withAlpha(0.5f));
+                g.strokePath(bend, PathStrokeType(60.0f, joint));
+            });
+
+            auto isFilled = true;
+            for (PathFlatteningIterator i(bend); i.next();) {
+                Line<float> const part(i.x1, i.y1, i.x2, i.y2);
+                for (float along = 0.1f; along < 1.0f; along += 0.2f)
+                    for (float across = -28.0f; across <= 28.0f; across += 4.0f)
+                        isFilled = isFilled && getBackend(line).getWinding(part.getPointAlongLine(part.getLength() * along, across).transformedBy(scale)) != 0;
+            }
+            expect(isFilled && getBackend(line).getWinding({ 120.0f, 200.0f }) == 0, "A wide line has a hole, or is too large");
+        }
+    }
+
+    // It goes back over itself
+    Path dot;
+    dot.startNewSubPath(200.0f, 200.0f);
+    dot.lineTo(200.4f, 200.0f);
+    dot.closeSubPath();
+    auto const roundDot = drawFrame([&](VZGraphics& g) {
+        g.addTransform(AffineTransform::scale(1.0f, 1.25f));
+        g.strokePath(dot, PathStrokeType(20.0f, PathStrokeType::curved));
+    });
+    expect(getBackend(roundDot).getWinding({ 194.0f, 250.0f }) != 0 && getBackend(roundDot).getWinding({ 206.0f, 250.0f }) != 0, "Half of a dot is missing");
+
+    Random random(1);
+    for (int i = 0; i < 200; ++i) {
+        auto const angle = random.nextFloat() * MathConstants<float>::twoPi;
+        Line<float> const line(Point(200.0f, 160.0f), Point(200.0f, 160.0f).getPointOnCircumference(100.0f, angle));
+        Path back;
+        back.startNewSubPath(line.getStart());
+        back.lineTo(line.getEnd());
+        back.closeSubPath();
+        auto const uneven = drawFrame([&](VZGraphics& g) {
+            g.addTransform(AffineTransform::scale(1.0f, 1.25f));
+            g.strokePath(back, PathStrokeType(10.0f));
+        });
+        auto isFilled = true;
+        for (float along = 0.05f; along < 1.0f; along += 0.1f)
+            for (float const across : { -3.0f, 0.1f, 3.0f })
+                isFilled = isFilled && getBackend(uneven).getWinding(line.getPointAlongLine(100.0f * along, across).transformedBy(AffineTransform::scale(1.0f, 1.25f))) != 0;
+        auto const transparent = drawFrame([&](VZGraphics& g) {
+            g.setColour(Colours::white.withAlpha(0.5f));
+            g.strokePath(back, PathStrokeType(3.0f));
+        });
+        expect(isFilled && getBackend(transparent).combinedLines > 0, "A line that goes straight back has a hole");
+        if (!isFilled || getBackend(transparent).combinedLines == 0)
+            break;
+    }
 }
 
 void testWideLines()
@@ -633,8 +721,18 @@ void testPathCache()
         g.strokePath(shape, PathStrokeType(3.0f));
     };
 
-    // Everything that is still in use stays the same, while other shapes use all of the memory many times
     renderer->getBackend().createFramebuffer(400, 400);
+    draw({}, [](VZGraphics& g) {
+        for (auto const& points : { std::array { Point(-10.0f, -10.0f), Point(10.0f, 10.0f), Point(10.0f, -10.0f) }, std::array { Point(-10.0f, 10.0f), Point(-10.0f, -10.0f), Point(10.0f, -10.0f) } }) {
+            Path triangle;
+            triangle.addTriangle(points[0], points[1], points[2]);
+            g.addTransform(AffineTransform::translation(50.0f, 50.0f));
+            g.fillPath(triangle);
+        }
+    });
+    expect(backend.chunks.size() == 2 && std::abs(backend.chunks[0].y - backend.chunks[1].y) > 0.5f, "Two paths are mixed up if only the signs of their coordinates are different");
+
+    // Everything that is still in use stays the same, while other shapes use all of the memory many times
     draw(AffineTransform::translation(200.0f, 200.0f), drawShape);
     auto const expected = backend.drawn;
     int64 numUploaded = 0;
