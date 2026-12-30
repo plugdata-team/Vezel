@@ -50,7 +50,6 @@ public:
         points.clear();
         subpaths.clear();
 
-        auto const getPoint = [&](float const x, float const y) { return Point(x, y).transformedBy(transform); };
         for (VZPath::Iterator i(path); i.next();) {
             // After the end of a closed subpath, a line continues from its last point, like in JUCE
             if (i.elementType != VZPath::Iterator::startNewSubPath && i.elementType != VZPath::Iterator::closePath && !subpaths.empty() && subpaths.back().closed) {
@@ -59,24 +58,21 @@ public:
                 addPoint(start);
             }
 
+            auto const p1 = Point(i.x1, i.y1).transformedBy(transform), p2 = Point(i.x2, i.y2).transformedBy(transform), p3 = Point(i.x3, i.y3).transformedBy(transform);
+            auto const last = points.empty() ? Point() : points.back();
             switch (i.elementType) {
             case VZPath::Iterator::startNewSubPath:
                 subpaths.push_back({ .first = points.size() });
-                addPoint(getPoint(i.x1, i.y1));
+                addPoint(p1);
                 break;
             case VZPath::Iterator::lineTo:
-                addPoint(getPoint(i.x1, i.y1));
+                addPoint(p1);
                 break;
             case VZPath::Iterator::quadraticTo:
-                if (!points.empty()) {
-                    // Turns into a cubic curve
-                    Point const start = points.back(), control = getPoint(i.x1, i.y1), end = getPoint(i.x2, i.y2);
-                    addBezier(start, start + (control - start) * (2.0f / 3.0f), end + (control - end) * (2.0f / 3.0f), end);
-                }
+                addBezier(last, last + (p1 - last) * (2.0f / 3.0f), p2 + (p1 - p2) * (2.0f / 3.0f), p2);
                 break;
             case VZPath::Iterator::cubicTo:
-                if (!points.empty())
-                    addBezier(points.back(), getPoint(i.x1, i.y1), getPoint(i.x2, i.y2), getPoint(i.x3, i.y3));
+                addBezier(last, p1, p2, p3);
                 break;
             case VZPath::Iterator::closePath:
                 if (!subpaths.empty())
@@ -297,43 +293,17 @@ private:
         subpaths.back().numPoints++;
     }
 
-    // Adaptive forward differencing
+    // In equal steps, so that the lines are at most half of the tolerance away from the curve
     void addBezier(Point const p1, Point const p2, Point const p3, Point const p4)
     {
-        // Power basis
-        auto const a = -p1 + p2 * 3.0f - p3 * 3.0f + p4;
-        auto const b = p1 * 3.0f - p2 * 6.0f + p3 * 3.0f;
-        auto const c = p1 * -3.0f + p2 * 3.0f;
-
-        // Transform to forward difference basis (stepsize 1)
-        auto p = p1, d1 = a + b + c, d2 = a * 6.0f + b * 2.0f, d3 = a * 6.0f;
-
-        constexpr int one = 1 << 10;
-        auto const maxCurvature = tolerance * 4.0f;
-        auto const getCurvature = [&] { return d2.getDistanceSquaredFromOrigin() + d3.getDistanceSquaredFromOrigin(); };
-
-        for (int t = 0, dt = one; t < one; t += dt) {
-            // Halve the step size if we're moving a lot, or overshooting the end
-            while ((getCurvature() > maxCurvature && dt > 1) || t + dt > one) {
-                d1 = d1 * 0.5f - d2 * 0.125f + d3 * 0.0625f;
-                d2 = d2 * 0.25f - d3 * 0.125f;
-                d3 = d3 * 0.125f;
-                dt >>= 1;
-            }
-
-            // Double the step size if we're really flat, and wouldn't overshoot the end
-            while (getCurvature() > 0.0f && getCurvature() < maxCurvature / 32.0f && dt < one && t + 2 * dt <= one) {
-                d1 = d1 * 2.0f + d2;
-                d2 = d2 * 4.0f + d3 * 4.0f;
-                d3 = d3 * 8.0f;
-                dt <<= 1;
-            }
-
-            p += d1;
-            d1 += d2;
-            d2 += d3;
-            addPoint(p);
+        auto const a = p4 - p3 * 3.0f + p2 * 3.0f - p1, b = (p3 - p2 * 2.0f + p1) * 3.0f, c = (p2 - p1) * 3.0f;
+        auto const bend = std::max((p1 - p2 * 2.0f + p3).getDistanceFromOrigin(), (p2 - p3 * 2.0f + p4).getDistanceFromOrigin());
+        auto const n = std::clamp(std::ceil(std::sqrt(1.5f * bend / tolerance)), 1.0f, 1024.0f);
+        for (float i = 1.0f; i < n; i++) {
+            auto const t = i / n;
+            addPoint(((a * t + b) * t + c) * t + p1);
         }
+        addPoint(p4);
     }
 
     // Whether a part of the line can be on top of another part. `width` includes the antialiasing. It can't if every part of it goes
@@ -486,7 +456,7 @@ private:
 
     static constexpr float maxError = 0.05f; // of the curves
     static constexpr float margin = 0.51f; // half a pixel, with space for rounding errors
-    static constexpr float minBandHeight = 6.0f, minGap = 1.0f;
+    static constexpr float minGap = 1.0f;
     static constexpr float cellCost = 150.0f; // how many times the GPU can check one curve for one pixel while the CPU adds one to a cell
 
     struct Curve {
@@ -621,6 +591,7 @@ private:
         if (height <= 0.0f) // a horizontal line, so far away that the margin is a rounding error
             return;
 
+        auto const minBandHeight = std::clamp(8.0f * height / static_cast<float>(n), 3.0f, 6.0f); // lower if there are a lot of curves
         auto const idealHeight = std::max(minBandHeight, std::sqrt(sumY * cellCost / (std::max(1.0f, right - left) * static_cast<float>(n))));
         auto const bandHeight = std::ceil(std::max(std::min(idealHeight, height), height / static_cast<float>(n * 2 + 8))), bandsPerPixel = 1.0f / bandHeight;
         auto const numBands = static_cast<size_t>(std::ceil(height * bandsPerPixel));
@@ -882,7 +853,7 @@ static std::span<T> getSet(std::vector<T>& entries, uint64_t const hash)
 }
 
 // Keeps paths in the memory of the GPU. A path stays the same when it moves, rotates or changes a bit in size, only the shaders know where
-// it is. For every size, it gets scaled to the closest power of two
+// it is. Lines have one size for every power of two, and other shapes have two
 class VZPathCache {
 public:
     explicit VZPathCache(VZBackend& vzBackend)
@@ -910,8 +881,8 @@ public:
     {
         // How many pixels one unit has in the path
         auto const determinant = std::abs(transform.getDeterminant()) * pixelRatio;
-        auto const scaleX = getPowerOfTwo(determinant / std::hypot(transform.mat11, transform.mat01) * 1.01f);
-        auto const scaleY = getPowerOfTwo(determinant / std::hypot(transform.mat10, transform.mat00) * 1.01f);
+        auto const scaleX = getFillScale(determinant / std::hypot(transform.mat11, transform.mat01) * 1.01f);
+        auto const scaleY = getFillScale(determinant / std::hypot(transform.mat10, transform.mat00) * 1.01f);
 
         auto isNew = false;
         auto const& entry = findEntry(getHash(pathHash, std::array { 1.0f, scaleX, scaleY }), [&](Entry& e) {
@@ -1058,6 +1029,13 @@ private:
     static float getPowerOfTwo(float const x)
     {
         return x > 1.0e-9f && x < 1.0e9f ? std::ldexp(1.0f, std::ilogb(x)) : 1.0f;
+    }
+
+    // If this is much smaller than the size on the screen, every pixel has to look at more curves
+    static float getFillScale(float const x)
+    {
+        auto const powerOfTwo = getPowerOfTwo(x);
+        return powerOfTwo * (x < powerOfTwo * std::numbers::sqrt2_v<float> ? 1.0f : std::numbers::sqrt2_v<float>);
     }
 
     template<typename T>

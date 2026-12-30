@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -167,7 +168,8 @@ struct VZBounds {
 // - Quads have two: the position of the left, top, right and bottom side, and then the texture coordinates there
 // - Lines have one for each part, see VZLineFlags
 // - Cells of a path also have two: their position in the same way, and then the first curve, the number of curves, the winding on
-//   their left side, and VZCellFlags. Curves have two for their start, control and end point
+//   their left side, and VZCellFlags. Curves have two for their start, control and end point. The fragment shader gets 24 bits for the
+//   first curve and 16 for the others: it skips curves after the first 65535 in a cell, and the winding starts over past 32767
 // - Lines for custom shaders have four for every 16 parts, see VZWideLineEncoder
 struct VZPathPoint {
     float x, y, z, w;
@@ -229,8 +231,8 @@ struct VZGeometry {
 // 2. draw() adds a call: which points to use, and the uniforms with the transform, paint and clip region. Calls that need the same
 //    settings on the GPU go in one batch, also if there's something in between that they don't overlap with
 // 3. arrange() leaves out what is hidden, and cuts every shape into chunks of up to 16 parts
-// 4. Every batch is one instanced draw, with a chunk per instance. There are no vertex buffers: the vertex shader finds the chunk, and
-//    then reads the points to know where its corners are
+// 4. Every batch is one draw, or more if it has a lot of chunks. There are no vertex buffers: the vertex shader finds the chunk, and then
+//    reads the points to know where its corners are. It doesn't use instances, because mobile GPUs are slow with a lot of small ones
 // 5. Textures for tiles and layers get drawn before the framebuffer that uses them. present() copies what changed to the window
 //
 // Draws shapes with Metal or OpenGL, and combines them into as few draws as possible.
@@ -464,6 +466,7 @@ public:
             area = area.expanded(style.lineWidth * 0.5f * std::max(1.5f, style.miterLimit) + getPixelWidth());
         VZBounds const bounds { area.getX(), area.getY(), area.getRight(), area.getBottom() };
 
+        newBatch.isWideLine = geometry.kind == VZGeometry::Kind::WideLine;
         auto const [uniforms, uniformIndex] = addUniforms(newBatch);
         writeUniforms(uniforms, style, transform);
         auto const unclipped = getUnclippedArea(style.scissor);
@@ -527,6 +530,7 @@ protected:
     struct Batch {
         int singleCall = -1; // set if this is a single big fill
         bool hasPaths = false; // if it draws cells
+        bool isWideLine = false;
         std::optional<VZColour> solidColour; // set if that is the colour of every pixel
         int image = 0;
         VZBlendMode blendMode = VZBlendMode::sourceOver;
@@ -535,17 +539,17 @@ protected:
         VZPoint<int> partsOffset;
         int uniformBlock = 0; // only for OpenGL
         int firstChunk = 0, numChunks = 0;
-        int chunkSize = 0; // the number of parts in the largest one
+        int chunkSize = 0; // the number of parts that every chunk has space for
 
         // In the list of calls
         int firstCall = 0, lastCall = 0;
-        int numCalls = 0;
+        int numCalls = 0, numParts = 0;
         VZBounds bounds;
 
         // Calls without an image can be in a batch with any image
         bool matches(Batch const& other) const
         {
-            return singleCall < 0 && other.singleCall < 0
+            return singleCall < 0 && other.singleCall < 0 && isWideLine == other.isWideLine
                 && uniformBlock == other.uniformBlock && blendMode == other.blendMode && cut == other.cut
                 && parts == other.parts && partsOffset == other.partsOffset
                 && (image == other.image || image == 0 || other.image == 0);
@@ -561,16 +565,30 @@ protected:
         int numUnusedFrames = 0;
     };
 
-    // The GPU draws this many parts of a shape at once, so that it needs fewer instances
-    static constexpr int maxChunkSize = 16;
+    // One draw call has the vertices of this many chunks, with space for 16 parts each. The last 16-bit index would be 0xFFFF, which Metal skips
+    static constexpr int maxChunkSize = 16, chunksPerDraw = 1023;
 
-    // The triangles of a chunk. Every part has four corners: the left and right one at the start, and then those at the end
-    static constexpr auto chunkIndices = [] {
-        std::array<uint16_t, maxChunkSize * 6> indices {};
-        for (size_t i = 0; i < indices.size(); i++)
-            indices[i] = static_cast<uint16_t>(i / 6 * 4 + std::array { 0, 1, 2, 2, 1, 3 }[i % 6]);
+    // The triangles of all those chunks, first with 1 part and then with 2, 4, 8 and 16. Every part has four corners: the left and right one
+    // at the start, and then those at the end. Lines with custom shaders come last, where the end of a part is also the start of the next one
+    static std::vector<uint16_t> getIndices()
+    {
+        std::vector<uint16_t> indices;
+        auto const addChunks = [&](int const size, int const cornersPerPart) {
+            for (int chunk = 0; chunk < chunksPerDraw; chunk++)
+                for (int part = 0; part < size; part++)
+                    for (auto const corner : { 0, 1, 2, 2, 1, 3 })
+                        indices.push_back(static_cast<uint16_t>(chunk * maxChunkSize * 4 + part * cornersPerPart + corner));
+        };
+        for (int size = 1; size <= maxChunkSize; size *= 2)
+            addChunks(size, 4);
+        addChunks(maxChunkSize, 2);
         return indices;
-    }();
+    }
+
+    static size_t getFirstIndex(Batch const& batch)
+    {
+        return static_cast<size_t>(((batch.isWideLine ? maxChunkSize * 2 : batch.chunkSize) - 1) * chunksPerDraw * 6);
+    }
 
     // When the buffer grows, each contiguous range in the old one must still fit without wrapping in the new one
     void limitPointCapacity(int const limit)
@@ -659,12 +677,25 @@ protected:
     void arrange()
     {
         hideCovered();
-        auto const numChunks = std::accumulate(calls.begin(), calls.end(), 0, [](int const sum, Call const& call) { return sum + (call.geometry.numParts + maxChunkSize - 1) / maxChunkSize; });
-        if (numChunks == 0)
+        size_t maxChunks = 0;
+        for (auto& pass : passes) {
+            for (auto& batch : pass.batches) {
+                // Every chunk draws the same number of vertices, so large ones waste a lot of them on small shapes
+                auto const numParts = batch.singleCall >= 0 ? calls[static_cast<size_t>(batch.firstCall)].geometry.numParts : batch.numParts; // hideCovered() can cut it into more
+                batch.chunkSize = batch.isWideLine ? maxChunkSize : std::min(std::bit_ceil(static_cast<unsigned>((numParts + batch.numCalls - 1) / batch.numCalls)), 16u); // those have points for every 16 parts
+                // Every call needs one chunk. Each extra chunk takes another full chunk's worth of parts
+                maxChunks += static_cast<size_t>(batch.numCalls + (numParts - batch.numCalls) / batch.chunkSize);
+            }
+        }
+        if (maxChunks == 0)
             return;
+        if (maxChunks > static_cast<size_t>(maxPointCapacity)) {
+            jassertfalse; // even the chunks alone wouldn't fit
+            return;
+        }
 
         uint64_t address = 0;
-        auto* chunk = addPoints(static_cast<size_t>(numChunks), address);
+        auto* chunk = addPoints(maxChunks, address);
         auto index = getIndex(address);
         for (auto& pass : passes) {
             for (auto& batch : pass.batches) {
@@ -672,15 +703,16 @@ protected:
                 for (int i = batch.firstCall; i >= 0; i = calls[static_cast<size_t>(i)].next) {
                     auto const& [geometry, bounds, uniforms, layer, canSplit, next] = calls[static_cast<size_t>(i)];
                     auto const firstPoint = getIndex(geometry.address);
-                    for (int part = 0; part < geometry.numParts; part += maxChunkSize, index++) {
-                        auto const size = std::min(geometry.numParts - part, maxChunkSize);
+                    for (int part = 0; part < geometry.numParts; part += batch.chunkSize, index++) {
+                        auto const size = std::min(geometry.numParts - part, batch.chunkSize);
                         *chunk++ = { static_cast<float>(uniforms), static_cast<float>(firstPoint + geometry.getFirstPoint(part)), static_cast<float>(static_cast<int>(geometry.kind) + size * 4), static_cast<float>(firstPoint) };
-                        batch.chunkSize = std::max(batch.chunkSize, size);
                     }
                 }
                 batch.numChunks = index - batch.firstChunk;
             }
         }
+        jassert(index - getIndex(address) <= static_cast<int>(maxChunks));
+        nextPoint = address + static_cast<uint64_t>(index - getIndex(address));
     }
 
     void drawBatches(Pass const& pass, VZRectangle<int> const visibleArea)
@@ -784,7 +816,7 @@ protected:
     bool areTilesFull = false, clearTiles = false;
     int tileGeneration = 0, framesUntilTilesReset = 0;
     std::chrono::steady_clock::time_point lastTilesReset;
-    int maxPointCapacity = 1 << 24; // the shaders can't count further with floats
+    int maxPointCapacity = 1 << 24; // the shaders can't count further with floats, or with the 24 bits that a cell has for it
     int pointCapacity = 0;
 
 private:
@@ -977,6 +1009,7 @@ private:
         batch->hasPaths = batch->hasPaths || call.geometry.kind == VZGeometry::Kind::Cells;
         batch->lastCall = index;
         batch->numCalls++;
+        batch->numParts += call.geometry.numParts;
         batch->bounds.include(call.bounds);
         calls.push_back(call);
     }

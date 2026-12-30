@@ -70,7 +70,8 @@ public:
         pathFragmentFunction = Function([library newFunctionWithName:@"pathFragmentShader"]);
         singleFragmentFunction = Function([library newFunctionWithName:@"singleFragmentShader"]);
         solidFragmentFunction = Function([library newFunctionWithName:@"solidFragmentShader"]);
-        indexBuffer = Owned<id<MTLBuffer>>([device newBufferWithBytes:chunkIndices.data() length:sizeof(chunkIndices) options:MTLResourceStorageModeShared]);
+        auto const indices = getIndices();
+        indexBuffer = Owned<id<MTLBuffer>>([device newBufferWithBytes:indices.data() length:indices.size() * sizeof(uint16_t) options:MTLResourceStorageModeShared]);
 
         constexpr uint32_t transparent = 0;
         emptyTexture = createTexture(VZPixelFormat::ARGB, 1, 1, 0, &transparent);
@@ -525,8 +526,11 @@ private:
         } else {
             [encoder setRenderPipelineState:batch.hasPaths ? activePipelines->path : activePipelines->normal];
         }
-        [encoder setVertexBytes:&batch.firstChunk length:sizeof(int) atIndex:FirstChunk];
-        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:batch.chunkSize * 6 indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer indexBufferOffset:0 instanceCount:batch.numChunks];
+        for (int i = 0; i < batch.numChunks; i += chunksPerDraw) {
+            auto const firstChunk = batch.firstChunk + i, numIndices = std::min(batch.numChunks - i, chunksPerDraw) * batch.chunkSize * 6;
+            [encoder setVertexBytes:&firstChunk length:sizeof(int) atIndex:FirstChunk];
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:static_cast<NSUInteger>(numIndices) indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer indexBufferOffset:getFirstIndex(batch) * sizeof(uint16_t)];
+        }
     }
 
     CAMetalLayer* const layer;

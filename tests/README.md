@@ -99,7 +99,7 @@ A GPU lowers its clock if there's little to do, which makes the same frame take 
 
 ## Work
 
-`--work` counts draw calls, uploads and layer pixels. These are the same every time, so they show a regression without any noise. `--check` tests if Vezel doesn't do more work than necessary, and also runs with `ctest`. `--capture=FOLDER` saves an image of each benchmark, to see if the renderers draw the same.
+`--work` counts draw calls, vertices, uploads and layer pixels. These are the same every time, so they show a regression without any noise. `--check` tests if Vezel doesn't do more work than necessary, and also runs with `ctest`. `--capture=FOLDER` saves an image of each benchmark, to see if the renderers draw the same.
 
 ## Adding a benchmark
 

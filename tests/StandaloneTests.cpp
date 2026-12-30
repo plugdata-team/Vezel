@@ -118,7 +118,7 @@ void testTextLayout()
             underlined.setUnderline(isUnderlined);
             g.setFont(underlined);
             g.drawText("abc", { 10.0f, 10.0f, 100.0f, 20.0f }, VZJustification::centredLeft);
-        })).drawn.size();
+        })).numVertices;
     };
     expect(draw(false) > 0 && draw(true) > draw(false), "Text isn't drawn or underlined");
 }

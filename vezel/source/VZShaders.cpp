@@ -10,6 +10,7 @@
 // PATHS         if there are cells of paths, other shapes are faster without this
 // SINGLE_CALL   for drawing one call. The GPU can load its uniforms ahead of time, which is faster for big fills
 // SOLID_COLOUR  for filling with one opaque colour
+// POINT_BUFFER  if the points are in a buffer instead of a normal texture
 // Metal compiles all of it at once, and has a function for each of the options
 // CUSTOM_FUNCTIONS and CUSTOM_CASES are where VZBackend::compileShaders() puts the source of every VZShader
 static constexpr auto shaderSource = R"(
@@ -108,6 +109,10 @@ layout(std140) uniform Calls {
 uniform vec4 view;
 
 // Mirrors VZPathPoint. OpenGL 3.2 and ES 3 can only read this many of them from a texture
+#ifdef POINT_BUFFER
+uniform samplerBuffer points;
+#define getPoint(index) texelFetch(points, index)
+#else
 uniform highp sampler2D points;
 
 vec4 getPoint(int index)
@@ -115,6 +120,7 @@ vec4 getPoint(int index)
     uint i = uint(index), n = uint(POINTS_PER_ROW); // unsigned, because that divides faster
     return texelFetch(points, ivec2(i % n, i / n), 0);
 }
+#endif
 #endif
 
 // Mirrors VZCellFlags, the last one is only for the shaders
@@ -128,7 +134,7 @@ vec4 getPoint(int index)
 struct VertexOutput {
     vec4 gl_Position [[position]];
     vec4 texCoords [[center_no_perspective]], localPos [[center_no_perspective]];
-    ivec4 cell [[flat]];
+    ivec2 cell [[flat]];
     int callIndex [[flat]];
 };
 
@@ -136,7 +142,7 @@ struct VertexOutput {
 #        define FINISH return result
 #    else
 noperspective out vec4 texCoords, localPos;
-flat out ivec4 cell;
+flat out ivec2 cell;
 flat out int callIndex;
 
 #        define OUT(name) name
@@ -208,33 +214,38 @@ vec2 getDirection(Transform t, vec2 d)
     return normalize(vec2(d.x * t.mat00 + d.y * t.mat01, d.x * t.mat10 + d.y * t.mat11));
 }
 
-// Has no vertices. Every instance is a chunk of a shape: some parts that are behind each other in the points, with four corners each.
+// Has no vertices, only 64 numbers for every chunk of a shape: some parts that are behind each other in the points, with four corners each.
 // See VZBackend::arrange()
 #    ifdef __METAL_VERSION__
-vertex VertexOutput vertexShader(uint gl_VertexID [[vertex_id]], uint gl_InstanceID [[instance_id]], constant vec4& view [[buffer(0)]], constant Uniforms* calls [[buffer(1)]],
+vertex VertexOutput vertexShader(uint gl_VertexID [[vertex_id]], constant vec4& view [[buffer(0)]], constant Uniforms* calls [[buffer(1)]],
     device const vec4* points [[buffer(2)]], constant int& firstChunk [[buffer(3)]])
 {
     VertexOutput result;
 #    else
+#        ifdef GL_ES
 uniform int firstChunk;
+#        endif
 
 void main()
 {
+#        ifndef GL_ES
+    int firstChunk = 0; // gl_VertexID starts at the base vertex instead, which OpenGL ES 3.0 doesn't have
+#        endif
 #    endif
-    vec4 chunk = getPoint(firstChunk + int(gl_InstanceID));
-    int part = int(gl_VertexID) / 4, id = int(gl_VertexID) % 4, index = int(chunk.x), first = int(chunk.y), kind = int(chunk.z) % 4;
+    vec4 chunk = getPoint(firstChunk + int(gl_VertexID) / 64);
+    int part = int(gl_VertexID) % 64 / 4, id = int(gl_VertexID) % 4, index = int(chunk.x), first = int(chunk.y), kind = int(chunk.z) % 4;
     vec2 pos = vec2(0.0f);
     vec4 coords = vec4(0.5f, 1.0f, 0.0f, 0.0f);
     OUT(callIndex) = index;
-    OUT(cell) = ivec4(0);
+    OUT(cell) = ivec2(0);
 
     if (part >= int(chunk.z) / 4) {
         // This chunk has fewer parts than the others, so there's nothing to draw
     } else if (kind == WIDE_LINE) {
-        // A part of a curve, see VZWideLineEncoder. The end of the chunk can be past the end of the curve
+        // A part of a curve, see VZWideLineEncoder. Its corners are also those of the next part. The end of the chunk can be past the end of the curve
         Transform t = calls[index].transform;
         vec4 p01 = getPoint(first), p23 = getPoint(first + 1), neighbours = getPoint(first + 2), info = getPoint(first + 3);
-        float current = min(info.y + float(part + id / 2), info.z), u = current / info.z, s = 1.0f - u, side = id % 2 == 0 ? 1.0f : -1.0f;
+        float current = min(info.y + float(int(gl_VertexID) % 64 / 2), info.z), u = current / info.z, s = 1.0f - u, side = id % 2 == 0 ? 1.0f : -1.0f;
         bool isStart = current == 0.0f;
         vec2 slope = getSlope(p01, p23, u), next = isStart ? neighbours.xy : neighbours.zw;
         vec2 d = getDirection(t, dot(slope, slope) == 0.0f ? p23.zw - p01.xy : slope), offset = getNormal(d);
@@ -278,7 +289,8 @@ void main()
                 area += (isSwapped ? vec4(-1.0f, 0.0f, 1.0f, 0.0f) : vec4(0.0f, -1.0f, 0.0f, 1.0f)) * (0.02f * size.xyxy + abs(area) * 1.5e-7f);
                 flags += ROTATED;
             }
-            OUT(cell) = ivec4(int(chunk.w) + int(info.x), int(info.y), int(info.z), flags);
+            // Smaller is faster, so these are packed. See VZPathPoint for the limits
+            OUT(cell) = ivec2((int(chunk.w) + int(info.x)) | (flags << 24), min(int(info.y), 0xFFFF) | (int(info.z) * 0x10000));
         } else {
             coords.xy = vec2(isRight ? info.z : info.x, isBottom ? info.w : info.y);
         }
@@ -390,13 +402,13 @@ struct FragmentShader {
     vec4 view;
     device const vec4* points;
     vec4 gl_FragCoord, texCoords, localPos;
-    ivec4 cell;
+    ivec2 cell;
     float pathCoverage;
 #    else
 uniform sampler2D tex;
 uniform int singleCall;
 noperspective in vec4 texCoords, localPos;
-flat in ivec4 cell;
+flat in ivec2 cell;
 flat in int callIndex;
 out vec4 outColour;
 float pathCoverage;
@@ -411,11 +423,15 @@ float pathCoverage;
 // fringeCoord  x is the coverage from 0 to 1 and back to 0 across a line, y the coverage at its ends. Text and shadows use it as texture coordinates
 // scissorPos   the position relative to the scissor
 // paintPos     the position relative to the paint
-// cell         its first curve, the number of curves, the winding on its left side and flags, which are 0 if this isn't a path
+// cell...      its first curve, the number of curves, the winding on its left side and flags, which are 0 if this isn't a path
 // pathCoverage how much of the pixel is inside of that path
 #    define fringeCoord texCoords.xy
 #    define scissorPos localPos.xy
 #    define paintPos localPos.zw
+#    define cellStart (cell.x & 0xFFFFFF)
+#    define cellCurves (cell.y & 0xFFFF)
+#    define cellWinding (cell.y >> 16)
+#    define cellFlags (cell.x >> 24)
 
 vec4 convertColour(int argb)
 {
@@ -462,7 +478,7 @@ float getDashes(vec2 pos, float dashLength, float thickness)
 // Stroke - from [0..1] to clipped pyramid, where the slope is 1px.
 float strokeMask()
 {
-    if (cell.w != 0)
+    if (cellFlags != 0)
         return pathCoverage;
     return min(1.0f, (1.0f - abs(fringeCoord.x * 2.0f - 1.0f)) * uniforms.strokeMultiplier) * min(1.0f, fringeCoord.y);
 }
@@ -680,11 +696,11 @@ float getOverlapCoverage(float area, vec2 pixel, vec2 scale)
 {
     vec4 y1 = vec4(0.5f, 1.5f, 2.5f, 3.5f) / 8.0f, y2 = y1 + 0.5f;
     vec4 x1 = vec4(0.5f, 4.5f, 2.5f, 6.5f) / 16.0f, x2 = x1 + 0.0625f;
-    vec4 w0 = vec4(float(cell.z)), w1 = w0, w2 = w0, w3 = w0;
-    bool isLine = (cell.w & ONLY_LINES) != 0;
-    for (int i = 0; i < cell.y; i++) {
-        vec4 p01 = getPoint(cell.x + (isLine ? i : i * 2));
-        vec2 p0 = p01.xy * scale - pixel, p1 = p01.zw * scale - pixel, p2 = isLine ? p1 : getPoint(cell.x + i * 2 + 1).xy * scale - pixel;
+    vec4 w0 = vec4(float(cellWinding)), w1 = w0, w2 = w0, w3 = w0;
+    bool isLine = (cellFlags & ONLY_LINES) != 0;
+    for (int i = 0; i < cellCurves; i++) {
+        vec4 p01 = getPoint(cellStart + (isLine ? i : i * 2));
+        vec2 p0 = p01.xy * scale - pixel, p1 = p01.zw * scale - pixel, p2 = isLine ? p1 : getPoint(cellStart + i * 2 + 1).xy * scale - pixel;
         if (min(p0.x, p2.x) >= 1.0f)
             break; // curves are sorted by where they start, so the others are on the right too
         if (max(p0.y, p2.y) <= 0.0f || min(p0.y, p2.y) >= 1.0f)
@@ -729,19 +745,19 @@ vec2 getCentre()
 float getPathCoverage()
 {
     vec2 pixel = texCoords.xy, scale = texCoords.zw;
-    if ((cell.w & ROTATED) != 0) {
-        vec2 centre = (cell.w & SWAPPED) != 0 ? getCentre().yx : getCentre();
+    if ((cellFlags & ROTATED) != 0) {
+        vec2 centre = (cellFlags & SWAPPED) != 0 ? getCentre().yx : getCentre();
         if (centre.y < texCoords.x || centre.y >= texCoords.y)
             return 0.0f;
         pixel = centre * scale - 0.5f;
     }
 
-    float area = float(cell.z);
-    bool onlyLines = (cell.w & ONLY_LINES) != 0;
+    float area = float(cellWinding);
+    bool onlyLines = (cellFlags & ONLY_LINES) != 0;
     vec2 heights = vec2(0.0f); // of the edges that go down and up in this pixel
-    for (int i = 0; i < cell.y; i++) {
-        vec4 p01 = getPoint(cell.x + (onlyLines ? i : i * 2));
-        vec2 p0 = p01.xy * scale - pixel, p2 = (onlyLines ? p01.zw : getPoint(cell.x + i * 2 + 1).xy) * scale - pixel;
+    for (int i = 0; i < cellCurves; i++) {
+        vec4 p01 = getPoint(cellStart + (onlyLines ? i : i * 2));
+        vec2 p0 = p01.xy * scale - pixel, p2 = (onlyLines ? p01.zw : getPoint(cellStart + i * 2 + 1).xy) * scale - pixel;
         float top = clamp(p0.y, 0.0f, 1.0f), bottom = clamp(p2.y, 0.0f, 1.0f), height = bottom - top; // where it enters and leaves the pixel
         if (height == 0.0f || min(p0.x, p2.x) >= 1.0f)
             continue;
@@ -777,7 +793,7 @@ float getPathCoverage()
 
     area = abs(area);
     area = uniforms.lineLength != 0.0f ? 1.0f - abs(mod(area, 2.0f) - 1.0f) : min(area, 1.0f); // even-odd or non-zero
-    return (cell.w & OVERLAPS) != 0 && max(heights.x, heights.y) > 1.01f ? getOverlapCoverage(area, pixel, scale) : area; // edges that are connected are never higher than the pixel
+    return (cellFlags & OVERLAPS) != 0 && max(heights.x, heights.y) > 1.01f ? getOverlapCoverage(area, pixel, scale) : area; // edges that are connected are never higher than the pixel
 }
 
 // How much of the pixel is inside of the clip region
@@ -794,7 +810,7 @@ float getScissorCoverage()
 
 vec4 shade(bool hasPaths)
 {
-    pathCoverage = hasPaths && cell.w != 0 ? getPathCoverage() : 1.0f;
+    pathCoverage = hasPaths && cellFlags != 0 ? getPathCoverage() : 1.0f;
     vec4 colour = hasPaths && uniforms.type == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
     return colour * getScissorCoverage();
 }

@@ -1382,13 +1382,13 @@ private:
     OpenGLContext context;
 };
 
-OffscreenBackend createGLBackend()
+OffscreenBackend createGLBackend(bool const canUseBufferTexture = true)
 {
     auto const window = std::make_shared<GLWindow>();
     if (!window->activate())
         return {};
 
-    auto backend = std::make_unique<GLBackend>();
+    auto backend = std::make_unique<GLBackend>(canUseBufferTexture);
     if (!backend->isValid())
         return {};
 
@@ -1809,6 +1809,7 @@ std::vector<RendererType> createRendererTypes()
 #endif
 #if VEZEL_GL
     types.push_back({ "gl", "Vezel with OpenGL", true, [](float s) { return createGPURenderer(createGLBackend(), false, s); } });
+    types.push_back({ "gl-texture", "Vezel with OpenGL, for drivers without large buffer textures", false, [](float s) { return createGPURenderer(createGLBackend(false), false, s); } });
     types.push_back({ "gl-juce", "Vezel with OpenGL, through juce::Graphics like a normal paint()", false, [](float s) { return createGPURenderer(createGLBackend(), true, s); } });
 #endif
     types.push_back({ "threaded", "Vezel with JUCE's software renderer on multiple threads", true, [](float s) { return std::make_unique<ThreadedRenderer>(false, s); } });
@@ -1940,9 +1941,22 @@ void checkWaitingUploads()
     }
 }
 
+void checkGlyphLimit()
+{
+    TestBackend backend;
+    VZGlyphAtlas atlas(backend);
+    Font const font = FontOptions(14.0f);
+    auto const glyph = font.getTypefacePtr()->getNominalGlyphForCodepoint('W').value_or(1);
+    for (uint32_t fontId = 0; !atlas.clearIfFull(); fontId++)
+        atlas.getIndex(font, fontId, glyph);
+    expect(backend.created == 32 && backend.deleted == 32 && atlas.getGeneration() == 1, "The glyph atlas has another limit, or didn't delete all of its images");
+    expect(atlas[atlas.getIndex(font, 0, glyph)].image != 0 && backend.created == 33, "A glyph wasn't added again");
+}
+
 void checkPathCache()
 {
     auto const renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    renderer->getBackend().createFramebuffer(400, 400);
     auto const& backend = getBackend(renderer);
     VZGraphicsContext context(renderer);
     VZGraphics g(context);
@@ -1962,11 +1976,14 @@ void checkPathCache()
     };
 
     // Moving, rotating and zooming a bit only changes the transform. What's left is which shapes to draw
+    int numTimes = 0;
     for (int i = 0; i < 100; ++i) {
         auto const amount = static_cast<float>(i) * 0.01f;
-        auto const numUploaded = getNumUploaded(AffineTransform::scale(1.1f + amount * 0.5f).rotated(amount * 10.0f).translated(200.0f + amount * 100.0f, 200.0f), true);
-        expect(i == 0 || numUploaded < 20, "A path that only moves gets uploaded again");
+        auto const numUploaded = getNumUploaded(AffineTransform::scale(1.1f + amount * 0.85f).rotated(amount * 10.0f).translated(200.0f + amount * 100.0f, 200.0f), true);
+        expect(i == 0 || i > 33 || numUploaded < 20, "A path that only moves gets uploaded again");
+        numTimes += numUploaded < 20 ? 0 : 1;
     }
+    expect(numTimes == 2, "A path isn't uploaded twice while it gets almost two times as large");
     for (int i = 0; i < 10; ++i) {
         auto const numUploaded = getNumUploaded(AffineTransform::rotation(0.5f).scaled(2.0f, 1.0f).translated(200.0f + static_cast<float>(i), 200.0f), false);
         expect(i == 0 || numUploaded < 20, "A skewed path that only moves gets uploaded again");
@@ -2039,6 +2056,14 @@ void checkLines()
 
 void checkFills()
 {
+    // Two points and one chunk per rectangle fit in an eighth of the first buffer
+    auto const rectangles = drawFrame([](VZGraphics& g) {
+        g.setColour(Colours::blue.withAlpha(0.5f));
+        for (int i = 0; i < 2500; ++i)
+            g.fillRect(Rectangle<int>(i % 50 * 8, i / 50 * 8, 7, 7));
+    });
+    expect(getBackend(rectangles).chunks.size() == 2500 && getBackend(rectangles).memory.size() == 65536, "Small rectangles grow the point buffer before they need to");
+
     VZPathEncoder encoder;
     Path circle;
     circle.addEllipse(0.0f, 0.0f, 200.0f, 200.0f);
@@ -2074,6 +2099,14 @@ void checkFills()
         });
         expect(getBackend(opaque).solidBatches == 1, "The inside of a large path is blended");
     }
+
+    auto const mixed = drawFrame([](VZGraphics& g) {
+        g.setColour(Colours::white);
+        for (int i = 0; i < 1000; ++i)
+            g.fillRect(Rectangle<float>(static_cast<float>(i % 40) * 5.0f, static_cast<float>(i / 40) * 5.0f, 4.0f, 4.0f));
+        g.drawText("A lot of letters that are all in one shape", { 0, 200, 300, 20 }, Justification::centredLeft);
+    });
+    expect(getBackend(mixed).numVertices < 10'000, "Small shapes have as many vertices as the largest one");
 }
 
 void checkLayers()
@@ -2162,7 +2195,7 @@ void checkTiles()
     VZGraphicsContext context(renderer);
 
     // Returns how many tiles it made in this many frames
-    auto const draw = [&](int const numFrames, int const numShapes, float const size, std::function<AffineTransform(int)> const& getTransform, Colour const colour = Colours::white) {
+    auto const draw = [&](int const numFrames, int const numShapes, float const size, std::function<AffineTransform(int)> const& getTransform, Colour const colour = Colours::white, int const numPoints = 8) {
         backend.newTiles = 0;
         for (int frame = 0; frame < numFrames; ++frame) {
             VZGraphics g(context);
@@ -2170,7 +2203,7 @@ void checkTiles()
             g.setColour(colour);
             for (int i = 0; i < numShapes; ++i) {
                 Path star;
-                star.addStar({ 50.0f, 50.0f }, 8, size * 0.5f, size, static_cast<float>(i));
+                star.addStar({ 50.0f, 50.0f }, numPoints, size * 0.5f, size, static_cast<float>(i));
                 g.fillPath(star, getTransform(frame));
             }
             renderer->runTasks();
@@ -2186,6 +2219,14 @@ void checkTiles()
     expect(draw(3, 200, 10.0f, [](int) { return AffineTransform::translation(0.5f, 0.0f); }) == 0, "Tiles don't wait until they are worth it");
     expect(draw(20, 200, 10.0f, [](int) { return AffineTransform::translation(0.5f, 0.0f); }) == 200, "Shapes that stay the same don't get one tile");
     expect(draw(20, 200, 10.0f, [](int const frame) { return AffineTransform::translation(static_cast<float>(frame) + 0.5f, 7.0f); }, Colours::red) == 0, "Tiles can't move by whole pixels or change their colour");
+    expect(draw(20, 5, 60.0f, [](int) { return AffineTransform(); }, Colours::white, 300) == 5, "Large shapes don't get tiles if they are complicated");
+
+    // The window can be a pixel narrower than its scale suggests. Moving by 2000 then moves by 1999.5 pixels
+    backend.createFramebuffer(3999, 4000);
+    expect(draw(20, 200, 10.0f, [](int) { return AffineTransform::translation(0.5f, 0.0f); }) == 200, "Tiles still use the old framebuffer scale");
+    expect(draw(20, 200, 10.0f, [](int const frame) { return AffineTransform::translation(static_cast<float>(frame) + 0.5f, 0.0f); }) == 0, "Rounding the window size stops tiles from scrolling by whole pixels");
+    expect(draw(20, 200, 10.0f, [](int) { return AffineTransform::translation(2000.5f, 0.0f); }) == 200, "Tiles moved by half a pixel still have their old pixels");
+    backend.createFramebuffer(4000, 4000);
 
     // More than what fits in the texture, that shouldn't start all over again in every frame
     expect(draw(40, 1500, 49.0f, [](int) { return AffineTransform(); }) < 1500 * 4, "Tiles that don't fit are made again too often");
@@ -2195,6 +2236,7 @@ int checkWork()
 {
     checkTextureCache();
     checkWaitingUploads();
+    checkGlyphLimit();
     checkPathCache();
     checkTiles();
     checkTextCache();
@@ -2212,7 +2254,7 @@ void printWork(std::vector<Benchmark> const& benchmarks)
 {
     constexpr int scale = 2, width = Benchmarks::width, height = Benchmarks::height;
     std::cout << std::left << std::setw(40) << "per frame" << std::right;
-    for (auto const* title : { "draws", "parts", "uploaded kB", "layer Mpx", "images" })
+    for (auto const* title : { "draws", "parts", "vertices", "uploaded kB", "layer Mpx", "images" })
         std::cout << std::setw(13) << title;
     std::cout << '\n';
 
@@ -2226,7 +2268,7 @@ void printWork(std::vector<Benchmark> const& benchmarks)
         for (int frame = 0; frame < 4; ++frame) {
             auto const isPartial = frame > 0 && !benchmark.damage.empty();
             auto const areas = isPartial ? benchmark.damage : std::vector { Rectangle<int>(width, height) };
-            backend.numDraws = backend.layerPixels = backend.created = backend.updated = 0;
+            backend.numDraws = backend.numVertices = backend.layerPixels = backend.created = backend.updated = 0;
             context.beginFrame(g, scale, areas);
             g.reduceClipRegion(Rectangle<int>(width, height));
             scene.vezel(g, frame);
@@ -2241,7 +2283,7 @@ void printWork(std::vector<Benchmark> const& benchmarks)
         int numParts = 0;
         for (auto const& chunk : backend.chunks)
             numParts += static_cast<int>(chunk.z) / 4;
-        std::cout << std::left << std::setw(40) << benchmark.name << std::right << std::fixed << std::setw(13) << backend.numDraws << std::setw(13) << numParts
+        std::cout << std::left << std::setw(40) << benchmark.name << std::right << std::fixed << std::setw(13) << backend.numDraws << std::setw(13) << numParts << std::setw(13) << backend.numVertices
                   << std::setprecision(1) << std::setw(13) << static_cast<double>(backend.numUploaded) * sizeof(VZPathPoint) / 1024.0 << std::setprecision(2) << std::setw(13) << backend.layerPixels / 1.0e6
                   << std::setw(13) << backend.created + backend.updated << std::endl;
     }

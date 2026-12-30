@@ -22,7 +22,7 @@ struct TestBackend final : VZBackend {
     int layerPixels = 0; // in the textures of layers
     int solidBatches = 0; // that don't need blending
     int newTiles = 0;
-    int numDraws = 0;
+    int numDraws = 0, numVertices = 0;
     VZColour firstPixel; // of the last image, premultiplied
     std::map<int, VZColour> firstPixels; // of every image
     std::vector<VZRectangle<int>> scissors;
@@ -115,6 +115,7 @@ struct TestBackend final : VZBackend {
     void draw(Batch const& batch) override
     {
         ++numDraws;
+        numVertices += batch.numChunks * (batch.isWideLine ? 2 + batch.chunkSize * 2 : batch.chunkSize * 4);
         for (auto const& chunk : std::span(memory).subspan(static_cast<size_t>(batch.firstChunk), static_cast<size_t>(batch.numChunks))) {
             auto const numPoints = VZGeometry { .kind = static_cast<VZGeometry::Kind>(static_cast<int>(chunk.z) % 4), .numParts = static_cast<int>(chunk.z) / 4 }.getNumPoints();
             auto const points = std::span(memory).subspan(static_cast<size_t>(chunk.y), static_cast<size_t>(numPoints));

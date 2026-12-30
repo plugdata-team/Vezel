@@ -91,10 +91,21 @@ static constexpr GLenum timeElapsed = GL_TIME_ELAPSED_EXT;
 
 class GLBackend final : public VZBackend {
 public:
-    GLBackend()
+    explicit GLBackend(bool const canUseBufferTexture = true)
     {
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &screenFramebuffer);
         glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxImageSize);
+        limitPointCapacity(maxImageSize * pointsPerRow);
+
+#if !VEZEL_GLES
+        // Some drivers only support small ones
+        GLint maxBufferTextureSize = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &maxBufferTextureSize);
+        if (canUseBufferTexture && maxBufferTextureSize >= maxPointCapacity)
+            pointTarget = GL_TEXTURE_BUFFER;
+#else
+        static_cast<void>(canUseBufferTexture); // needs a newer version than ES 3.0
+#endif
 
         // Whole multiples of 16 satisfy any GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
         GLint maxBlockSize = 16384;
@@ -119,15 +130,14 @@ public:
             return;
         }
 
-        limitPointCapacity(maxImageSize * pointsPerRow);
-
         // Only has indices, the shader finds everything else
         glGenBuffers(1, &uniformBuffer.id);
         glGenBuffers(1, &indexBuffer);
         glGenVertexArrays(1, &vertexArray);
         glBindVertexArray(vertexArray);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBuffer);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(chunkIndices), chunkIndices.data(), GL_STATIC_DRAW);
+        auto const indices = getIndices();
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indices.size() * sizeof(uint16_t)), indices.data(), GL_STATIC_DRAW);
 
         constexpr float corners[] = { -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f };
         glGenVertexArrays(1, &blitVertexArray);
@@ -148,7 +158,7 @@ public:
     {
         for (auto const program : { normalShader.program, pathShader.program, singleShader.program, solidShader.program, blitProgram })
             glDeleteProgram(program);
-        for (auto const buffer : { indexBuffer, uniformBuffer.id, blitBuffer })
+        for (auto const buffer : { indexBuffer, uniformBuffer.id, blitBuffer, pointBuffer })
             glDeleteBuffers(1, &buffer);
         for (auto const array : { vertexArray, blitVertexArray })
             glDeleteVertexArrays(1, &array);
@@ -304,7 +314,7 @@ public:
             glBindVertexArray(0);
             glUseProgram(0);
             glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            glBindTexture(pointTarget, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, 0);
         }
@@ -381,7 +391,7 @@ private:
 
     Shader createShader(std::string const& source, std::string const& option, std::string& error) const
     {
-        auto const program = createProgram(source.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + option, {}, error);
+        auto const program = createProgram(source.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + (pointTarget != GL_TEXTURE_2D ? "#define POINT_BUFFER\n" : "") + option, {}, error);
         if (!program)
             return {};
 
@@ -509,12 +519,40 @@ private:
         glActiveTexture(GL_TEXTURE1);
         if (!pointTexture) {
             glGenTextures(1, &pointTexture);
-            glBindTexture(GL_TEXTURE_2D, pointTexture);
-            for (auto const filter : { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER })
-                glTexParameteri(GL_TEXTURE_2D, filter, GL_NEAREST);
+            glBindTexture(pointTarget, pointTexture);
+            if (pointTarget != GL_TEXTURE_2D)
+                glGenBuffers(1, &pointBuffer);
+            else
+                for (auto const filter : { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER })
+                    glTexParameteri(GL_TEXTURE_2D, filter, GL_NEAREST);
         }
 
-        glBindTexture(GL_TEXTURE_2D, pointTexture);
+        glBindTexture(pointTarget, pointTexture);
+#if !VEZEL_GLES
+        if (pointTarget == GL_TEXTURE_BUFFER)
+            uploadToBufferTexture();
+        else
+#endif
+            uploadToTexture();
+        glActiveTexture(GL_TEXTURE0);
+    }
+
+#if !VEZEL_GLES
+    void uploadToBufferTexture()
+    {
+        constexpr auto pointSize = static_cast<GLsizeiptr>(sizeof(VZPathPoint));
+        glBindBuffer(GL_TEXTURE_BUFFER, pointBuffer);
+        if (std::exchange(textureCapacity, pointCapacity) != pointCapacity) {
+            glBufferData(GL_TEXTURE_BUFFER, pointCapacity * pointSize, nullptr, GL_DYNAMIC_DRAW);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, pointBuffer);
+        }
+        uploadPoints([this](int const first, int const n) { glBufferSubData(GL_TEXTURE_BUFFER, first * pointSize, n * pointSize, pointCopy.data() + first); });
+        glBindBuffer(GL_TEXTURE_BUFFER, 0);
+    }
+#endif
+
+    void uploadToTexture()
+    {
         setUnpackRowLength(4, 0);
         if (std::exchange(textureCapacity, pointCapacity) != pointCapacity)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, pointsPerRow, pointCapacity / pointsPerRow, 0, GL_RGBA, GL_FLOAT, nullptr);
@@ -529,8 +567,8 @@ private:
                 n -= width * rows;
             }
         });
-        glActiveTexture(GL_TEXTURE0);
     }
+
     static void deleteFramebuffer(Framebuffer const& framebuffer)
     {
         glDeleteFramebuffers(1, &framebuffer.id);
@@ -663,8 +701,18 @@ private:
             glUniform4f(shader.colour, colour->getFloatRed(), colour->getFloatGreen(), colour->getFloatBlue(), 1.0f);
         else if (batch.singleCall >= 0)
             glUniform1i(shader.singleCall, batch.singleCall);
-        glUniform1i(shader.firstChunk, batch.firstChunk);
-        glDrawElementsInstanced(GL_TRIANGLES, batch.chunkSize * 6, GL_UNSIGNED_SHORT, nullptr, batch.numChunks);
+
+        for (int i = 0; i < batch.numChunks; i += chunksPerDraw) {
+            auto const numIndices = std::min(batch.numChunks - i, chunksPerDraw) * batch.chunkSize * 6;
+            auto* const indices = reinterpret_cast<void*>(getFirstIndex(batch) * sizeof(uint16_t));
+#if VEZEL_GLES
+            glUniform1i(shader.firstChunk, batch.firstChunk + i);
+            glDrawElements(GL_TRIANGLES, numIndices, GL_UNSIGNED_SHORT, indices);
+#else
+            // Faster than a uniform that changes in every batch
+            glDrawElementsBaseVertex(GL_TRIANGLES, numIndices, GL_UNSIGNED_SHORT, indices, (batch.firstChunk + i) * maxChunkSize * 4);
+#endif
+        }
     }
 
     static constexpr int pointsPerRow = 2048; // every GPU supports textures that are this wide
@@ -672,7 +720,8 @@ private:
     Shader normalShader, pathShader, singleShader, solidShader;
     Buffer uniformBuffer;
     GLuint vertexArray = 0, indexBuffer = 0;
-    GLuint pointTexture = 0;
+    GLenum pointTarget = GL_TEXTURE_2D; // or GL_TEXTURE_BUFFER, then the texture reads from pointBuffer
+    GLuint pointTexture = 0, pointBuffer = 0;
     int textureCapacity = 0;
     std::vector<VZPathPoint> pointCopy; // what is in the texture
     GLuint blitProgram = 0, blitVertexArray = 0, blitBuffer = 0;
