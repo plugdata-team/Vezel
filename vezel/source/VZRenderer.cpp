@@ -1144,6 +1144,7 @@ public:
         int image = 0;
         float x = 0.0f, y = 0.0f, width = 0.0f, height = 0.0f; // in ems
         VZPoint coordinates {}; // in the image
+        VZBounds bounds {}; // of the outline itself, relative to the tile. From 0 to 1
         float pixelsPerEm = 0.0f;
         juce::Path outline; // in ems
         uint64_t outlineHash = 0;
@@ -1159,6 +1160,28 @@ public:
     explicit VZGlyphAtlas(VZBackend& vzBackend)
         : backend(vzBackend)
     {
+    }
+
+    // Starts again if there are too many glyphs, their indices are only valid for one generation
+    bool clearIfFull()
+    {
+        if (numBytes < maxBytes)
+            return false;
+
+        for (auto const image : images)
+            backend.deleteImage(image);
+        images.clear();
+        glyphs.clear();
+        indices.clear();
+        page = {};
+        numBytes = 0;
+        generation++;
+        return true;
+    }
+
+    int getGeneration() const
+    {
+        return generation;
     }
 
     Glyph const& operator[](int const index) const { return glyphs[static_cast<size_t>(index)]; }
@@ -1181,7 +1204,7 @@ public:
         auto& glyph = glyphs.emplace_back();
         if (colourImage.isValid()) {
             juce::Image::BitmapData const pixels(colourImage, juce::Image::BitmapData::readOnly);
-            glyph = { .image = backend.reserveImage(), .x = imageArea.getX(), .y = imageArea.getY(), .width = imageArea.getWidth(), .height = imageArea.getHeight(), .hasColours = true };
+            glyph = { .image = addImage(static_cast<size_t>(pixels.width) * pixels.height * 4 * 4 / 3), .x = imageArea.getX(), .y = imageArea.getY(), .width = imageArea.getWidth(), .height = imageArea.getHeight(), .hasColours = true };
             backend.createImage(glyph.image, juce::Image::ARGB, pixels.width, pixels.height, VZImageFlags::GenerateMipmaps, nullptr);
             backend.updateImage(glyph.image, 0, 0, pixels.width, pixels.height, pixels.lineStride, pixels.data);
             return index;
@@ -1246,6 +1269,8 @@ public:
             }
         }
 
+        auto const w = static_cast<float>(width), h = static_cast<float>(height);
+        glyph.bounds = { (bounds.x1 - left) / w, (bounds.y1 - top) / h, (bounds.x2 - left) / w, (bounds.y2 - top) / h };
         glyph.x = left / pixelsPerEm;
         glyph.y = top / pixelsPerEm;
         glyph.width = static_cast<float>(width) / pixelsPerEm;
@@ -1260,6 +1285,12 @@ private:
         VZBackend::Rows rows;
     };
 
+    int addImage(size_t const size)
+    {
+        numBytes += size;
+        return images.emplace_back(backend.reserveImage());
+    }
+
     void addTile(Glyph& glyph, int const width, int const height, std::vector<uint8_t> const& pixels)
     {
         constexpr int gutter = 4; // empty space around the tile
@@ -1267,7 +1298,7 @@ private:
 
         auto position = page.rows.add(fullWidth, fullHeight, pageSize, page.image != 0 ? pageSize : 0);
         if (!position) {
-            page = { .image = backend.reserveImage(), .rows = {} };
+            page = { .image = addImage(pageSize * pageSize), .rows = {} };
             backend.createImage(page.image, juce::Image::SingleChannel, pageSize, pageSize, 0, nullptr);
             position = page.rows.add(fullWidth, fullHeight, pageSize, pageSize);
         }
@@ -1289,8 +1320,12 @@ private:
     std::vector<Glyph> glyphs;
     std::unordered_map<uint64_t, int> indices;
     Page page;
+    std::vector<int> images;
+    size_t numBytes = 0;
+    int generation = 0;
 
     static constexpr int pageSize = 2048;
+    static constexpr size_t maxBytes = 128 * 1024 * 1024; // about 1000 emoji, everything in a window has to fit
 };
 
 // What this keeps to draw text more than once
@@ -1302,8 +1337,10 @@ struct VZGraphics::GlyphCache {
         VZGeometry geometry {};
     };
 
+    int generation; // of the glyph atlas
     std::vector<Glyph> glyphs;
     std::vector<Run> runs;
+    float runPixelsPerEm = 0.0f; // the smallest size that the runs are for
     float maxPixelsPerEm = std::numeric_limits<float>::max(); // anything larger needs outlines
 };
 
@@ -2207,8 +2244,8 @@ struct VZRenderer::Impl final {
     VZGraphics::GlyphCache& getGlyphs(Text const& text)
     {
         // The glyphs only need to be looked up the first time
-        if (!text.cache) {
-            text.cache = std::make_shared<VZGraphics::GlyphCache>();
+        if (!isValid(text.cache)) {
+            text.cache = std::make_shared<VZGraphics::GlyphCache>(glyphAtlas.getGeneration());
             auto& cache = *text.cache;
             cache.glyphs = text.layout([this](juce::Typeface const& typeface, uint32_t const fontId, int const glyph) { return glyphAtlas.getIndex(typeface, fontId, glyph); });
             for (auto const& glyph : cache.glyphs)
@@ -2217,9 +2254,34 @@ struct VZRenderer::Impl final {
         return *text.cache;
     }
 
+    bool isValid(std::shared_ptr<VZGraphics::GlyphCache> const& cache) const
+    {
+        return cache && cache->generation == glyphAtlas.getGeneration();
+    }
+
     void drawString(VZGraphics::Text const& text)
     {
-        drawGlyphs(getGlyphs(text), {});
+        if (!isValid(text.cache))
+            text.cache = findText(text);
+        drawGlyphs(*text.cache, juce::AffineTransform::translation(text.area.getPosition()));
+    }
+
+    // Laying out text is slow, so this keeps the glyphs for the next frames. They are relative to the area
+    std::shared_ptr<VZGraphics::GlyphCache> findText(VZGraphics::Text const& text)
+    {
+        auto const hash = VZPathCache::getHash(static_cast<uint64_t>(text.text.hashCode64()), std::array { text.area.getWidth(), text.area.getHeight() });
+        auto const set = getSet(texts, hash);
+        auto entry = std::ranges::find_if(set, [&text](auto const& e) { return e.text && e.text->looksLike(text); });
+        if (entry == set.end()) {
+            entry = std::ranges::min_element(set, {}, &TextEntry::lastFrame);
+            if (entry->text)
+                numTextGlyphs -= entry->text->cache->glyphs.size();
+            entry->text = text;
+            entry->text->area.setPosition(0.0f, 0.0f);
+            numTextGlyphs += getGlyphs(*entry->text).glyphs.size();
+        }
+        entry->lastFrame = frame;
+        return entry->text->cache;
     }
 
     void drawGlyphRun(VZGraphics::GlyphRun const& run, juce::AffineTransform const& transform)
@@ -2253,8 +2315,15 @@ struct VZRenderer::Impl final {
                 cache.runs.push_back({ .image = info.image, .firstGlyph = i, .hasColours = info.hasColours });
             }
 
-            auto const x1 = x + info.x * scaleX, y1 = y + info.y * scaleY;
-            addQuad(geometry, { x1, y1, x1 + info.width * scaleX, y1 + info.height * scaleY }, info.coordinates);
+            // Leaves out what is too far from the outline to be visible: more than a pixel, with half a pixel of the image for the interpolation
+            auto const margin = 1.0f / cache.runPixelsPerEm + 0.5f / info.pixelsPerEm;
+            auto const marginX = margin / info.width, marginY = margin / info.height;
+            auto const left = std::max(0.0f, info.bounds.x1 - marginX), right = std::min(1.0f, info.bounds.x2 + marginX);
+            auto const top = std::max(0.0f, info.bounds.y1 - marginY), bottom = std::min(1.0f, info.bounds.y2 + marginY);
+            auto const getPosition = [&](float const u, float const v) { return juce::Point(x + (info.x + u * info.width) * scaleX, y + (info.y + v * info.height) * scaleY); };
+            auto const start = getPosition(left, top), end = getPosition(right, bottom);
+            auto const [u1, v1, u2, v2] = info.coordinates;
+            addQuad(geometry, { start.x, start.y, end.x, end.y }, { u1 + left * (u2 - u1), v1 + top * (v2 - v1), u1 + right * (u2 - u1), v1 + bottom * (v2 - v1) });
         }
         finishRun();
     }
@@ -2283,8 +2352,13 @@ struct VZRenderer::Impl final {
             return;
         }
 
-        if (cache.runs.empty() || !std::ranges::all_of(cache.runs, [this](auto& run) { return backend->keep(run.geometry); }))
+        // They fit more tightly around the glyphs if those are larger, so there are four sizes between two powers of two
+        auto const runPixelsPerEm = std::exp2(std::floor(std::log2(std::max(1.0f, pixelsPerEm)) * 4.0f) * 0.25f);
+        auto const isStored = cache.runPixelsPerEm == runPixelsPerEm && !cache.runs.empty() && std::ranges::all_of(cache.runs, [this](auto& run) { return backend->keep(run.geometry); });
+        if (!isStored) {
+            cache.runPixelsPerEm = runPixelsPerEm;
             storeGlyphs(cache);
+        }
 
         paint.type = paint.type == VZPaintType::Gradient ? VZPaintType::GradientText : VZPaintType::Text;
         for (auto const& run : cache.runs) {
@@ -2324,6 +2398,15 @@ struct VZRenderer::Impl final {
     VZGlyphAtlas glyphAtlas;
     VZColourRamps colourRamps;
     std::vector<VZPoint> points; // of the geometry that we're making
+
+    struct TextEntry {
+        std::optional<VZGraphics::Text> text;
+        uint64_t lastFrame = 0; // that used it
+    };
+    std::vector<TextEntry> texts = std::vector<TextEntry>(4096);
+    static constexpr size_t maxTextGlyphs = 1500000; // 30 MB
+    size_t numTextGlyphs = 0;
+    uint64_t frame = 0;
 };
 
 VZRenderer::VZRenderer(std::unique_ptr<VZBackend> backend)
@@ -2360,7 +2443,12 @@ void VZRenderer::beginFrame(float const width, float const height, float const p
     impl->states.assign(1, {});
     impl->damage = std::move(areas);
     impl->pixelRatio = pixelRatio;
+    impl->frame++;
     impl->paths.beginFrame();
+    if (impl->glyphAtlas.clearIfFull() || impl->numTextGlyphs > Impl::maxTextGlyphs) {
+        impl->texts.assign(impl->texts.size(), {});
+        impl->numTextGlyphs = 0;
+    }
     impl->backend->beginFrame(width, height, clear);
 }
 

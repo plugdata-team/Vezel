@@ -436,6 +436,13 @@ public:
     struct Text {
         std::vector<Glyph> layout(FindGlyph const& findGlyph) const;
 
+        // Whether it has the same layout, it can be in another place
+        bool looksLike(Text const& other) const
+        {
+            return area.withZeroOrigin() == other.area.withZeroOrigin() && justification == other.justification && useEllipsis == other.useEllipsis
+                && text == other.text && font == other.font && font.getTypefacePtr() == other.font.getTypefacePtr(); // the default typeface can change
+        }
+
         juce::Font font;
         juce::String text;
         juce::Rectangle<float> area;

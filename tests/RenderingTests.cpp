@@ -804,6 +804,49 @@ void testFonts()
     expect(drawText(true) > drawText(false), "Text isn't underlined");
 }
 
+void testTextCache()
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto& backend = static_cast<TestBackend&>(renderer->getBackend());
+    backend.createFramebuffer(200, 100);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    auto const getNumUploaded = [&](String const& text, Rectangle<float> const area, float const fontHeight) {
+        context.beginFrame(g, 1.0f);
+        g.setFont(FontOptions(fontHeight));
+        g.drawText(text, area, Justification::centred);
+        renderer->runTasks();
+        renderer->beginFrame(200, 100, 1.0f, true, { { 0, 0, 200, 100 } });
+        renderer->draw(g);
+        renderer->endFrame();
+        return backend.numUploaded;
+    };
+
+    auto const first = getNumUploaded("Some text", { 0, 0, 100, 20 }, 14.0f);
+    expect(getNumUploaded("Some text", { 30, 40, 90, 20 }, 14.0f) == first, "Text has the layout of another area");
+    expect(getNumUploaded("Some text", { 30, 40, 100, 20 }, 15.0f) == first, "Text has the layout of another font");
+
+    auto const moved = getNumUploaded("Some text", { 0, 0, 100, 20 }, 14.0f);
+    auto& look = LookAndFeel::getDefaultLookAndFeel();
+    look.setDefaultSansSerifTypeface(Font(FontOptions(14.0f, Font::bold)).getTypefacePtr());
+    expect(getNumUploaded("Some text", { 0, 0, 100, 20 }, 14.0f) > moved, "Text still has the old default font");
+    look.setDefaultSansSerifTypeface(nullptr);
+
+    auto const getNumDrawn = [&](String const& text) {
+        context.beginFrame(g, 1.0f);
+        GlyphArrangement glyphs;
+        glyphs.addLineOfText(FontOptions(24.0f), text, 10.0f, 50.0f);
+        Graphics graphics(context);
+        glyphs.draw(graphics);
+        renderer->beginFrame(200, 100, 1.0f, true, { { 0, 0, 200, 100 } });
+        renderer->draw(g);
+        renderer->endFrame();
+        return backend.drawn.size();
+    };
+    auto const emoji = String::fromUTF8("\xF0\x9F\x98\x80");
+    expect(getNumDrawn(emoji + " " + emoji) == getNumDrawn(emoji) * 2, "An emoji after a space is missing");
+}
+
 void testRenderToImage()
 {
     struct Content final : Component {
@@ -849,6 +892,7 @@ int main()
     testPathCache();
     testGradients();
     testFonts();
+    testTextCache();
     testRenderToImage();
     return failures == 0 ? 0 : 1;
 }
