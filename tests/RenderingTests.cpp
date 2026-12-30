@@ -257,6 +257,12 @@ void testPaths()
     auto const vertices = std::span(getBackend(narrow).vertices);
     for (auto const& inner : vertices.first(4))
         expect(std::ranges::any_of(vertices.subspan(4), [&](auto const& vertex) { return approximatelyEqual(vertex.x, inner.x) && approximatelyEqual(vertex.y, inner.y); }), "A thin shape has holes");
+
+    auto const thin = drawFrame([](VZGraphics& g) {
+        g.setColour(Colours::white);
+        g.drawLine(10.0f, 10.0f, 100.0f, 50.0f, 0.5f);
+    });
+    expect(std::abs(getBackend(thin).uniforms.colours[0].getFloatAlpha() - 0.5f) < 0.01f, "A thin line has the wrong opacity");
 }
 
 void testPathCache()

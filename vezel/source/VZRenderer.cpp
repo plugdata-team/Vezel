@@ -1488,13 +1488,13 @@ struct VZRenderer::Impl final {
         float width, alpha;
     };
 
-    // Lines that are thinner than a pixel become transparent instead. Coverage is an area, so scale by alpha * alpha
+    // Lines that are thinner than a pixel become transparent instead
     VisibleWidth getVisibleWidth(float const width) const
     {
         auto const fringe = paths.getFringeWidth();
         auto const scaledWidth = std::clamp(width * getAverageScale(state().transform), 0.0f, 1000.0f);
         auto const alpha = std::min(scaledWidth / fringe, 1.0f);
-        return { std::max(scaledWidth, fringe), alpha * alpha };
+        return { std::max(scaledWidth, fringe), alpha };
     }
 
     // If a line isn't equally wide everywhere, only a fill can have its shape. But a fill can't be thinner than a pixel, so thin lines stay a stroke
