@@ -199,6 +199,40 @@ void testImageClips()
     expect(!graphics.isClipEmpty(), "Restoring graphics state lost the original clip");
 }
 
+// Draws one frame with a new renderer
+std::shared_ptr<VZRenderer> drawFrame(std::function<void(VZGraphics&)> const& draw)
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    context.beginFrame(g, 1.0f);
+    draw(g);
+    renderer->runTasks();
+    renderer->beginFrame(400.0f, 400.0f, 1.0f, true, { { 400, 400 } });
+    renderer->draw(g);
+    renderer->endFrame();
+    return renderer;
+}
+
+TestBackend const& getBackend(std::shared_ptr<VZRenderer> const& renderer)
+{
+    return static_cast<TestBackend const&>(renderer->getBackend());
+}
+
+void testGradients()
+{
+#if JUCE_MAJOR_VERSION >= 9
+    // How JUCE loads a radial gradient from an SVG image
+    auto const radial = drawFrame([](VZGraphics& g) {
+        ColourGradient gradient(Colours::red, 50.0f, 60.0f, Colours::blue, 50.0f, 60.0f, true);
+        gradient.endRadius = 40.0f;
+        g.setGradientFill(gradient);
+        g.fillRect(Rectangle<int>(0, 0, 100, 100));
+    });
+    expect(std::abs(getBackend(radial).uniforms.extent[0] - 20.0f) < 0.01f, "A radial gradient has the wrong size");
+#endif
+}
+
 void testFonts()
 {
     // JUCE often makes a new typeface for the same font
@@ -247,6 +281,7 @@ int main()
     testImageClips();
     testParallelText();
     testTextAcrossTiles();
+    testGradients();
     testFonts();
     return failures == 0 ? 0 : 1;
 }

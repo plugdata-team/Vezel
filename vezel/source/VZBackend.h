@@ -27,6 +27,17 @@ enum class BlendMode { sourceOver, source, destinationIn, destinationOut };
 }
 #endif
 
+// The middle and the radius of the circle where a radial gradient ends
+inline std::pair<juce::Point<float>, float> getGradientCircle(juce::ColourGradient const& gradient)
+{
+#if JUCE_MAJOR_VERSION >= 9
+    // Gradients from an SVG image. The first point is where they start, but that's almost always the middle as well
+    if (gradient.endRadius >= 0.0f)
+        return { gradient.point2, gradient.endRadius };
+#endif
+    return { gradient.point1, gradient.point1.getDistanceFrom(gradient.point2) };
+}
+
 // These are also the values that the fragment shaders switch on
 enum class VZPaintType : uint8_t {
     Gradient,
@@ -41,7 +52,7 @@ enum class VZPaintType : uint8_t {
 
     // The shaders get these as an image, with the actual type as the last colour
     GradientText,
-    ColourRamp, // a gradient with more than two colours, `ramp` is the row of its image
+    ColourRamp, // any other gradient, `ramp` is the row of its image
     PixelImage, // without smoothing
     Layer, // everything is in pixels
 

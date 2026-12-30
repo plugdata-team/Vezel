@@ -872,7 +872,7 @@ private:
     bool blurry = false;
 };
 
-// Keeps gradients with more than two colours in the rows of an image
+// Keeps gradients that aren't just two colours from start to end in the rows of an image
 class VZColourRamps {
 public:
     explicit VZColourRamps(VZBackend& vzBackend)
@@ -1371,19 +1371,22 @@ struct VZRenderer::Impl final {
 
     void setGradient(juce::ColourGradient const& gradient, juce::AffineTransform const& transform, float const opacity)
     {
-        auto const start = gradient.point1, end = gradient.point2;
-        auto const length = start.getDistanceFrom(end);
+        auto const lastColour = gradient.getNumColours() - 1;
         VZPaint paint;
-        paint.feather = std::max(1.0e-6f, length);
         paint.innerColour = gradient.getColour(0).withMultipliedAlpha(opacity);
-        paint.outerColour = gradient.getColour(gradient.getNumColours() - 1).withMultipliedAlpha(opacity);
+        paint.outerColour = gradient.getColour(lastColour).withMultipliedAlpha(opacity);
 
         if (gradient.isRadial) {
             // A circle, with an edge that is so soft that it reaches from the middle to the end of the gradient
-            paint.transform = juce::AffineTransform::translation(start.x, start.y);
-            paint.radius = paint.extent[0] = paint.extent[1] = length * 0.5f;
+            auto const [centre, radius] = getGradientCircle(gradient);
+            paint.transform = juce::AffineTransform::translation(centre);
+            paint.feather = std::max(1.0e-6f, radius);
+            paint.radius = paint.extent[0] = paint.extent[1] = radius * 0.5f;
         } else {
             // A box that is so large that you only see one side of it, which has a soft edge between the two points
+            auto const start = gradient.point1, end = gradient.point2;
+            auto const length = start.getDistanceFrom(end);
+            paint.feather = std::max(1.0e-6f, length);
             auto const large = 1.0e5f / std::max(1.0e-6f, getAverageScale(transform));
             auto const direction = length > 0.0001f ? (end - start) / length : juce::Point<float>(0.0f, 1.0f);
             paint.transform = { direction.y, direction.x, start.x - direction.x * large, -direction.x, direction.y, start.y - direction.y * large };
@@ -1391,7 +1394,7 @@ struct VZRenderer::Impl final {
             paint.extent[1] = large + length * 0.5f;
         }
         paint.transform = paint.transform.followedBy(transform);
-        if (gradient.getNumColours() > 2) {
+        if (gradient.getNumColours() > 2 || gradient.getColourPosition(0) > 0.0 || gradient.getColourPosition(lastColour) < 1.0) {
             paint.type = VZPaintType::ColourRamp;
             paint.innerColour = juce::Colours::white.withAlpha(opacity);
             paint.ramp = colourRamps.getRow(gradient);

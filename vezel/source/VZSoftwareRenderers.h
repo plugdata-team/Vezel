@@ -831,13 +831,13 @@ private:
         auto const id = getId("fill");
         if (fill.isGradient()) {
             auto const& gradient = *fill.gradient;
-            auto const start = gradient.point1, end = gradient.point2;
+            auto const start = gradient.point1, end = gradient.point2; // often between 0 and 1, so these need more decimals
             auto const type = String(gradient.isRadial ? "radialGradient" : "linearGradient");
             auto definition = "<" + type + attribute("id", id) + " gradientUnits=\"userSpaceOnUse\"";
-            if (gradient.isRadial)
-                definition << attribute("cx", number(start.x)) << attribute("cy", number(start.y)) << attribute("r", number(start.getDistanceFrom(end)));
+            if (auto const [centre, radius] = getGradientCircle(gradient); gradient.isRadial)
+                definition << attribute("cx", number(centre.x, 5)) << attribute("cy", number(centre.y, 5)) << attribute("r", number(radius, 5)) << attribute("fx", number(start.x, 5)) << attribute("fy", number(start.y, 5));
             else
-                definition << attribute("x1", number(start.x)) << attribute("y1", number(start.y)) << attribute("x2", number(end.x)) << attribute("y2", number(end.y));
+                definition << attribute("x1", number(start.x, 5)) << attribute("y1", number(start.y, 5)) << attribute("x2", number(end.x, 5)) << attribute("y2", number(end.y, 5));
             definition << (fill.transform.isIdentity() ? String() : getTransform(fill.transform, "gradientTransform")) << ">";
             for (int i = 0; i < gradient.getNumColours(); i++) {
                 auto const colour = gradient.getColour(i);
