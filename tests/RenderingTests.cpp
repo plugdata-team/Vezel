@@ -366,6 +366,24 @@ void testClips()
     };
     expect(drawList({ 0, 0, 200, 200 }) == drawList({ 0, 0, 40, 40 }), "The edges of a clip region depend on what is visible");
 
+    // If it's rotated, that needs a texture
+    auto const drawRotated = [](auto const& clip) {
+        auto const renderer = drawFrame([&](VZGraphics& g) {
+            g.addTransform(AffineTransform::rotation(0.2f));
+            g.reduceClipRegion(Rectangle<int>(30, 10, 100, 80));
+            clip(g);
+            g.fillAll();
+        });
+        return getBackend(renderer).drawn;
+    };
+    auto const excluded = drawRotated([](VZGraphics& g) { g.excludeClipRegion({ 50, 30, 20, 20 }); });
+    auto const expected = drawRotated([](VZGraphics& g) {
+        RectangleList<int> remaining(g.getClipBounds());
+        remaining.subtract(Rectangle<int>(50, 30, 20, 20));
+        g.reduceClipRegion(remaining);
+    });
+    expect(excluded.size() > 8 && std::ranges::equal(excluded, expected, [](VZPoint const& a, VZPoint const& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }), "Excluding a rectangle from a rotated clip region goes wrong");
+
     auto const usesTexture = [&](Rectangle<float> const& inside, float const cornerSize) {
         return getBackend(drawClipped([&](VZGraphics& g) {
             g.reduceClipRegion(Rectangle<float>(10.0f, 10.0f, 100.0f, 80.0f), 20.0f);

@@ -1355,7 +1355,7 @@ struct VZRenderer::Impl final {
             }
         }
 
-        beginClip([this, &areas, areOnWholePixels] {
+        beginClip([this, areas, areOnWholePixels] { // this happens later
             if (areOnWholePixels) {
                 for (auto const& area : areas)
                     fillRect(area.toFloat());
