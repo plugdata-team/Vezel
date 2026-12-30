@@ -445,7 +445,7 @@ private:
         auto deviceBounds = Rectangle<int>(jmax(1, roundToInt(bounds.getWidth() * frameScale)), jmax(1, roundToInt(bounds.getHeight() * frameScale)));
         {
             ScopedLock const lock(frameLock);
-            if (windowSize.bounds == bounds)
+            if (windowSize.bounds == bounds && windowSize.scale == frameScale)
                 deviceBounds = windowSize.deviceBounds;
         }
         // The GPU stretches everything to whole pixels, but the threads don't
@@ -617,7 +617,7 @@ private:
             if (!isCreated) {
                 if (frame) {
                     ScopedLock const lock(frameLock);
-                    windowSize = { frame->bounds, viewBounds };
+                    windowSize = { frame->bounds, viewBounds, scale };
                 }
                 recycle(std::move(frame));
                 // A resize often needs another recording. Only count actual allocation failures,
@@ -848,6 +848,7 @@ private:
     std::unique_ptr<Frame> threadedFrame; // the one that threadedRenderer is busy with
     struct {
         Rectangle<int> bounds, deviceBounds;
+        float scale = 0.0f;
     } windowSize; // from the last time that a frame didn't fit, because at a fractional scale the window can be a pixel larger or smaller
     bool isShowingFrame = false;
 
