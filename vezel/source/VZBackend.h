@@ -27,6 +27,16 @@ enum class BlendMode { sourceOver, source, destinationIn, destinationOut };
 }
 #endif
 
+// Sharp corners become flat if they are longer than this from the inside to the outside, in line thicknesses
+inline float getMiterLimit([[maybe_unused]] juce::PathStrokeType const& type)
+{
+#if JUCE_MAJOR_VERSION >= 9
+    return std::max(1.0f, type.getMiterLimit());
+#else
+    return 6.08f; // JUCE 8 always uses this
+#endif
+}
+
 // The middle and the radius of the circle where a radial gradient ends
 inline std::pair<juce::Point<float>, float> getGradientCircle(juce::ColourGradient const& gradient)
 {

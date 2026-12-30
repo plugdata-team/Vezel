@@ -935,7 +935,7 @@ private:
         auto const joint = type.getJointStyle();
         auto const end = type.getEndStyle();
         add(element + " fill=\"none\"" + getFill("stroke") + attribute("stroke-width", number(type.getStrokeThickness()))
-            + (joint == PathStrokeType::curved ? " stroke-linejoin=\"round\"" : joint == PathStrokeType::beveled ? " stroke-linejoin=\"bevel\"" : "")
+            + (joint == PathStrokeType::curved ? " stroke-linejoin=\"round\"" : joint == PathStrokeType::beveled ? " stroke-linejoin=\"bevel\"" : attribute("stroke-miterlimit", number(getMiterLimit(type))))
             + (end == PathStrokeType::rounded ? " stroke-linecap=\"round\"" : end == PathStrokeType::square ? " stroke-linecap=\"square\"" : "") + dashes + "/>");
     }
 

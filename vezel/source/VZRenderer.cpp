@@ -31,6 +31,13 @@ public:
         subpaths.clear();
 
         for (juce::Path::Iterator i(path); i.next();) {
+            // After the end of a closed subpath, a fill continues from its first point and a stroke from its last one, like in JUCE
+            if (i.elementType != juce::Path::Iterator::startNewSubPath && i.elementType != juce::Path::Iterator::closePath && !subpaths.empty() && subpaths.back().closed) {
+                auto const start = findHoles ? points[static_cast<size_t>(subpaths.back().first)] : points.back();
+                subpaths.push_back({ .first = static_cast<int>(points.size()) });
+                addPoint(start.x, start.y);
+            }
+
             switch (i.elementType) {
             case juce::Path::Iterator::startNewSubPath:
                 transform.transformPoint(i.x1, i.y1);
@@ -136,13 +143,16 @@ public:
     }
 
     // Where a transparent line crosses itself, it can't be drawn twice. So the part that doesn't need antialiasing also becomes a fill
-    void expandStroke(float const width, juce::PathStrokeType::EndCapStyle const cap, juce::PathStrokeType::JointStyle const joint, bool const isTransparent)
+    void expandStroke(float const width, juce::PathStrokeType const& type, bool const isTransparent)
     {
-        // Points per half circle
-        auto const numRoundPoints = std::max(2, static_cast<int>(std::ceil(pi / (std::acos(width / (width + tessellationTolerance)) * 2.0f))));
+        auto const cap = type.getEndStyle();
+        auto const joint = type.getJointStyle();
+
+        // Points per half circle, that's one more than the lines in between them
+        auto const numRoundPoints = static_cast<int>(std::ceil(pi / (std::acos(width / (width + tessellationTolerance)) * 2.0f))) + 1;
 
         auto const inset = fringeWidth * 0.5f;
-        calculateJoins(width + inset, joint, 10.0f, false);
+        calculateJoins(width + inset, joint, getMiterLimit(type), false);
 
         auto const needsFill = isTransparent && width > inset && canCrossItself(width);
         auto const numJoinPoints = joint == juce::PathStrokeType::curved ? numRoundPoints : 0;
@@ -315,7 +325,7 @@ private:
                 if (isLeft ? angle > 0.0f : angle < 0.0f)
                     angle += isLeft ? -2.0f * pi : 2.0f * pi;
 
-                auto const n = std::clamp(static_cast<int>(std::ceil(std::abs(angle) / pi * numRoundPoints)), 2, numRoundPoints);
+                auto const n = std::clamp(static_cast<int>(std::ceil(std::abs(angle) / pi * (numRoundPoints - 1))) + 1, 2, numRoundPoints);
                 for (int i = 0; i < n; i++) {
                     auto const a = start + i / static_cast<float>(n - 1) * angle;
                     addAcross(p1.x, p1.y, 0.5f, p1.x + std::cos(a) * outer, p1.y + std::sin(a) * outer);
@@ -698,9 +708,10 @@ public:
         addToHash(hash, type.getStrokeThickness());
         addToHash(hash, type.getJointStyle());
         addToHash(hash, type.getEndStyle());
+        addToHash(hash, getMiterLimit(type));
         return get(hash, path, transform, [&] {
             tessellator.flatten(path, transform, false);
-            tessellator.expandStroke(scaledWidth * 0.5f, type.getEndStyle(), type.getJointStyle(), isTransparent);
+            tessellator.expandStroke(scaledWidth * 0.5f, type, isTransparent);
         });
     }
 
@@ -708,7 +719,7 @@ public:
     Triangles getLine(juce::Line<float> const& line, juce::AffineTransform const& transform, float const scaledWidth)
     {
         tessellator.setLine(line, transform);
-        tessellator.expandStroke(scaledWidth * 0.5f, juce::PathStrokeType::butt, juce::PathStrokeType::mitered, false);
+        tessellator.expandStroke(scaledWidth * 0.5f, juce::PathStrokeType(scaledWidth), false);
         return { tessellator.getSubpaths(), tessellator.getBounds(), tessellator.getLineLength(), {} };
     }
 
