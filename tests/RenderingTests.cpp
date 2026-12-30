@@ -259,6 +259,27 @@ void testPaths()
         expect(std::ranges::any_of(vertices.subspan(4), [&](auto const& vertex) { return approximatelyEqual(vertex.x, inner.x) && approximatelyEqual(vertex.y, inner.y); }), "A thin shape has holes");
 }
 
+void testPathCache()
+{
+    auto const renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    VZGraphicsContext context(renderer);
+    Path star;
+    star.addStar({}, 5, 20.0f, 50.0f);
+
+    // Zooms in while it rotates, and then only rotates
+    for (int i = 0; i < 100; ++i) {
+        VZGraphics g(context);
+        context.beginFrame(g, 1.0f);
+        g.addTransform(AffineTransform::rotation(i * 0.1f).scaled(1.0f + std::min(i, 40) * 0.01f).translated(200.0f, 200.0f));
+        g.fillPath(star);
+        renderer->runTasks();
+        renderer->beginFrame(400.0f, 400.0f, 1.0f, true, { { 400, 400 } });
+        renderer->draw(g);
+        renderer->endFrame();
+        expect(i < 45 || !renderer->isBlurry(), "A path stays blurry while it rotates");
+    }
+}
+
 void testGradients()
 {
 #if JUCE_MAJOR_VERSION >= 9
@@ -322,6 +343,7 @@ int main()
     testParallelText();
     testTextAcrossTiles();
     testPaths();
+    testPathCache();
     testGradients();
     testFonts();
     return failures == 0 ? 0 : 1;

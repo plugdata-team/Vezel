@@ -691,7 +691,7 @@ public:
 
     float getFringeWidth() const { return tessellator.getFringeWidth(); }
 
-    // If this frame had paths that were zooming, with the triangles for another scale
+    // If this frame had paths that were zooming, with the triangles for another size
     bool isBlurry() const { return blurry; }
 
     Triangles getFill(juce::Path const& path, juce::AffineTransform const& transform)
@@ -768,7 +768,7 @@ private:
         addToHash(hash, path);
         auto& entry = findEntry(hash, transform);
         auto const isNew = entry.frame == 0;
-        auto const scaleChanged = !isNew && !hasSameScale(entry.lastTransform, transform);
+        auto const scaleChanged = !isNew && !hasSimilarSize(entry.lastTransform.inverted().followedBy(transform), 1.001f);
         auto const isZooming = scaleChanged && entry.scaleChanged; // it also changed the time before
         entry.frame = frame;
         entry.scaleChanged = scaleChanged;
@@ -779,18 +779,18 @@ private:
             return getUncached();
 
         // The width of the antialiasing depends on the scale, but you can't see that while zooming. VZSurface draws it again afterwards
-        auto const isOutdated = !hasSameScale(entry.transform, transform) && !isZooming;
-        if (entry.vertices.empty() || isOutdated) {
+        auto offset = entry.transform.inverted().followedBy(transform);
+        if (entry.vertices.empty() || !hasSimilarSize(offset, isZooming ? 2.0f : 1.01f)) {
             tessellate();
             save(entry, transform);
         }
 
         // Don't let rounding errors move it
         auto const& saved = entry.transform;
-        auto const isSharp = hasSameScale(saved, transform);
-        blurry = blurry || !isSharp;
-        auto const offset = isSharp ? juce::AffineTransform::translation(transform.mat02 - saved.mat02, transform.mat12 - saved.mat12)
-                                    : saved.inverted().followedBy(transform);
+        if (hasSameScale(saved, transform))
+            offset = juce::AffineTransform::translation(transform.mat02 - saved.mat02, transform.mat12 - saved.mat12);
+        else if (!hasSimilarSize(offset, 1.01f)) // it stays sharp if it only rotates
+            blurry = true;
         return { entry.subpaths, entry.bounds, entry.lineLength, offset };
     }
 
@@ -886,6 +886,14 @@ private:
     static bool hasSameScale(juce::AffineTransform const& a, juce::AffineTransform const& b)
     {
         return a.mat00 == b.mat00 && a.mat01 == b.mat01 && a.mat10 == b.mat10 && a.mat11 == b.mat11;
+    }
+
+    // Whether this makes nothing larger or smaller by more than the limit, and doesn't mirror it
+    static bool hasSimilarSize(juce::AffineTransform const& t, float const limit)
+    {
+        // The sum and difference of the largest and smallest scale, the smallest one is negative if it's mirrored
+        auto const sum = std::hypot(t.mat00 + t.mat11, t.mat10 - t.mat01), difference = std::hypot(t.mat00 - t.mat11, t.mat10 + t.mat01);
+        return sum + difference < 2.0f * limit && (sum - difference) * limit > 2.0f;
     }
 
     VZTessellator tessellator;
