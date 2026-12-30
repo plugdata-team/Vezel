@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -230,7 +231,7 @@ struct VZGeometry {
 // 3. arrange() leaves out what is hidden, and cuts every shape into chunks of up to 16 parts
 // 4. Every batch is one instanced draw, with a chunk per instance. There are no vertex buffers: the vertex shader finds the chunk, and
 //    then reads the points to know where its corners are
-// 5. Textures for layers get drawn before the framebuffer that uses them. present() copies what changed to the window
+// 5. Textures for tiles and layers get drawn before the framebuffer that uses them. present() copies what changed to the window
 //
 // Draws shapes with Metal or OpenGL, and combines them into as few draws as possible.
 // Everything in here has to be called from the render thread
@@ -339,7 +340,7 @@ public:
         auto const maxHeight = std::min(8192, maxImageSize);
 
         // If a texture is full, it goes in a deeper one
-        for (auto index = getCurrentPass() + 1;; index++) {
+        for (auto index = std::max(getCurrentPass(), tilePass) + 1;; index++) {
             if (passes.size() == index)
                 passes.push_back({ .image = reserveImage() });
 
@@ -361,9 +362,31 @@ public:
         if (layer.firstCall == calls.size())
             return std::nullopt;
 
-        VZPaint paint { .type = VZPaintType::Layer, .innerColour = VZColours::white, .image = passes[layer.pass].image };
-        paint.transform = VZTransform::translation(-layer.offset.toFloat()).scaled(getPixelWidth(), getPixelHeight());
-        return std::pair(paint, (layer.area + layer.offset).toFloat());
+        return std::pair(getLayerPaint(layer.pass, layer.offset), (layer.area + layer.offset).toFloat());
+    }
+
+    // Draws a part of a texture with layers, with this offset from the framebuffer to the texture
+    VZPaint getLayerPaint(size_t const pass, VZPoint<int> const offset) const
+    {
+        return { .type = VZPaintType::Layer, .transform = VZTransform::translation(-offset.toFloat()).scaled(getPixelWidth(), getPixelHeight()), .innerColour = VZColours::white, .image = passes[pass].image };
+    }
+
+    // Everything until endLayer() goes to a texture that stays the same until getTileGeneration() changes. Returns nothing if there is no space
+    std::optional<VZPoint<int>> beginTile(int const width, int const height)
+    {
+        auto const position = passes[tilePass].rows.add(width, height, tilePassSize, passes[tilePass].height);
+        if (position)
+            layers.push_back({ { width, height }, *position, calls.size(), tilePass, ++numLayers });
+        else
+            areTilesFull = true;
+        return position;
+    }
+
+    static constexpr size_t tilePass = 1;
+
+    int getTileGeneration() const
+    {
+        return tileGeneration;
     }
 
     // If this is false, a custom shader has no source for this backend or it doesn't compile. Safe to call from any thread
@@ -570,10 +593,14 @@ protected:
         return !calls.empty();
     }
 
-    // Calls the function for every pass that isn't empty, except for the first one. Starts with the deepest one, because the others use it
+    // Calls the function for every pass that isn't empty, except for the first one, and whether to clear its texture. Starts with the
+    // tiles and the deepest layers, because the others use them
     void drawLayers(auto const& drawPass)
     {
-        for (auto i = passes.size() - 1; i > 0; i--) {
+        if (!passes[tilePass].batches.empty())
+            drawPass(passes[tilePass], std::exchange(clearTiles, false));
+
+        for (auto i = passes.size() - 1; i > tilePass; i--) {
             auto& pass = passes[i];
             if (pass.batches.empty())
                 continue;
@@ -585,7 +612,7 @@ protected:
                 pass.height = (height + 255) & ~255;
                 createImage(pass.image, VZPixelFormat::ARGB, pass.width, pass.height, VZImageFlags::RenderTarget, nullptr);
             }
-            drawPass(pass);
+            drawPass(pass, true);
         }
     }
 
@@ -685,7 +712,29 @@ protected:
 
     void clearBatches()
     {
-        for (auto& pass : passes) {
+        // A larger texture for the tiles or an empty one, but not all the time if there are too many
+        auto& tiles = passes[tilePass];
+        tiles.batches.clear();
+        auto const now = std::chrono::steady_clock::now();
+        framesUntilTilesReset = now - lastTilesReset > std::chrono::seconds(1) ? 0 : std::max(framesUntilTilesReset - 1, 0);
+        if (std::exchange(areTilesFull, false) && framesUntilTilesReset == 0) {
+            if (tiles.height < tilePassSize) {
+                deleteImage(tiles.image);
+                tiles = { .image = reserveImage(), .width = tilePassSize, .height = std::max(tiles.height * 2, tilePassSize / 4) };
+                createImage(tiles.image, VZPixelFormat::ARGB, tiles.width, tiles.height, VZImageFlags::RenderTarget, nullptr);
+            }
+            tiles.rows = {};
+            clearTiles = true;
+            tileGeneration++;
+            framesUntilTilesReset = tiles.height < tilePassSize ? 0 : 60;
+            lastTilesReset = now;
+        }
+
+        for (size_t i = 0; i < passes.size(); i++) {
+            if (i == tilePass)
+                continue;
+
+            auto& pass = passes[i];
             // Keeps the textures of layers for a while, because not every frame has to draw them
             if (!pass.batches.empty()) {
                 pass.numUnusedFrames = 0;
@@ -730,7 +779,11 @@ protected:
     VZRectangle<int> framebufferBounds; // empty if there is none
     float viewSize[2] {}; // of the framebuffer, in logical pixels
     int maxImageSize = 8192; // every GPU with Metal can do this, OpenGL tells us its own limit
-    std::vector<Pass> passes { 1 };
+    std::vector<Pass> passes { 2 }; // the second one has the tiles
+    static constexpr int tilePassSize = 2048;
+    bool areTilesFull = false, clearTiles = false;
+    int tileGeneration = 0, framesUntilTilesReset = 0;
+    std::chrono::steady_clock::time_point lastTilesReset;
     int maxPointCapacity = 1 << 24; // the shaders can't count further with floats
     int pointCapacity = 0;
 

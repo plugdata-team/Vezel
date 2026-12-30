@@ -289,10 +289,11 @@ public:
             uploadPointTexture();
             glBindVertexArray(vertexArray);
 
-            drawLayers([&](Pass const& pass) {
+            drawLayers([&](Pass const& pass, bool const shouldClear) {
                 VZRectangle<int> const bounds(pass.width, pass.height);
                 bindLayerFramebuffer(findImage(pass.image)->texture);
-                clear(VZColours::transparentBlack);
+                if (shouldClear)
+                    clear(VZColours::transparentBlack);
                 glEnable(GL_SCISSOR_TEST);
                 drawPass(pass, bounds, { &bounds, 1 });
                 glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);

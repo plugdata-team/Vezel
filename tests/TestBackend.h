@@ -21,6 +21,7 @@ struct TestBackend final : VZBackend {
     int combinedLines = 0; // batches that keep the strongest colour of every pixel
     int layerPixels = 0; // in the textures of layers
     int solidBatches = 0; // that don't need blending
+    int newTiles = 0;
     int numDraws = 0;
     VZColour firstPixel; // of the last image, premultiplied
     std::map<int, VZColour> firstPixels; // of every image
@@ -75,6 +76,8 @@ struct TestBackend final : VZBackend {
         uploadPoints([this](int, int n) { numUploaded += n; });
         drawn.clear();
         chunks.clear();
+        for (auto const& batch : passes[tilePass].batches)
+            newTiles += batch.numCalls;
         for (auto const& pass : passes) {
             combinedLines += static_cast<int>(std::ranges::count(pass.batches, VZBlendMode::maximum, &Batch::blendMode));
             layerPixels += pass.rows.next.x * pass.rows.rowHeight;

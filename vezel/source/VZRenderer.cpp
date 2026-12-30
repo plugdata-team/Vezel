@@ -897,6 +897,7 @@ public:
         bool crossesItself = false;
         float miter = 0.0f; // the longest one of a wide line
         float length = 0.0f; // only for lines that may cross themselves
+        bool isNew = false; // only for fills, if this is the first time
     };
 
     void beginFrame()
@@ -912,10 +913,12 @@ public:
         auto const scaleX = getPowerOfTwo(determinant / std::hypot(transform.mat11, transform.mat01) * 1.01f);
         auto const scaleY = getPowerOfTwo(determinant / std::hypot(transform.mat10, transform.mat00) * 1.01f);
 
+        auto isNew = false;
         auto const& entry = findEntry(getHash(pathHash, std::array { 1.0f, scaleX, scaleY }), [&](Entry& e) {
             saveFill(e, path, VZTransform::scale(scaleX, scaleY));
+            isNew = true;
         });
-        return { .geometry = entry.geometry, .transform = VZTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(transform) };
+        return { .geometry = entry.geometry, .transform = VZTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(transform), .isNew = isNew };
     }
 
     // `width` is after the transform, which can't be stretched here. Corners would have another angle
@@ -1073,6 +1076,52 @@ private:
     VZWideLineEncoder wideLine;
     std::vector<Entry> entries = std::vector<Entry>(1024);
     uint64_t frame = 2; // so that new entries weren't used in the last frame
+};
+
+// Remembers small fills, and where their pixels are in the texture for tiles
+class VZTileCache {
+public:
+    struct Tile {
+        uint64_t hash = 0;
+        uint32_t firstFrame = 0, lastFrame = 0;
+        int generation = -1; // of the texture, the tile is empty if it's an older one
+        VZPoint<int> position;
+    };
+
+    void beginFrame()
+    {
+        frame++;
+        canAdd = numRepeatedPoints > minRepeatedPoints;
+        if (canAdd)
+            numRepeatedPoints = 0;
+    }
+
+    // Returns nothing if the fill should be drawn without a tile. A frame with new tiles has a fixed cost, so those wait until enough
+    // points were drawn again for nothing
+    Tile* find(uint64_t const hash, int const numPoints, int const generation)
+    {
+        auto const set = getSet(tiles, hash);
+        auto tile = std::ranges::find(set, hash, &Tile::hash);
+        if (tile == set.end()) {
+            tile = std::ranges::min_element(set, {}, &Tile::lastFrame);
+            *tile = { .hash = hash, .firstFrame = frame };
+        }
+        tile->lastFrame = frame;
+        if (tile->generation == generation)
+            return &*tile;
+        if (tile->firstFrame == frame)
+            return nullptr;
+
+        numRepeatedPoints += numPoints;
+        return canAdd ? &*tile : nullptr;
+    }
+
+private:
+    static constexpr int minRepeatedPoints = 10000;
+    std::vector<Tile> tiles = std::vector<Tile>(4096);
+    uint32_t frame = 0;
+    int numRepeatedPoints = 0;
+    bool canAdd = false;
 };
 
 // Keeps gradients that aren't just two colours from start to end in the rows of an image
@@ -1876,6 +1925,55 @@ struct VZRenderer::Impl final {
         fillPathWith(getPaint(state().paint), path, VZPathCache::getPathHash(path), transform.followedBy(state().transform));
     }
 
+    // Keeps the pixels of small fills that look the same in more than one frame. Only the colour and whole pixels of the position can change
+    bool drawTile(VZPaint const& paint, VZPath const& path, uint64_t const hash, VZTransform const& toView, VZPathCache::Shape const& shape)
+    {
+        constexpr int minPoints = 10; // simpler shapes aren't faster with a tile
+        if (paint.type != VZPaintType::Colour || shape.geometry.numCurvePoints < minPoints)
+            return false;
+
+        auto const maxSize = shape.geometry.numCurvePoints < 500 ? 100.0f : 300.0f; // a large tile is only worth it for a complicated shape
+        auto const toPixels = toView.scaled(tileScale.x, tileScale.y);
+        if (!(std::max(std::abs(toPixels.mat02), std::abs(toPixels.mat12)) < 1.0e5f))
+            return false;
+
+        auto const position = VZPoint<float>(std::round(toPixels.mat02 * tileSteps), std::round(toPixels.mat12 * tileSteps)) / tileSteps;
+        auto const whole = VZPoint<float>(std::floor(position.x), std::floor(position.y));
+        auto const offset = position - whole;
+        auto const inTile = toPixels.withAbsoluteTranslation(offset.x, offset.y);
+        auto const bounds = path.getBoundsTransformed(inTile);
+        if (!(std::max(bounds.getWidth(), bounds.getHeight()) <= maxSize && std::max(std::abs(bounds.getX()), std::abs(bounds.getY())) < 1.0e5f))
+            return false;
+
+        auto const tileHash = VZPathCache::getHash(VZPathCache::getHash(hash, inTile), std::array { path.isUsingNonZeroWinding() });
+        auto const generation = backend->getTileGeneration();
+        auto* const tile = tiles.find(tileHash, shape.geometry.numCurvePoints, generation);
+        if (!tile)
+            return false;
+
+        auto const tileBounds = bounds.expanded(0.51f).getSmallestIntegerContainer();
+        auto const area = tileBounds + whole.toInt();
+        if (tile->generation != generation) {
+            auto const slot = backend->beginTile(area.getWidth(), area.getHeight());
+            if (!slot)
+                return false;
+
+            tile->generation = generation;
+            tile->position = *slot;
+            auto const white = VZPaint::colour(VZColours::white);
+            VZScissor const everything;
+            auto const positionInTile = (offset - tileBounds.getPosition().toFloat()) / tileScale;
+            backend->draw({ .paint = white, .scissor = everything, .blendMode = VZBlendMode::sourceOver, .evenOdd = !path.isUsingNonZeroWinding() }, shape.geometry, shape.transform.withAbsoluteTranslation(positionInTile.x, positionInTile.y));
+            backend->endLayer();
+        }
+
+        auto tilePaint = backend->getLayerPaint(VZBackend::tilePass, tile->position - area.getPosition());
+        tilePaint.innerColour = paint.innerColour;
+        auto const source = area.withPosition(tile->position).toFloat();
+        drawRects({ { source.getX(), source.getY(), source.getRight(), source.getBottom() } }, { tilePaint, state().scissor, VZBlendMode::sourceOver }, tilePaint.transform);
+        return true;
+    }
+
     void fillPathWith(VZPaint const& paint, VZPath const& path, uint64_t const hash, VZTransform const& toView)
     {
         // The shader thinks that pixels are upright rectangles in the coordinates of the path. Those can't be rotated and stretched at once
@@ -1886,10 +1984,13 @@ struct VZRenderer::Impl final {
             return;
         }
 
+        auto const shape = paths.getFill(path, hash, toView, pixelRatio);
+        if (!shape.isNew && drawTile(paint, path, hash, toView, shape))
+            return;
+
         auto style = getStyle(paint);
         style.evenOdd = !path.isUsingNonZeroWinding();
         style.opaque = isOpaque(paint) && isOnWholePixels(state().scissor.getBounds(), {});
-        auto const shape = paths.getFill(path, hash, toView, pixelRatio);
         backend->draw(style, shape.geometry, shape.transform);
     }
 
@@ -2562,8 +2663,11 @@ struct VZRenderer::Impl final {
     std::vector<Layer> layers;
     std::vector<VZRectangle<int>> damage;
     float pixelRatio = 1.0f;
+    VZPoint<float> tileScale;
+    float tileSteps = 256.0f;
 
     VZPathCache paths;
+    VZTileCache tiles;
     VZGlyphAtlas glyphAtlas;
     VZColourRamps colourRamps;
     VZShadowTextures shadows;
@@ -2613,6 +2717,11 @@ void VZRenderer::beginFrame(float const width, float const height, float const p
     impl->states.assign(1, {});
     impl->damage = std::move(areas);
     impl->pixelRatio = pixelRatio;
+    // At fractional scales the window rounds to whole pixels. Tiles have to line up with the actual pixels on both axes
+    auto const framebuffer = impl->backend->getFramebufferBounds();
+    impl->tileScale = { framebuffer.getWidth() / width, framebuffer.getHeight() / height };
+    // Rounding also makes whole-pixel scrolling drift by tiny fractions. Share tiles within 1/32 pixel of each step then
+    impl->tileSteps = impl->tileScale.x == pixelRatio && impl->tileScale.y == pixelRatio ? 256.0f : 16.0f;
     impl->frame++;
     impl->paths.beginFrame();
     impl->shadows.beginFrame();
@@ -2620,6 +2729,7 @@ void VZRenderer::beginFrame(float const width, float const height, float const p
         impl->texts.assign(impl->texts.size(), {});
         impl->numTextGlyphs = 0;
     }
+    impl->tiles.beginFrame();
     impl->backend->beginFrame(width, height, clear);
 }
 

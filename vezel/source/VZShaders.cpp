@@ -592,7 +592,7 @@ vec4 getRareColour(int type, vec4 innerColour)
 #    ifndef __METAL_VERSION__
         pos.y = textureSize(tex, 0).y - 1 - pos.y; // OpenGL draws upside down
 #    endif
-        return texelFetch(tex, pos, 0) * innerColour.a * strokeMask();
+        return texelFetch(tex, pos, 0) * innerColour * strokeMask(); // white with an opacity, or the colour of a tile
     }
     case SHADOW:
         return innerColour * textureLod(tex, fringeCoord, 0.0f).r;

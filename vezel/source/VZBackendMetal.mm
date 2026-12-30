@@ -202,9 +202,9 @@ public:
 
         arrange();
 
-        drawLayers([&](Pass const& pass) {
+        drawLayers([&](Pass const& pass, bool const clear) {
             VZRectangle<int> const bounds(pass.width, pass.height);
-            drawPass(commandBuffer, pass, findImage(pass.image)->texture, bounds, { &bounds, 1 }, true);
+            drawPass(commandBuffer, pass, findImage(pass.image)->texture, bounds, { &bounds, 1 }, clear);
         });
         drawPass(commandBuffer, passes.front(), framebuffer, framebufferBounds, areas, clearFramebuffer);
         clearBatches();
