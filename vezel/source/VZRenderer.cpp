@@ -2023,13 +2023,14 @@ struct VZRenderer::Impl final {
     }
 
     // Leaves out the hole if there is one, so the GPU doesn't need to shade it
-    void drawRect(VZRectangle<float> const& area, VZPaint const& paint, VZRectangle<float> const& hole = {}, VZShader::Parameters const* parameters = nullptr)
+    void drawRect(VZRectangle<float> const& area, VZPaint const& paint, VZRectangle<float> const& hole = {}, VZShader::Parameters const* parameters = nullptr, VZRectangle<float> const& cover = {})
     {
         auto const x1 = area.getX(), y1 = area.getY(), x2 = area.getRight(), y2 = area.getBottom();
         auto const left = hole.getX(), top = hole.getY(), right = hole.getRight(), bottom = hole.getBottom();
         auto const finalPaint = getPaint(paint);
         auto style = getStyle(finalPaint);
         style.parameters = parameters;
+        style.cover = cover;
         if (hole.isEmpty())
             drawRects({ { x1, y1, x2, y2 } }, style, state().transform);
         else // they share all corners, otherwise there can be gaps if it's rotated
@@ -2050,7 +2051,7 @@ struct VZRenderer::Impl final {
         auto const finalPaint = getPaint(paint);
         // It already ends at the scissor, whose antialiasing would make the corners transparent
         VZScissor const cut { .cut = state().scissor.cut, .parts = state().scissor.parts };
-        drawRects({ { visible.getX(), visible.getY(), visible.getRight(), visible.getBottom() } }, { .paint = finalPaint, .scissor = cut, .blendMode = VZBlendMode::sourceOver, .opaque = true }, {});
+        drawRects({ { visible.getX(), visible.getY(), visible.getRight(), visible.getBottom() } }, { .paint = finalPaint, .scissor = cut, .blendMode = VZBlendMode::sourceOver, .opaque = true, .cover = visible }, {});
         return true;
     }
 
@@ -2097,7 +2098,8 @@ struct VZRenderer::Impl final {
         // Only needs antialiasing if it's in between pixels. An image that replaces what is behind it can't have transparent edges
         auto const mode = getStyle(state().paint).blendMode;
         if (isOnWholePixels(area, state().transform) || mode == VZBlendMode::source || mode == VZBlendMode::destinationIn) {
-            drawRect(area, state().paint);
+            auto const hidesEverything = isOpaquePaint(state().paint) && state().alpha == 1.0f;
+            drawRect(area, state().paint, {}, nullptr, hidesEverything ? area : VZRectangle<float>());
             return;
         }
 
@@ -2137,18 +2139,29 @@ struct VZRenderer::Impl final {
         fillPath(path, {});
     }
 
+    // The size of a pixel before the transform, or the longest side if it's stretched
+    float getPixelSize() const
+    {
+        auto const& t = state().transform;
+        return 1.0f / std::max(1.0e-6f, std::min(std::hypot(t.mat00, t.mat10), std::hypot(t.mat01, t.mat11)) * pixelRatio);
+    }
+
+    // How much smaller a rectangle needs to be, so that everything inside is at least this far from the edge of a rounded one
+    static float getInset(float const radius, float const distance)
+    {
+        return std::max(distance, radius - (radius - distance) * 0.7071f);
+    }
+
     void drawShape(VZRectangle<float> const& area, float const radius, VZColour const fill, VZColour const outline, float const border = 1.0f)
     {
         auto paint = getPaintForRect(area, VZPaintType::RoundedRect, radius, border);
         paint.innerColour = fill;
         paint.outerColour = outline;
 
-        // The shader makes shapes 0.04 bigger, and antialiasing needs less than a pixel. An arc leaves out 1 - sqrt(0.5) of its radius in the corners
+        // The shader makes shapes a bit larger, and the antialiasing goes up to 0.71 pixels further
+        auto const extra = 0.04f * border + 0.75f * getPixelSize();
         auto const& t = state().transform;
-        auto const pixel = 1.0f / (pixelRatio * std::abs(t.getDeterminant()));
-        auto const marginX = 0.04f * border + pixel * std::sqrt(t.mat01 * t.mat01 + t.mat11 * t.mat11), marginY = 0.04f * border + pixel * std::sqrt(t.mat00 * t.mat00 + t.mat10 * t.mat10);
-        auto const margin = std::max(marginX, marginY);
-        auto const inside = area.reduced(border + margin + std::max(0.0f, radius - border - margin) * 0.3f);
+        auto const inside = area.reduced(getInset(radius, border + extra));
 
         // The middle of a large shape is a plain rectangle, which is a lot cheaper to fill. It ends on whole pixels, so it exactly fits in the edge
         if (!fill.isTransparent() && inside.getWidth() * inside.getHeight() * std::abs(t.getDeterminant()) > VZBackend::singleFillArea) {
@@ -2158,13 +2171,13 @@ struct VZRenderer::Impl final {
                 auto const colour = VZPaint::colour(fill);
                 if (!fillOpaque(middle, colour))
                     drawRect(middle, colour);
-                drawRect(area.expanded(marginX, marginY), paint, middle);
+                drawRect(area.expanded(extra), paint, middle);
                 return;
             }
         }
 
         // An outline without a fill has nothing to draw in the middle
-        drawRect(area.expanded(marginX, marginY), paint, fill.isTransparent() ? inside : VZRectangle<float>());
+        drawRect(area.expanded(extra), paint, fill.isTransparent() ? inside : VZRectangle<float>());
     }
 
     void drawRoundedRect(VZRectangle<float> const area, float const radius, VZColour const fill, VZColour const outline)
@@ -2255,8 +2268,47 @@ struct VZRenderer::Impl final {
         paint.innerColour = dots;
         paint.outerColour = background;
         paint.majorDotColour = majorDots;
+        if (background.isOpaque() && drawDots(area, paint))
+            return;
         if (!fillOpaque(area, paint))
             drawRect(area, paint);
+    }
+
+    // Only a few pixels have a dot in them. This fills the rest with a plain colour, which is a lot cheaper. Returns false if that isn't possible
+    bool drawDots(VZRectangle<float> const& area, VZPaint const& paint)
+    {
+        constexpr int maxDots = 1 << 14;
+        auto const& t = state().transform;
+        if (!isUpright(t) || t.isSingularity() || paint.dotSpacing <= 0.0f)
+            return false;
+
+        auto const damaged = std::accumulate(damage.begin(), damage.end(), VZRectangle<int>(), [](auto const& a, auto const& b) { return a.getUnion(b); });
+        auto const visible = area.getIntersection((damaged.toFloat() / pixelRatio).transformedBy(t.inverted()));
+        auto const spacing = paint.dotSpacing, extent = paint.radius + 0.04f + 0.75f * getPixelSize();
+        auto const left = std::ceil((visible.getX() - extent) / spacing), right = std::floor((visible.getRight() + extent) / spacing);
+        auto const top = std::ceil((visible.getY() - extent) / spacing), bottom = std::floor((visible.getBottom() + extent) / spacing);
+        if (extent * 4.0f > spacing || (right - left + 1.0f) * (bottom - top + 1.0f) > maxDots || !fillOpaque(area, VZPaint::colour(paint.outerColour)))
+            return false;
+
+        points.clear();
+        VZGeometry geometry;
+        auto const areaLeft = area.getX(), areaTop = area.getY(), areaRight = area.getRight(), areaBottom = area.getBottom();
+        auto const interval = static_cast<int>(paint.majorInterval);
+        for (auto y = static_cast<int>(top); y <= static_cast<int>(bottom); y++) {
+            auto const step = y % interval == 0 ? 1 : interval; // the other rows only have dots on the major columns
+            for (auto x = static_cast<int>(std::ceil(left / static_cast<float>(step))) * step; x <= static_cast<int>(right); x += step) {
+                auto const centreX = static_cast<float>(x) * spacing, centreY = static_cast<float>(y) * spacing;
+                VZBounds const dot { std::max(areaLeft, centreX - extent), std::max(areaTop, centreY - extent), std::min(areaRight, centreX + extent), std::min(areaBottom, centreY + extent) };
+                if (dot.x1 < dot.x2 && dot.y1 < dot.y2)
+                    addQuad(geometry, dot, plainQuad);
+            }
+        }
+        if (geometry.numParts > 0) {
+            backend->store(geometry, points);
+            auto const finalPaint = getPaint(paint);
+            backend->draw(getStyle(finalPaint), geometry, t);
+        }
+        return true;
     }
 
     template<typename Text>

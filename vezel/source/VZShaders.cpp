@@ -780,6 +780,8 @@ float getPathCoverage()
 // How much of the pixel is inside of the clip region
 float getScissorCoverage()
 {
+    if (uniforms.scissorRadius < 0.0f)
+        return 1.0f; // everything is inside
     if (uniforms.scissorRadius > 0.0f)
         return getCoverage(sdRoundedRect(scissorPos, uniforms.scissorExtent, uniforms.scissorRadius) - 0.04f);
 

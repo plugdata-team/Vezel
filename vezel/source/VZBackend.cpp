@@ -226,7 +226,7 @@ struct VZGeometry {
 // 1. store() copies the points of new shapes to the memory of the GPU. Shapes that are still there from an earlier frame skip this
 // 2. draw() adds a call: which points to use, and the uniforms with the transform, paint and clip region. Calls that need the same
 //    settings on the GPU go in one batch, also if there's something in between that they don't overlap with
-// 3. arrange() cuts every shape into chunks of up to 16 parts
+// 3. arrange() leaves out what is hidden, and cuts every shape into chunks of up to 16 parts
 // 4. Every batch is one instanced draw, with a chunk per instance. There are no vertex buffers: the vertex shader finds the chunk, and
 //    then reads the points to know where its corners are
 // 5. Textures for layers get drawn before the framebuffer that uses them. present() copies what changed to the window
@@ -347,7 +347,7 @@ public:
             if (!position)
                 continue;
 
-            layers.push_back({ area, *position - area.getPosition(), calls.size(), index });
+            layers.push_back({ area, *position - area.getPosition(), calls.size(), index, ++numLayers });
             return;
         }
     }
@@ -414,6 +414,7 @@ public:
         VZBlendMode blendMode;
         VZShader::Parameters const* parameters = nullptr; // only for custom shaders
         bool opaque = false; // if it fully covers every pixel it touches (or only on the inside of a path), so it doesn't need blending
+        VZRectangle<float> cover {}; // hides everything that was drawn here before, in the coordinates of the shape. Empty if nothing does
         bool evenOdd = false; // only for cells
         float lineWidth = 0.0f; // after the transform, just like the length
         float lineLength = 0.0f; // only for custom shaders, how many line widths fit in one unit of the path
@@ -441,6 +442,9 @@ public:
 
         auto const [uniforms, uniformIndex] = addUniforms(newBatch);
         writeUniforms(uniforms, style, transform);
+        auto const unclipped = getUnclippedArea(style.scissor);
+        if (unclipped.contains(area) || unclipped.contains(getPixelCentres(area)))
+            uniforms.scissorRadius = -1.0f; // the shader can skip it
 
         auto const isLarge = [&](float const size) { return size * std::abs(transform.getDeterminant()) > singleFillArea; };
         auto isSingle = geometry.kind == VZGeometry::Kind::Quads && geometry.numParts <= 2 && isLarge((b.x2 - b.x1) * (b.y2 - b.y1))
@@ -451,7 +455,7 @@ public:
         auto const isTurned = (transform.mat01 != 0.0f || transform.mat10 != 0.0f) && (transform.mat00 != 0.0f || transform.mat11 != 0.0f);
         if (!isTurned && isLarge(geometry.innerArea)) {
             rest.numParts -= geometry.numInnerParts;
-            addCall({ .geometry = rest, .bounds = bounds, .uniforms = uniformIndex }, newBatch);
+            addCall({ .geometry = rest, .bounds = bounds, .uniforms = uniformIndex, .layer = getCurrentLayer() }, newBatch);
             rest.numCurvePoints += rest.numParts * 2;
             rest.numParts = geometry.numInnerParts;
             isSingle = true;
@@ -467,7 +471,13 @@ public:
             }
         }
 
-        addCall({ .geometry = rest, .bounds = bounds, .uniforms = uniformIndex }, newBatch);
+        if (!style.cover.isEmpty() && isUpright && !style.scissor.parts)
+            addCover(style.cover.transformedBy(transform).getIntersection(unclipped), style.scissor.cut);
+
+        auto const type = style.paint.type;
+        auto const hasCoordinates = type == VZPaintType::Text || type == VZPaintType::GradientText;
+        auto const canSplit = isUpright && isSingle && !hasCoordinates && rest.kind == VZGeometry::Kind::Quads && rest.numParts == 1;
+        addCall({ .geometry = rest, .bounds = bounds, .uniforms = uniformIndex, .layer = getCurrentLayer(), .canSplit = canSplit }, newBatch);
     }
 
 protected:
@@ -620,6 +630,7 @@ protected:
     // Makes the chunks of every batch. Those are also points: the call, the first part, the kind with the number of parts, and the first curve
     void arrange()
     {
+        hideCovered();
         auto const numChunks = std::accumulate(calls.begin(), calls.end(), 0, [](int const sum, Call const& call) { return sum + (call.geometry.numParts + maxChunkSize - 1) / maxChunkSize; });
         if (numChunks == 0)
             return;
@@ -631,7 +642,7 @@ protected:
             for (auto& batch : pass.batches) {
                 batch.firstChunk = index;
                 for (int i = batch.firstCall; i >= 0; i = calls[static_cast<size_t>(i)].next) {
-                    auto const& [geometry, bounds, uniforms, next] = calls[static_cast<size_t>(i)];
+                    auto const& [geometry, bounds, uniforms, layer, canSplit, next] = calls[static_cast<size_t>(i)];
                     auto const firstPoint = getIndex(geometry.address);
                     for (int part = 0; part < geometry.numParts; part += maxChunkSize, index++) {
                         auto const size = std::min(geometry.numParts - part, maxChunkSize);
@@ -649,7 +660,7 @@ protected:
         VZRectangle<int> current;
         for (auto const& batch : pass.batches) {
             auto const area = visibleArea.getIntersection(batch.cut);
-            if (area.isEmpty())
+            if (area.isEmpty() || batch.numChunks == 0)
                 continue;
 
             prepareToDraw(batch);
@@ -685,6 +696,8 @@ protected:
             pass.rows = {};
         }
         calls.clear();
+        covers.clear();
+        numLayers = 0;
         firstPointOfFrame = nextPoint;
     }
 
@@ -728,7 +741,16 @@ private:
         VZGeometry geometry;
         VZBounds bounds;
         int uniforms;
+        int layer; // from getCurrentLayer()
+        bool canSplit = false; // if it's a rectangle that stays the same after cutting it into pieces
         int next = -1; // in the same batch
+    };
+
+    // Hides all earlier calls in the same layer
+    struct Cover {
+        VZRectangle<float> area; // on whole pixels
+        int layer;
+        int call;
     };
 
     struct Layer {
@@ -736,6 +758,7 @@ private:
         VZPoint<int> offset; // from the framebuffer to the texture
         size_t firstCall;
         size_t pass;
+        int id;
     };
 
     static int getIndex(uint64_t const address, int const capacity)
@@ -770,6 +793,114 @@ private:
     size_t getCurrentPass() const
     {
         return layers.empty() ? 0 : layers.back().pass;
+    }
+
+    int getCurrentLayer() const
+    {
+        return layers.empty() ? 0 : layers.back().id;
+    }
+
+    // The middle of every pixel that a shape draws to is in here
+    VZRectangle<float> getPixelCentres(VZRectangle<float> const& area) const
+    {
+        auto const w = getPixelWidth(), h = getPixelHeight();
+        return VZRectangle<float>::leftTopRightBottom((std::ceil(area.getX() / w - 0.5f) + 0.5f) * w, (std::ceil(area.getY() / h - 0.5f) + 0.5f) * h, (std::floor(area.getRight() / w - 0.5f) + 0.5f) * w, (std::floor(area.getBottom() / h - 0.5f) + 0.5f) * h);
+    }
+
+    // The scissor leaves a pixel as it is if its middle is in here. Empty if that isn't an upright rectangle
+    VZRectangle<float> getUnclippedArea(VZScissor const& scissor) const
+    {
+        auto const& t = scissor.transform;
+        if (t.mat01 != 0.0f || t.mat10 != 0.0f)
+            return {};
+
+        // Only the middle of a round corner is far enough from the edge. That is half a pixel, with space for rounding errors
+        auto const inset = scissor.radius * 0.3f;
+        auto const x = std::max(0.0f, (scissor.extent[0] - inset) * std::abs(t.mat00) - getPixelWidth() * 0.49f), y = std::max(0.0f, (scissor.extent[1] - inset) * std::abs(t.mat11) - getPixelHeight() * 0.49f);
+        return { t.mat02 - x, t.mat12 - y, x * 2.0f, y * 2.0f };
+    }
+
+    void addCover(VZRectangle<float> const& area, VZRectangle<int> const& cut)
+    {
+        constexpr size_t maxCovers = 16; // more than this isn't worth the time
+        auto const w = getPixelWidth(), h = getPixelHeight();
+        auto const pixels = VZRectangle<float>(area.getX() / w, area.getY() / h, area.getWidth() / w, area.getHeight() / h).expanded(0.5f).getLargestIntegerWithin();
+        auto const visible = pixels.getIntersection(cut).toFloat();
+        auto const cover = VZRectangle<float>(visible.getX() * w, visible.getY() * h, visible.getWidth() * w, visible.getHeight() * h);
+        if (cover.getWidth() * cover.getHeight() < singleFillArea)
+            return;
+
+        if (covers.size() == maxCovers)
+            covers.erase(std::ranges::min_element(covers, {}, [](Cover const& c) { return c.area.getWidth() * c.area.getHeight(); }));
+        covers.push_back({ cover, getCurrentLayer(), static_cast<int>(calls.size()) });
+    }
+
+    // Leaves out everything that is behind an opaque shape. Large rectangles only lose the part that you can't see
+    void hideCovered()
+    {
+        if (covers.empty())
+            return;
+
+        for (int i = 0; i < covers.back().call; i++) {
+            auto& call = calls[static_cast<size_t>(i)];
+            auto const& [x1, y1, x2, y2] = call.bounds;
+            auto const area = VZRectangle<float>::leftTopRightBottom(x1, y1, x2, y2);
+            auto const hides = [&](Cover const& cover) { return cover.call > i && cover.layer == call.layer; };
+            if (std::ranges::any_of(covers, [&](Cover const& cover) { return hides(cover) && cover.area.contains(area); })) {
+                call.geometry.numParts = 0;
+                continue;
+            }
+            if (!call.canSplit)
+                continue;
+
+            visibleParts.assign(1, call.bounds);
+            auto isSplit = false;
+            for (auto const& cover : covers)
+                if (hides(cover) && cutOut(cover.area))
+                    isSplit = true;
+            if (!isSplit)
+                continue;
+
+            auto& geometry = call.geometry;
+            auto const before = geometry.bounds; // the same area before the transform
+            auto const scaleX = (before.x2 - before.x1) / area.getWidth(), scaleY = (before.y2 - before.y1) / area.getHeight();
+            splitQuads.clear();
+            for (auto const& r : visibleParts) {
+                splitQuads.push_back({ before.x1 + (r.x1 - x1) * scaleX, before.y1 + (r.y1 - y1) * scaleY, before.x1 + (r.x2 - x1) * scaleX, before.y1 + (r.y2 - y1) * scaleY });
+                splitQuads.push_back({ 0.5f, 1.0f, 0.5f, 1.0f });
+            }
+            geometry.numParts = static_cast<int>(visibleParts.size());
+            store(geometry, splitQuads);
+        }
+    }
+
+    // Only keeps the visible parts outside of this area, returns false if that is all of them. RectangleList<float> can get stuck here because
+    // of rounding errors, before JUCE 9.0.5
+    bool cutOut(VZRectangle<float> const& area)
+    {
+        auto const left = area.getX(), right = area.getRight();
+        remainingParts.clear();
+        auto isCut = false;
+        for (auto const& part : visibleParts) {
+            if (!part.intersects({ left, area.getY(), right, area.getBottom() })) {
+                remainingParts.push_back(part);
+                continue;
+            }
+
+            isCut = true;
+            auto const [x1, y1, x2, y2] = part;
+            auto const top = std::max(y1, area.getY()), bottom = std::min(y2, area.getBottom());
+            if (y1 < top)
+                remainingParts.push_back({ x1, y1, x2, top });
+            if (x1 < left)
+                remainingParts.push_back({ x1, top, left, bottom });
+            if (right < x2)
+                remainingParts.push_back({ right, top, x2, bottom });
+            if (bottom < y2)
+                remainingParts.push_back({ x1, bottom, x2, y2 });
+        }
+        visibleParts.swap(remainingParts);
+        return isCut;
     }
 
     void addCall(Call const& call, Batch newBatch)
@@ -850,21 +981,21 @@ private:
     // Finds the first batch that can draw this as well, if nothing after it overlaps. That way, knobs next to each other all use the same few
     Batch* findBatch(std::vector<Batch>& batches, Batch const& newBatch, VZBounds const& bounds)
     {
-        constexpr size_t maxDistance = 4;
-        auto const numToCheck = std::min(batches.size(), maxDistance);
+        constexpr ptrdiff_t maxDistance = 4;
+        auto const matches = [&](Batch const& batch) { return batch.matches(newBatch); };
+        auto const earliest = std::find_if(batches.end() - std::min(std::ssize(batches), maxDistance), batches.end(), matches);
         Batch* result = nullptr;
-        for (size_t distance = 1; distance <= numToCheck; distance++) {
+        for (auto batch = batches.end(); batch != earliest;) {
             // The calls in a batch can overlap, because they get drawn in order
-            auto& batch = batches[batches.size() - distance];
-            if (batch.matches(newBatch))
-                result = &batch;
+            if (matches(*--batch))
+                result = &*batch;
 
-            if (distance == numToCheck || batch.numCalls > maxCallsToCheck)
+            if (batch == earliest || batch->numCalls > maxCallsToCheck)
                 break;
 
             // If something overlaps, this has to be drawn after it
-            if (batch.bounds.intersects(bounds))
-                for (int c = batch.firstCall; c >= 0; c = calls[c].next)
+            if (batch->bounds.intersects(bounds))
+                for (int c = batch->firstCall; c >= 0; c = calls[c].next)
                     if (calls[c].bounds.intersects(bounds))
                         return result;
         }
@@ -874,6 +1005,10 @@ private:
     std::vector<bool> shaders; // which custom ones work
     std::vector<Layer> layers; // the ones that we're in now
     std::vector<Call> calls;
+    std::vector<Cover> covers; // in the order of their calls
+    std::vector<VZBounds> visibleParts, remainingParts; // of a rectangle
+    std::vector<VZPathPoint> splitQuads;
+    int numLayers = 0; // in this frame
     VZTransform lastScissorTransform, toLastScissor;
 
     // The GPU can still be reading the points of earlier frames while we write new ones, so those can't end up in the same place. Nothing

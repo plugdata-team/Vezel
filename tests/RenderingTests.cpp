@@ -279,6 +279,16 @@ void testClips()
         })).layerPixels > 0;
     };
     expect(usesTexture({ 12.0f, 12.0f, 96.0f, 76.0f }, 5.0f) && usesTexture({ 50.0f, 20.0f, 100.0f, 80.0f }, 20.0f), "A round clip that sticks out of another one isn't cut off");
+
+    auto const skipsClip = [](Rectangle<float> const& area) {
+        return getBackend(drawFrame([&](VZGraphics& g) {
+            Path path;
+            path.addTriangle(area.getTopLeft(), area.getTopRight(), area.getBottomLeft());
+            g.reduceClipRegion(Rectangle<float>(10.0f, 10.0f, 100.0f, 80.0f), 20.0f);
+            g.fillPath(path);
+        })).uniforms.scissorRadius < 0.0f;
+    };
+    expect(!skipsClip({ 11.0f, 11.0f, 30.0f, 30.0f }) && !skipsClip({ 30.0f, 30.0f, 90.0f, 30.0f }), "A path that sticks out of the clip region isn't cut off");
 }
 
 void testUnevenStrokes()

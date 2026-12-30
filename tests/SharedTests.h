@@ -387,6 +387,63 @@ void testGradients()
 #endif
 }
 
+void testHiddenShapes()
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto& backend = static_cast<TestBackend&>(renderer->getBackend());
+    backend.createFramebuffer(200, 200);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    auto const getNumDrawn = [&](std::function<void()> const& draw) {
+        context.beginFrame(g, 1.0f);
+        draw();
+        renderer->beginFrame(200, 200, 1.0f, true, { { 0, 0, 200, 200 } });
+        renderer->draw(g);
+        renderer->endFrame();
+        return backend.drawn.size();
+    };
+    auto const drawShapes = [&](VZColour const colour, VZRectangle<int> const area) {
+        g.setColour(red);
+        g.fillEllipse({ 20.0f, 20.0f, 40.0f, 40.0f });
+        g.setColour(colour);
+        g.fillRect(area);
+    };
+
+    auto const rectangle = getNumDrawn([&] { drawShapes(blue, { 0, 0, 160, 160 }); });
+    expect(getNumDrawn([&] { drawShapes(blue.withAlpha(0.5f), { 0, 0, 160, 160 }); }) > rectangle, "A shape behind something transparent wasn't drawn");
+    expect(getNumDrawn([&] { drawShapes(blue, { 30, 0, 160, 160 }); }) > rectangle, "A shape that is only partly hidden wasn't drawn");
+
+    // Two panels, the second one hides the middle of the left side of the first one. Their edges aren't exact numbers
+    backend.createFramebuffer(1250, 750);
+    context.beginFrame(g, 1.25f);
+    for (auto const& area : { VZRectangle<int>(219, 17, 351, 340), VZRectangle<int>(160, 116, 322, 179) }) {
+        VZGraphics::ScopedSaveState const state(g);
+        g.reduceClipRegion(area);
+        g.setColour(blue);
+        g.fillAll();
+    }
+    renderer->beginFrame(1000, 600, 1.25f, true, { { 0, 0, 1250, 750 } });
+    renderer->draw(g);
+    renderer->endFrame();
+    float covered = 0.0f;
+    for (size_t i = 0; i < backend.drawn.size(); i += 2)
+        covered += (backend.drawn[i].z - backend.drawn[i].x) * (backend.drawn[i].w - backend.drawn[i].y);
+    expect(backend.drawn.size() == 8 && std::abs(covered / (351 * 340 + 322 * 179 - 263 * 179) - 1.0f) < 0.01f, "Not exactly the hidden part of a rectangle was left out");
+    backend.createFramebuffer(200, 200);
+
+    auto const drawLayer = [&](bool const withEllipse) {
+        g.setColour(red);
+        if (withEllipse)
+            g.fillEllipse({ 20.0f, 20.0f, 40.0f, 40.0f });
+        g.beginTransparencyLayer(0.5f);
+        g.setColour(blue);
+        g.fillRect(VZRectangle<int>(0, 0, 160, 160));
+        g.fillEllipse({ 10.0f, 10.0f, 100.0f, 100.0f });
+        g.endTransparencyLayer();
+    };
+    expect(getNumDrawn([&] { drawLayer(true); }) > getNumDrawn([&] { drawLayer(false); }), "A shape behind a transparent layer wasn't drawn");
+}
+
 void testClipsToPaths()
 {
     // It shouldn't matter if a rectangle moves before or after it becomes a path
@@ -412,6 +469,7 @@ void runSharedTests()
     testStrokes();
     testPathCache();
     testGradients();
+    testHiddenShapes();
     testClipsToPaths();
 }
 }
