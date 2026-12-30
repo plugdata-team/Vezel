@@ -42,7 +42,6 @@ struct TestBackend final : VZBackend {
         framebufferBounds = { width, height };
         return true;
     }
-    void readPixels(Rectangle<int>, uint32_t*) override { }
     void present(int, int, float, Colour) override { }
     void beginFrame(float, float, bool) override { }
     void endFrame(std::span<Rectangle<int> const>) override
@@ -383,6 +382,28 @@ void testFonts()
     };
     expect(drawText(true) > drawText(false), "Text isn't underlined");
 }
+
+void testRenderToImage()
+{
+    struct Content final : Component {
+        Content() { setSize(100, 80); }
+        void paint(Graphics& g) override
+        {
+            g.setColour(Colours::red);
+            g.fillRect(20, 10, 30, 40);
+            if (auto* vz = VZGraphics::from(g))
+                vz->fillRoundedRectangle({ 60.0f, 10.0f, 30.0f, 40.0f }, 4.0f, Colours::lime, Colours::blue);
+        }
+    } content;
+    VZSurface surface;
+    surface.attachTo(content);
+
+    auto const image = surface.renderToImage({ 10, 5, 200, 50 });
+    expect(image.getBounds() == Rectangle<int>(90, 50), "The image isn't cut off at the edge of the component");
+    expect(image.getPixelAt(9, 20) == Colours::black && image.getPixelAt(10, 20) == Colours::red, "The image has an offset");
+    expect(image.getPixelAt(65, 25) == Colours::lime, "The image leaves out what VZGraphics draws");
+    expect(surface.renderToImage({ 100, 0, 10, 10 }).isNull(), "There's an image of nothing");
+}
 }
 
 int main()
@@ -398,5 +419,6 @@ int main()
     testPathCache();
     testGradients();
     testFonts();
+    testRenderToImage();
     return failures == 0 ? 0 : 1;
 }

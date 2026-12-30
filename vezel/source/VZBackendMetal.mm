@@ -143,30 +143,13 @@ public:
 
     bool createFramebuffer(int const width, int const height) override
     {
-        auto const texture = createTexture(juce::Image::ARGB, width, height, 0, nullptr).texture;
+        auto const texture = createTexture(juce::Image::ARGB, width, height, VZImageFlags::RenderTarget, nullptr).texture;
         if (!texture)
             return false;
 
         framebuffer = texture;
         framebufferBounds = { width, height };
         return true;
-    }
-
-    void readPixels(juce::Rectangle<int> const area, uint32_t* pixels) override
-    {
-        auto const x = area.getX(), y = area.getY(), width = area.getWidth(), height = area.getHeight();
-        auto const bytesPerRow = static_cast<NSUInteger>(width) * 4;
-
-        // The CPU can't always read textures directly. This also waits for the frames before it
-        Owned<id<MTLBuffer>> const buffer([device newBufferWithLength:bytesPerRow * height options:MTLResourceStorageModeShared]);
-        id<MTLCommandBuffer> commandBuffer = [commandQueue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-        [blit copyFromTexture:framebuffer sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(width, height, 1)
-                     toBuffer:buffer destinationOffset:0 destinationBytesPerRow:bytesPerRow destinationBytesPerImage:bytesPerRow * height];
-        [blit endEncoding];
-        [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
-        std::memcpy(pixels, [buffer contents], bytesPerRow * height);
     }
 
     void present(int const width, int const height, float, juce::Colour) override
@@ -358,9 +341,9 @@ private:
 
         auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:width height:height mipmapped:mipmapped];
         descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-#if TARGET_OS_SIMULATOR
-        descriptor.storageMode = MTLStorageModePrivate;
-#endif
+        // The CPU never uses render targets, and it can't use any texture in the simulator
+        if (TARGET_OS_SIMULATOR || flags & VZImageFlags::RenderTarget)
+            descriptor.storageMode = MTLStorageModePrivate;
 
         Texture texture;
         texture.texture = Owned<id<MTLTexture>>([device newTextureWithDescriptor:descriptor]);
@@ -744,12 +727,7 @@ public:
     }
 
     // Normally the vblank wakes the render thread. Doing that for every mouse event fills up the queue of drawables, so dragging lags behind
-    void triggerRender(bool const immediately) override
-    {
-        renderRequested = true;
-        if (immediately)
-            notify();
-    }
+    void triggerRender() override { renderRequested = true; }
 
     float getScale() override
     {

@@ -171,8 +171,8 @@ public:
 
     virtual ~VZBackendContext() = default;
 
-    // Calls renderFrame() for the next refresh of the screen, or right now if the message thread is going to wait for it
-    virtual void triggerRender(bool immediately = false) = 0;
+    // Calls renderFrame() for the next refresh of the screen
+    virtual void triggerRender() = 0;
 
     // Only for the message thread, returns 0 if it isn't known yet
     virtual float getScale() = 0;
@@ -213,10 +213,10 @@ public:
     // The size of the window at the start of a frame, or nothing if present() can choose it
     virtual juce::Rectangle<int> getWindowBounds() const { return {}; }
 
-    // Everything gets drawn to the framebuffer, which stays the same until the next frame. If this fails, the old one is still there
+    // Everything gets drawn to the framebuffer, which stays the same until the next frame. Only the GPU can use it. If this fails,
+    // the old one is still there
     virtual bool createFramebuffer(int width, int height) = 0;
     juce::Rectangle<int> getFramebufferBounds() const { return framebufferBounds; }
-    virtual void readPixels(juce::Rectangle<int> area, uint32_t* pixels) = 0;
 
     // Puts the framebuffer on the screen, or a plain colour if there isn't one yet. If the window's buffer still has an older
     // frame in it, this only copies what changed since then

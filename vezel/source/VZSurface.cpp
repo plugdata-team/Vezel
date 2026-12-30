@@ -112,56 +112,24 @@ struct VZSurface::Impl final : private VZBackendContext::Callbacks
 
     void invalidateAll() { invalidateArea(surface.getLocalBounds()); }
 
-    Image renderToImage(Rectangle<int> logicalArea)
+    Image renderToImage(Rectangle<int> logicalArea) const
     {
         JUCE_ASSERT_MESSAGE_THREAD;
 
         logicalArea = logicalArea.getIntersection(surface.getLocalBounds());
-        if (target && usesJUCE() && !logicalArea.isEmpty()) {
-            Image image(Image::ARGB, logicalArea.getWidth(), logicalArea.getHeight(), true);
-            Graphics g(image);
-            g.setOrigin(-logicalArea.getPosition());
-            drawWithJUCE(g);
-            return image;
-        }
-        if (!renderer.load() || logicalArea.isEmpty())
+        if (!target || logicalArea.isEmpty())
             return {};
 
-        // The render thread shares this, because it can still be busy with it when we stop waiting
-        struct Request {
-            Rectangle<int> area;
-            std::vector<uint32> pixels;
-            WaitableEvent finished;
-        };
-        auto const request = std::make_shared<Request>();
-        request->area = (logicalArea.toFloat() * getRenderScale()).toNearestInt();
-
-        renderer.load()->addTask([request](VZBackend& backend) {
-            auto& [area, pixels, finished] = *request;
-            area = area.getIntersection(backend.getFramebufferBounds());
-            if (!area.isEmpty()) {
-                pixels.resize(static_cast<size_t>(area.getWidth()) * area.getHeight());
-                backend.readPixels(area, pixels.data());
-            }
-            finished.signal();
-        });
-        context->triggerRender(true);
-
-        if (!request->finished.wait(200) || request->pixels.empty())
-            return {};
-
-        // This is about the visible colour, not the alpha of the framebuffer
-        Image image(Image::ARGB, request->area.getWidth(), request->area.getHeight(), false);
+        // Uses the scale of the screen, because components can have cached images that only fit one scale
+        auto const scale = getRenderScale();
+        Image image(Image::RGB, jmax(1, roundToInt(logicalArea.getWidth() * scale)), jmax(1, roundToInt(logicalArea.getHeight() * scale)), false, SoftwareImageType());
         {
-            Image::BitmapData const bitmap(image, Image::BitmapData::writeOnly);
-            auto const* pixel = request->pixels.data();
-            for (int y = 0; y < bitmap.height; y++) {
-                auto* line = reinterpret_cast<PixelARGB*>(bitmap.getLinePointer(y));
-                for (int x = 0; x < bitmap.width; x++)
-                    line[x] = Colour(*pixel++).withAlpha(1.0f).getPixelARGB();
-            }
+            Graphics g(image);
+            g.addTransform(AffineTransform::scale(scale));
+            g.setOrigin(-logicalArea.getPosition());
+            g.fillAll(Colour(backgroundColour.load()).withAlpha(1.0f));
+            VZGraphics::draw(g, [this](VZGraphics& vz) { vz.drawComponent(*target); });
         }
-
         return image.rescaled(logicalArea.getWidth(), logicalArea.getHeight(), Graphics::mediumResamplingQuality);
     }
 

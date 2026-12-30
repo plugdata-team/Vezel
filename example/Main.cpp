@@ -224,7 +224,7 @@ struct ExampleApp final : public JUCEApplication {
 
     void initialise(String const&) override
     {
-        // With "--capture=folder" it saves an image of every renderer and an SVG, and quits
+        // With "--capture=folder" it saves an image of the window with every renderer and an SVG, and quits
         ArgumentList const arguments("", getCommandLineParameterArray());
         auto const isCapturing = arguments.containsOption("--capture");
 #if JUCE_MAC
@@ -263,7 +263,9 @@ private:
             auto const file = folder.getChildFile(name + ".png");
             file.deleteFile();
             FileOutputStream stream(file);
-            PNGImageFormat().writeImageToStream(content.surface.renderToImage(content.getLocalBounds()), stream);
+#if !JUCE_IOS
+            PNGImageFormat().writeImageToStream(createSnapshotOfNativeWindow(window->getWindowHandle()), stream);
+#endif
             capture(folder, renderers);
         });
     }

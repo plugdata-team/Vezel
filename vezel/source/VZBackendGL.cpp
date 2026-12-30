@@ -228,25 +228,6 @@ public:
         return complete;
     }
 
-    void readPixels(juce::Rectangle<int> const area, uint32_t* pixels) override
-    {
-        auto const width = area.getWidth(), height = area.getHeight();
-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(area.getX(), framebufferBounds.getHeight() - area.getBottom(), width, height, pixelFormat, GL_UNSIGNED_BYTE, pixels);
-        glBindFramebuffer(GL_FRAMEBUFFER, screenFramebuffer);
-
-        // OpenGL starts at the bottom
-        for (int row = 0; row < height / 2; row++)
-            std::swap_ranges(pixels + row * width, pixels + (row + 1) * width, pixels + (height - 1 - row) * width);
-
-        // Swap red and blue
-        if (pixelFormat == GL_RGBA) {
-            for (auto& pixel : std::span(pixels, static_cast<size_t>(width) * height))
-                pixel = (pixel & 0xff00ff00) | (pixel & 0xff) << 16 | (pixel >> 16 & 0xff);
-        }
-    }
-
     void present(int const width, int const height, float const cornerRadius, juce::Colour const background) override
     {
         glBindFramebuffer(GL_FRAMEBUFFER, screenFramebuffer);
@@ -793,13 +774,11 @@ public:
     }
 
     // Draws at most once for every vblank, because JUCE would also draw the frames that the screen can't show
-    void triggerRender(bool const immediately) override
+    void triggerRender() override
     {
         JUCE_ASSERT_MESSAGE_THREAD;
 
         renderRequested = true;
-        if (immediately)
-            hasDrawnThisRefresh = false;
         renderIfPossible();
     }
 

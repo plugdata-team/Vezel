@@ -56,8 +56,8 @@ public:
     // Cuts the bottom corners out of a transparent window
     void setBottomCornerRadius(float radius);
 
-    // Returns an opaque image of what is on the screen, in logical pixels. Component snapshots can't do this, because they draw
-    // everything again without the GPU. Waits for the render thread, so only call this from the message thread
+    // Returns an opaque image of a part of the component, in logical pixels. The CPU can't read what the GPU drew, so this draws it
+    // again with JUCE's software renderer. Your own shaders use their fallback. Only call this from the message thread
     juce::Image renderToImage(juce::Rectangle<int> logicalArea);
 
     // Optional, if this returns false it stops drawing on the GPU. X11 plugin hosts can hide a window without telling JUCE. Call
