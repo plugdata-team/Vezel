@@ -323,6 +323,18 @@ void VZGraphics::drawFallback(VZShader const& shader, VZShader::Shape shape, VZS
     shader.fallback(*this, shape, parameters);
 }
 
+void VZGraphics::drawText(String const& text, Rectangle<float> const area, Justification const justification, bool const useEllipsis)
+{
+    if (text.isEmpty() || !clipRegionIntersects(area.getSmallestIntegerContainer()))
+        return;
+
+    // Only JUCE knows where the line goes
+    if (state().font.isUnderlined())
+        context.drawWith(*this, [&](Graphics& g) { g.drawText(text, area, justification, useEllipsis); });
+    else
+        add(DrawCall::DrawString, Text { state().font, text, area, justification, useEllipsis, {} });
+}
+
 void VZGraphics::drawTextLayout(TextLayout const& layout, Rectangle<float> const area, bool const clipToArea)
 {
     ScopedSaveState const savedState(*this);

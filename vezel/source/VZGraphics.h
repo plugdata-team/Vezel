@@ -282,11 +282,7 @@ public:
     }
 
     // The render thread figures out where the glyphs go, so this is faster than going through juce::Graphics
-    void drawText(juce::String const& text, juce::Rectangle<float> const area, juce::Justification const justification, bool const useEllipsis = true)
-    {
-        if (text.isNotEmpty() && clipRegionIntersects(area.getSmallestIntegerContainer()))
-            add(DrawCall::DrawString, Text { state().font, text, area, justification, useEllipsis, {} });
-    }
+    void drawText(juce::String const& text, juce::Rectangle<float> area, juce::Justification justification, bool useEllipsis = true);
 
     void setImageResamplingQuality(juce::Graphics::ResamplingQuality const quality)
     {

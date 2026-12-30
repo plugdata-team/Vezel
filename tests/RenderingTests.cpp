@@ -216,6 +216,26 @@ void testFonts()
     expect(first.getTypefacePtr() != second.getTypefacePtr() && getFontId(first) == getFontId(second), "The same font has two ids");
     if (bold.getTypefacePtr()->getStyle() != regular.getTypefacePtr()->getStyle())
         expect(getFontId(bold) != getFontId(regular), "Two fonts share an id");
+
+    // Without a line, both would be the same
+    auto const drawText = [&](bool const underlined) {
+        VZGraphicsContext context(nullptr);
+        VZGraphics g(context);
+        context.beginFrame(g, 1.0f);
+        g.setFont(regular.withHeight(24.0f).withStyle(underlined ? Font::underlined : Font::plain));
+        g.drawText("ABC", { 0.0f, 0.0f, 96.0f, 40.0f }, Justification::centred);
+        Image image(Image::ARGB, 96, 40, true, SoftwareImageType());
+        Graphics graphics(image);
+        VZTextOutlines cache;
+        cache.beginFrame();
+        VZFallbackRenderer(graphics, &cache).draw(g);
+        int numPixels = 0;
+        for (int y = 0; y < image.getHeight(); ++y)
+            for (int x = 0; x < image.getWidth(); ++x)
+                numPixels += image.getPixelAt(x, y).getAlpha() > 128;
+        return numPixels;
+    };
+    expect(drawText(true) > drawText(false), "Text isn't underlined");
 }
 }
 
