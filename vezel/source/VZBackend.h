@@ -119,6 +119,9 @@ struct VZScissor {
 
     // Cuts off a part without rounding the new corners, in physical pixels
     juce::Rectangle<int> cut { -1'000'000, -1'000'000, 2'000'000, 2'000'000 };
+
+    // Everything gets drawn once for each of these, also in physical pixels. There is no limit if this is null
+    std::shared_ptr<juce::RectangleList<int> const> parts;
 };
 
 struct VZBounds {
@@ -397,6 +400,8 @@ protected:
         int image = 0;
         juce::BlendMode blendMode = juce::BlendMode::sourceOver;
         juce::Rectangle<int> cut;
+        std::shared_ptr<juce::RectangleList<int> const> parts;
+        juce::Point<int> partsOffset;
         int uniformBlock = 0; // only for OpenGL
         int offsets[4] {}; // where the shapes, the fringes and the rectangles that cover both start in the arranged indices, and the end. Only stencil fills have more than one part
 
@@ -409,6 +414,7 @@ protected:
         {
             return stencil == other.stencil && evenOdd == other.evenOdd && singleCall < 0 && other.singleCall < 0
                 && uniformBlock == other.uniformBlock && blendMode == other.blendMode && cut == other.cut
+                && parts == other.parts && partsOffset == other.partsOffset
                 && (image == other.image || image == 0 || other.image == 0);
         }
     };
@@ -486,15 +492,25 @@ protected:
             if (area.isEmpty())
                 continue;
 
-            if (current != area) {
-                setScissor(area);
-                current = area;
-            }
             prepareToDraw(batch);
-            if (batch.stencil)
-                drawStencilFills(batch);
+            auto const drawInside = [&](juce::Rectangle<int> const part) {
+                if (part.isEmpty())
+                    return;
+
+                if (current != part) {
+                    setScissor(part);
+                    current = part;
+                }
+                if (batch.stencil)
+                    drawStencilFills(batch);
+                else
+                    draw(batch);
+            };
+            if (batch.parts)
+                for (auto const& part : *batch.parts)
+                    drawInside(area.getIntersection(part + batch.partsOffset));
             else
-                draw(batch);
+                drawInside(area);
         }
     }
 
@@ -727,9 +743,11 @@ private:
     {
         auto const index = static_cast<int>(calls.size());
         auto& batches = passes[getCurrentPass()].batches;
-        Batch newBatch { .stencil = stencil, .evenOdd = stencil && style.evenOdd, .image = style.paint.image, .blendMode = style.blendMode, .cut = style.scissor.cut, .firstCall = index };
-        if (!layers.empty())
-            newBatch.cut = newBatch.cut.getIntersection(layers.back().area) + layers.back().offset;
+        Batch newBatch { .stencil = stencil, .evenOdd = stencil && style.evenOdd, .image = style.paint.image, .blendMode = style.blendMode, .cut = style.scissor.cut, .parts = style.scissor.parts, .firstCall = index };
+        if (!layers.empty()) {
+            newBatch.partsOffset = layers.back().offset;
+            newBatch.cut = newBatch.cut.getIntersection(layers.back().area) + newBatch.partsOffset;
+        }
         auto const [uniforms, uniformIndex] = addUniforms(newBatch);
         writeUniforms(uniforms, style, lineWidth, lineLength, transform);
         if (single) {

@@ -217,6 +217,47 @@ VZGraphics* VZGraphics::from(Graphics const& g)
 
 float VZGraphics::getPhysicalPixelScaleFactor() const { return context.pixelScale; }
 
+void VZGraphics::addToLayers(Rectangle<float> const& area, Rectangle<float> const& bounds)
+{
+    auto const getVisible = [&](Rectangle<float> const& r) {
+        return r.transformedBy(state().transform).expanded(0.5f / context.pixelScale).getIntersection(state().clip.toFloat()); // with space for the antialiasing
+    };
+    drawnAreas.push_back(getVisible(area));
+    auto const visibleBounds = getVisible(bounds);
+    for (auto& layer : layers)
+        layer.bounds = layer.bounds.getUnion(visibleBounds);
+}
+
+static bool hasOverlap(std::span<Rectangle<float> const> const areas)
+{
+    constexpr size_t maxAreas = 32; // comparing more of them isn't worth the time
+    if (areas.size() > maxAreas)
+        return true;
+
+    for (size_t i = 1; i < areas.size(); i++)
+        if (std::ranges::any_of(areas.first(i), [&](auto const& other) { return other.intersects(areas[i]); }))
+            return true;
+    return false;
+}
+
+void VZGraphics::endTransparencyLayer()
+{
+    if (!popState())
+        return;
+
+    if (!layers.empty()) {
+        // If there is nothing on top of each other, the opacity can simply go in the colour of every shape
+        auto const& layer = layers.back();
+        auto& [opacity, needsTexture, bounds] = *layer.arguments;
+        needsTexture = layer.needsTexture || (opacity > 0.0f && opacity < 1.0f && hasOverlap(std::span(drawnAreas).subspan(layer.firstArea)));
+        bounds = layer.bounds.transformedBy(state().transform.inverted()); // a recording can be drawn in another place
+        layers.pop_back();
+        if (layers.empty())
+            drawnAreas.clear();
+    }
+    add(DrawCall::EndLayer);
+}
+
 // Returns the size of the corners if this is a rectangle
 static std::optional<float> getCornerSize(Path const& path)
 {
@@ -295,22 +336,27 @@ void VZGraphics::setImageFill(Image const& image, AffineTransform const& transfo
         add(DrawCall::SetColour, state().colour);
 }
 
+void VZGraphics::strokePath(Path const& path, PathStrokeType const& type, AffineTransform const& transform)
+{
+    auto const extent = type.getStrokeThickness() * (type.getJointStyle() == PathStrokeType::mitered ? jmax(1.0f, getMiterLimit(type) * 0.5f) : 1.0f);
+    addDraw(path.getBoundsTransformed(transform).expanded(extent), DrawCall::StrokePath, path, type, transform);
+}
+
 void VZGraphics::fillWithShader(VZShader const& shader, Rectangle<float> const area, VZShader::Parameters const& parameters, Rectangle<float> const hole)
 {
     if (context.supports(shader.index))
-        add(DrawCall::FillWithShader, static_cast<size_t>(shader.index), area, hole, parameters);
+        addDraw(area, DrawCall::FillWithShader, static_cast<size_t>(shader.index), area, hole, parameters);
     else
         drawFallback(shader, { .area = area }, parameters);
 }
 
 void VZGraphics::strokeWithShader(VZShader const& shader, std::shared_ptr<Path const> path, float const thickness, VZShader::Parameters const& parameters)
 {
-    if (context.supports(shader.index)) {
-        add(DrawCall::StrokeWithShader, static_cast<size_t>(shader.index), std::move(path), thickness, parameters);
-    } else {
-        auto const area = path->getBounds().expanded(thickness * 0.5f);
+    auto const area = path->getBounds().expanded(thickness * 0.5f);
+    if (context.supports(shader.index))
+        addDraw(area, DrawCall::StrokeWithShader, static_cast<size_t>(shader.index), std::move(path), thickness, parameters);
+    else
         drawFallback(shader, { .area = area, .path = std::move(path), .thickness = thickness }, parameters);
-    }
 }
 
 void VZGraphics::drawFallback(VZShader const& shader, VZShader::Shape shape, VZShader::Parameters const& parameters)
@@ -329,10 +375,33 @@ void VZGraphics::drawText(String const& text, Rectangle<float> const area, Justi
         return;
 
     // Only JUCE knows where the line goes
-    if (state().font.isUnderlined())
+    auto const& font = state().font;
+    if (font.isUnderlined()) {
         context.drawWith(*this, [&](Graphics& g) { g.drawText(text, area, justification, useEllipsis); });
-    else
-        add(DrawCall::DrawString, Text { state().font, text, area, justification, useEllipsis, {} });
+        return;
+    }
+
+    if (!layers.empty()) {
+        auto const line = justification.appliedToRectangle(area.withHeight(font.getHeight()), area);
+        addToLayers(line, line.expanded(font.getHeight()));
+    }
+    add(DrawCall::DrawString, Text { font, text, area, justification, useEllipsis, {} });
+}
+
+void VZGraphics::drawGlyphs(Span<uint16_t const> const glyphs, Span<Point<float> const> const positions, AffineTransform const& transform)
+{
+    if (glyphs.empty())
+        return;
+
+    auto const& font = state().font;
+    if (!layers.empty()) {
+        // The position is on the left of the baseline
+        auto const height = font.getHeight(), width = height * jmax(1.0f, font.getHorizontalScale());
+        auto const points = Rectangle<float>::findAreaContainingPoints(positions.data(), static_cast<int>(positions.size()));
+        auto const line = points.withTrimmedRight(-width).withTrimmedTop(-font.getAscent()).withTrimmedBottom(-font.getDescent());
+        addToLayers(line.transformedBy(transform), line.expanded(width, height).transformedBy(transform));
+    }
+    add(DrawCall::DrawGlyphRun, GlyphRun { font, copy<uint16_t>({ glyphs.data(), glyphs.size() }), copy<Point<float>>({ positions.data(), positions.size() }), {} }, transform);
 }
 
 void VZGraphics::drawTextLayout(TextLayout const& layout, Rectangle<float> const area, bool const clipToArea)
@@ -423,5 +492,5 @@ void VZComponentPainter::draw(VZGraphics& g)
         recording = newRecording;
     }
 
-    g.add(VZGraphics::DrawCall::DrawRecording, recording);
+    g.addDraw(g.getClipBounds().toFloat(), VZGraphics::DrawCall::DrawRecording, recording);
 }

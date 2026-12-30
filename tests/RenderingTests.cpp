@@ -30,6 +30,8 @@ void expect(bool condition, char const* message)
 struct TestBackend final : VZBackend {
     int created = 0, updated = 0, deleted = 0;
     int combinedLines = 0; // batches that keep the strongest colour of every pixel
+    int layerPixels = 0; // in the textures of layers
+    std::vector<Rectangle<int>> scissors;
     Uniforms uniforms {};
     std::vector<VZVertex> vertices;
 
@@ -46,8 +48,11 @@ struct TestBackend final : VZBackend {
     void beginFrame(float, float, bool) override { }
     void endFrame(std::span<Rectangle<int> const>) override
     {
-        for (auto const& pass : passes)
+        for (auto const& pass : passes) {
             combinedLines += static_cast<int>(std::ranges::count(pass.batches, maximumBlendMode, &Batch::blendMode));
+            layerPixels += pass.nextX * pass.rowHeight;
+            drawBatches(pass, framebufferBounds);
+        }
         clearBatches();
     }
     void beginTimer() override { }
@@ -60,7 +65,7 @@ struct TestBackend final : VZBackend {
         return 0;
     }
     std::pair<Uniforms&, int> addUniforms(Batch&) override { return { uniforms, 0 }; }
-    void setScissor(Rectangle<int>) override { }
+    void setScissor(Rectangle<int> area) override { scissors.push_back(area); }
     void prepareToDraw(Batch const&) override { }
     void draw(Batch const&) override { }
     void drawStencilFills(Batch const&) override { }
@@ -252,6 +257,7 @@ void testImageClips()
 std::shared_ptr<VZRenderer> drawFrame(std::function<void(VZGraphics&)> const& draw)
 {
     auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    renderer->getBackend().createFramebuffer(400, 400);
     VZGraphicsContext context(renderer);
     VZGraphics g(context);
     context.beginFrame(g, 1.0f);
@@ -266,6 +272,63 @@ std::shared_ptr<VZRenderer> drawFrame(std::function<void(VZGraphics&)> const& dr
 TestBackend const& getBackend(std::shared_ptr<VZRenderer> const& renderer)
 {
     return static_cast<TestBackend const&>(renderer->getBackend());
+}
+
+void testLayers()
+{
+    auto const getLayerPixels = [](std::function<void(VZGraphics&)> const& draw) { return getBackend(drawFrame(draw)).layerPixels; };
+    auto const drawLayer = [](VZGraphics& g, float const opacity, float const distance) {
+        g.beginTransparencyLayer(opacity);
+        g.fillRect(Rectangle<float>(10.0f, 10.0f, 20.0f, 20.0f));
+        g.fillEllipse({ 10.0f + distance, 10.0f, 20.0f, 20.0f });
+        g.endTransparencyLayer();
+    };
+    expect(getLayerPixels([&](VZGraphics& g) { drawLayer(g, 0.5f, 30.0f); }) == 0, "Shapes next to each other use a texture");
+    expect(getLayerPixels([&](VZGraphics& g) { drawLayer(g, 1.0f, 10.0f); }) == 0, "An opaque layer uses a texture");
+    auto const size = getLayerPixels([&](VZGraphics& g) { drawLayer(g, 0.5f, 10.0f); });
+    expect(size >= 30 * 20 && size <= 36 * 26, "The texture of a layer isn't as large as its contents");
+
+    // The layer is somewhere else when the recording gets drawn
+    Component component;
+    VZComponentPainter painter(component, VZComponentPainter::CacheUntilRepaint, [&](VZGraphics& g) { drawLayer(g, 0.5f, 10.0f); });
+    auto const recordedSize = getLayerPixels([&](VZGraphics& g) {
+        g.reduceClipRegion(Rectangle<int>(200, 200, 200, 200));
+        g.addTransform(AffineTransform::scale(2.0f).translated(200.0f, 200.0f));
+        painter.draw(g);
+    });
+    expect(recordedSize >= 60 * 40 && recordedSize <= 66 * 46, "A layer in a recording is in the wrong place");
+}
+
+void testClips()
+{
+    auto const drawClipped = [](std::function<void(VZGraphics&)> const& clip) {
+        return drawFrame([&](VZGraphics& g) {
+            clip(g);
+            g.fillAll();
+        });
+    };
+
+    Rectangle<int> const left(10, 10, 20, 50), right(40, 10, 20, 50);
+    RectangleList<int> areas;
+    areas.add(left);
+    areas.add(right);
+    auto const separate = drawClipped([&](VZGraphics& g) { g.reduceClipRegion(areas); });
+    expect(getBackend(separate).layerPixels == 0 && getBackend(separate).scissors == std::vector { left, right }, "Clipping to two rectangles doesn't draw in each of them");
+    auto const nested = drawClipped([&](VZGraphics& g) {
+        g.reduceClipRegion(areas);
+        g.excludeClipRegion({ 0, 0, 100, 30 });
+        g.excludeClipRegion({ 0, 40, 100, 5 });
+    });
+    expect(getBackend(nested).layerPixels == 0 && getBackend(nested).scissors.size() == 4, "Rectangles inside of each other aren't combined");
+
+    auto const usesTexture = [&](Rectangle<float> const& inside, float const cornerSize) {
+        return getBackend(drawClipped([&](VZGraphics& g) {
+            g.reduceClipRegion(Rectangle<float>(10.0f, 10.0f, 100.0f, 80.0f), 20.0f);
+            g.reduceClipRegion(inside, cornerSize);
+        })).layerPixels > 0;
+    };
+    expect(!usesTexture({ 10.0f, 10.0f, 100.0f, 80.0f }, 20.0f) && !usesTexture({ 12.0f, 12.0f, 96.0f, 76.0f }, 18.0f), "A round clip inside of another one uses a texture");
+    expect(usesTexture({ 12.0f, 12.0f, 96.0f, 76.0f }, 5.0f) && usesTexture({ 50.0f, 20.0f, 100.0f, 80.0f }, 20.0f), "A round clip that sticks out of another one isn't cut off");
 }
 
 void testPaths()
@@ -415,6 +478,8 @@ int main()
     testImageClips();
     testParallelText();
     testTextAcrossTiles();
+    testLayers();
+    testClips();
     testPaths();
     testPathCache();
     testGradients();

@@ -51,6 +51,11 @@ public:
         return tiles;
     }
 
+    juce::Rectangle<int> getBounds() const
+    {
+        return bounds;
+    }
+
     // These are only for when there is no renderer
     juce::Image const& getImage() const
     {
@@ -151,7 +156,7 @@ public:
         add(DrawCall::AddTransform, transform);
     }
 
-    // Rectangles and round corners are free. Every other clip region draws to a separate texture until the state gets restored
+    // Rectangles and round corners are free, and a few rectangles at once are cheap. Every other clip region draws to a separate texture until the state gets restored
     bool reduceClipRegion(juce::Rectangle<int> const area)
     {
         return reduceClipRegion(area.toFloat());
@@ -184,21 +189,10 @@ public:
     void beginTransparencyLayer(float const opacity)
     {
         states.push_back(state());
-        layers.push_back({ &std::get<1>(*add(DrawCall::BeginLayer, opacity, false)), numDraws });
+        layers.push_back({ add(DrawCall::BeginLayer, opacity, false, juce::Rectangle<float>()), drawnAreas.size() });
     }
 
-    void endTransparencyLayer()
-    {
-        if (!popState())
-            return;
-
-        // The opacity of a single shape can simply go in its colour
-        if (!layers.empty()) {
-            *layers.back().needsTexture = numDraws > layers.back().firstDraw + 1;
-            layers.pop_back();
-        }
-        add(DrawCall::EndLayer);
-    }
+    void endTransparencyLayer();
 
     void setColour(juce::Colour const colour)
     {
@@ -228,37 +222,37 @@ public:
 
     void fillRect(juce::Rectangle<float> const area)
     {
-        add(DrawCall::FillRect, area);
+        addDraw(area, DrawCall::FillRect, area);
     }
 
     void drawRect(juce::Rectangle<float> const area, float const thickness = 1.0f)
     {
-        add(DrawCall::StrokeRect, area, thickness);
+        addDraw(area, DrawCall::StrokeRect, area, thickness);
     }
 
     void fillRoundedRectangle(juce::Rectangle<float> const area, float const cornerSize)
     {
-        add(DrawCall::FillRoundedRect, area, cornerSize);
+        addDraw(area, DrawCall::FillRoundedRect, area, cornerSize);
     }
 
     void drawRoundedRectangle(juce::Rectangle<float> const area, float const cornerSize, float const thickness)
     {
-        add(DrawCall::StrokeRoundedRect, area, cornerSize, thickness);
+        addDraw(area.expanded(thickness * 0.5f), DrawCall::StrokeRoundedRect, area, cornerSize, thickness);
     }
 
     void fillEllipse(juce::Rectangle<float> const area)
     {
-        add(DrawCall::FillEllipse, area);
+        addDraw(area, DrawCall::FillEllipse, area);
     }
 
     void drawEllipse(juce::Rectangle<float> const area, float const thickness)
     {
-        add(DrawCall::StrokeEllipse, area, thickness);
+        addDraw(area.expanded(thickness * 0.5f), DrawCall::StrokeEllipse, area, thickness);
     }
 
     void drawLine(juce::Line<float> const line, float const thickness = 1.0f)
     {
-        add(DrawCall::DrawLine, line, thickness);
+        addDraw(getLineBounds(line, thickness), DrawCall::DrawLine, line, thickness);
     }
 
     void drawLine(float const x1, float const y1, float const x2, float const y2, float const thickness = 1.0f)
@@ -268,13 +262,10 @@ public:
 
     void fillPath(juce::Path const& path, juce::AffineTransform const& transform = {})
     {
-        add(DrawCall::FillPath, path, transform);
+        addDraw(path.getBoundsTransformed(transform), DrawCall::FillPath, path, transform);
     }
 
-    void strokePath(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform = {})
-    {
-        add(DrawCall::StrokePath, path, type, transform);
-    }
+    void strokePath(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform = {});
 
     void setFont(juce::Font const& font)
     {
@@ -306,24 +297,24 @@ public:
     // Fills it and draws an outline with a thickness of 1 at once
     void fillRoundedRectangle(juce::Rectangle<float> const area, float const cornerSize, juce::Colour const fill, juce::Colour const outline)
     {
-        add(DrawCall::DrawRoundedRect, area, cornerSize, fill, outline);
+        addDraw(area, DrawCall::DrawRoundedRect, area, cornerSize, fill, outline);
     }
 
     void drawShadow(juce::Rectangle<float> const area, float const cornerSize, float const blur, juce::Colour const colour)
     {
-        add(DrawCall::DrawShadow, area, cornerSize, blur, colour);
+        addDraw(area.expanded(blur), DrawCall::DrawShadow, area, cornerSize, blur, colour);
     }
 
     // The space in between the dashes has the same length
     void drawDashedLine(juce::Line<float> const line, float const thickness, float const dashLength)
     {
-        add(DrawCall::DrawDashedLine, line, thickness, dashLength);
+        addDraw(getLineBounds(line, thickness), DrawCall::DrawDashedLine, line, thickness, dashLength);
     }
 
     // Fills the area with a background, and dots around the origin. Leaves out the dots that aren't on a major row or column, so an interval of 1 shows all of them
     void drawDotGrid(juce::Rectangle<float> const area, float const spacing, int const majorInterval, float const radius, juce::Colour const background, juce::Colour const dots, juce::Colour const majorDots)
     {
-        add(DrawCall::DrawDotGrid, area, spacing, static_cast<float>(juce::jmax(1, majorInterval)), radius, background, dots, majorDots);
+        addDraw(area, DrawCall::DrawDotGrid, area, spacing, static_cast<float>(juce::jmax(1, majorInterval)), radius, background, dots, majorDots);
     }
 
     // Fills an area with your own shader. It doesn't draw in the hole, which makes shapes that are empty in the middle faster
@@ -344,7 +335,7 @@ public:
     enum class DrawCall : uint8_t {
         Save,
         Restore,
-        BeginLayer, // everything until the end of the layer gets this opacity. The second argument is false if it doesn't draw more than one shape
+        BeginLayer, // everything until the end of the layer gets this opacity. The other arguments tell if that needs a texture, and where it draws
         EndLayer,
         AddTransform,
         ReduceClip,
@@ -515,11 +506,7 @@ private:
 
     void setImageFill(juce::Image const& image, juce::AffineTransform const& transform, float opacity);
 
-    void drawGlyphs(juce::Span<uint16_t const> const glyphs, juce::Span<juce::Point<float> const> const positions, juce::AffineTransform const& transform)
-    {
-        if (!glyphs.empty())
-            add(DrawCall::DrawGlyphRun, GlyphRun { state().font, copy<uint16_t>({ glyphs.data(), glyphs.size() }), copy<juce::Point<float>>({ positions.data(), positions.size() }), {} }, transform);
-    }
+    void drawGlyphs(juce::Span<uint16_t const> glyphs, juce::Span<juce::Point<float> const> positions, juce::AffineTransform const& transform);
 
     void drawTexture(VZTexture::Ptr const& texture, juce::AffineTransform const& transform)
     {
@@ -528,7 +515,7 @@ private:
 
     void drawTexture(VZTexture::Ptr const& texture, juce::AffineTransform const& transform, juce::Graphics::ResamplingQuality const quality)
     {
-        add(DrawCall::DrawTexture, texture, transform, state().colour, quality);
+        addDraw(texture->getBounds().toFloat().transformedBy(transform), DrawCall::DrawTexture, texture, transform, state().colour, quality);
     }
 
     // The commands are behind each other in large blocks of memory that get reused, so adding one rarely allocates anything
@@ -554,8 +541,10 @@ private:
     static constexpr bool isAnyOf = (std::is_same_v<T, Types> || ...);
 
     struct Layer {
-        bool* needsTexture; // the argument of its command
-        int firstDraw;
+        std::tuple<float, bool, juce::Rectangle<float>>* arguments; // of its command
+        size_t firstArea; // in drawnAreas
+        juce::Rectangle<float> bounds {};
+        bool needsTexture = false;
     };
 
     // A command without arguments only has a header. Even an empty tuple would need storage.
@@ -577,11 +566,27 @@ private:
 #if JUCE_DEBUG
         command->argumentTypes = &typeid(Arguments);
 #endif
-        if (type >= DrawCall::FillPath)
-            numDraws++;
         if (type == DrawCall::DrawRecording || type == DrawCall::SetBlendMode)
-            numDraws += 2; // needs a texture to be in a layer
+            for (auto& layer : layers)
+                layer.needsTexture = true;
         return arguments;
+    }
+
+    // Use this for everything that draws, with the area that it draws to
+    template<typename... Args>
+    void addDraw(juce::Rectangle<float> const& area, DrawCall const type, Args&&... args)
+    {
+        if (!layers.empty())
+            addToLayers(area, area);
+        add(type, std::forward<Args>(args)...);
+    }
+
+    // The bounds can be larger than the area, for text with letters that stick out of the line
+    void addToLayers(juce::Rectangle<float> const& area, juce::Rectangle<float> const& bounds);
+
+    static juce::Rectangle<float> getLineBounds(juce::Line<float> const& line, float const thickness)
+    {
+        return juce::Rectangle<float>(line.getStart(), line.getEnd()).expanded(thickness * 0.5f);
     }
 
     // Copies something that the next command needs, it stays valid until clear()
@@ -618,7 +623,7 @@ private:
             destroy(arguments);
         destructors.clear();
         layers.clear();
-        numDraws = 0;
+        drawnAreas.clear();
         numUsedBlocks = 0;
     }
 
@@ -662,7 +667,7 @@ private:
     VZGraphicsContext& context;
     std::vector<State> states;
     std::vector<Layer> layers;
-    int numDraws = 0;
+    std::vector<juce::Rectangle<float>> drawnAreas; // by everything in a layer, in the coordinates of the window
     std::vector<juce::Rectangle<int>> visibleAreas; // everything is visible if this is empty
 
     JUCE_DECLARE_NON_COPYABLE(VZGraphics)

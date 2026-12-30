@@ -155,7 +155,7 @@ public:
         graphics.restoreState();
     }
 
-    void beginLayer(float const opacity, bool)
+    void beginLayer(float const opacity, bool, Rectangle<float> const&)
     {
         graphics.beginTransparencyLayer(opacity);
     }
@@ -601,7 +601,7 @@ public:
         addGroup("<g" + getTransform(transform) + ">");
     }
 
-    void beginLayer(float const opacity, bool)
+    void beginLayer(float const opacity, bool, Rectangle<float> const&)
     {
         states.push_back(state());
         addGroup("<g" + attribute("opacity", number(opacity, 3)) + ">");

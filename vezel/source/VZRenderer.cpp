@@ -1238,14 +1238,14 @@ struct VZRenderer::Impl final {
         state().transform = transform.followedBy(state().transform);
     }
 
-    void beginLayer(float const opacity, bool const needsTexture)
+    void beginLayer(float const opacity, bool const needsTexture, juce::Rectangle<float> const& bounds)
     {
         save();
         state().alpha *= opacity;
         if (VEZEL_ACCURATE_LAYERS && (needsTexture || state().blendMode != juce::BlendMode::sourceOver)) {
             // The blend mode is only for the images inside of the layer
             auto const blendMode = std::exchange(state().blendMode, juce::BlendMode::sourceOver);
-            beginTexture();
+            beginTexture(nullptr, nullptr, (bounds.transformedBy(state().transform) * pixelRatio).getSmallestIntegerContainer().expanded(1));
             state().blendMode = blendMode;
         }
     }
@@ -1272,6 +1272,8 @@ struct VZRenderer::Impl final {
         if (area.isEmpty())
             return false;
 
+        // GPUs draw in blocks of 2x2 pixels. This keeps those in the same place, so that the antialiasing looks the same as without a texture
+        area = juce::Rectangle<int>::leftTopRightBottom(area.getX() & ~1, area.getY() & ~1, (area.getRight() + 1) & ~1, (area.getBottom() + 1) & ~1);
         backend->beginLayer(area);
         layers.push_back({ state(), area, std::move(finish), std::move(fill) });
         state().scissor = {};
@@ -1313,8 +1315,24 @@ struct VZRenderer::Impl final {
     void clipToRectangles(juce::RectangleList<int> const& areas)
     {
         reduceClip(areas.getBounds().toFloat(), 0.0f);
-        beginClip([this, &areas] {
-            if (std::ranges::all_of(areas, [this](auto const& area) { return isOnWholePixels(area.toFloat(), state().transform); })) {
+        auto const areOnWholePixels = std::ranges::all_of(areas, [this](auto const& area) { return isOnWholePixels(area.toFloat(), state().transform); });
+
+        // It's faster to draw everything in each of them than to use a texture, unless there are a lot
+        constexpr int maxParts = 8;
+        if (areOnWholePixels && areas.getNumRectangles() <= maxParts) {
+            auto parts = std::make_shared<juce::RectangleList<int>>();
+            for (auto const& area : areas)
+                parts->add((area.toFloat().transformedBy(state().transform) * pixelRatio).toNearestIntEdges());
+            if (state().scissor.parts)
+                parts->clipTo(*state().scissor.parts);
+            if (parts->getNumRectangles() <= maxParts) {
+                state().scissor.parts = std::move(parts);
+                return;
+            }
+        }
+
+        beginClip([this, &areas, areOnWholePixels] {
+            if (areOnWholePixels) {
                 for (auto const& area : areas)
                     fillRect(area.toFloat());
             } else {
@@ -1356,6 +1374,20 @@ struct VZRenderer::Impl final {
         state().blendMode = mode;
     }
 
+    // Whether a rounded rectangle is completely inside of the scissor
+    static bool isInside(VZScissor const& scissor, juce::Rectangle<float> const& area, float const radius, juce::AffineTransform const& toScissor)
+    {
+        auto const scale = std::max(std::hypot(toScissor.mat00, toScissor.mat01), std::hypot(toScissor.mat10, toScissor.mat11));
+        auto const centres = area.reduced(radius);
+        return std::ranges::all_of(std::array { centres.getTopLeft(), centres.getTopRight(), centres.getBottomLeft(), centres.getBottomRight() }, [&](auto const& centre) {
+            // How far the circle in this corner is from the edge of the scissor, negative if it's inside
+            auto const p = centre.transformedBy(toScissor);
+            auto const x = std::abs(p.x) - scissor.extent[0] + scissor.radius, y = std::abs(p.y) - scissor.extent[1] + scissor.radius;
+            auto const distance = std::hypot(std::max(x, 0.0f), std::max(y, 0.0f)) + std::min(std::max(x, y), 0.0f) - scissor.radius;
+            return distance + radius * scale < 0.01f;
+        });
+    }
+
     void reduceClip(juce::Rectangle<float> const area, float const cornerSize)
     {
         auto const radius = std::min({ cornerSize, area.getWidth() * 0.5f, area.getHeight() * 0.5f });
@@ -1389,8 +1421,7 @@ struct VZRenderer::Impl final {
 
         // Two shapes that can both cut something off, and don't fit in one scissor
         if (isRotated(t) || (radius > 0.0f && scissor.radius > 0.0f)) {
-            auto const inside = juce::Rectangle<float>().expanded(scissor.extent[0], scissor.extent[1]).reduced(scissor.radius * 0.3f);
-            if (inside.contains(area.transformedBy(t.inverted())) || beginClip()) {
+            if (isInside(scissor, area, radius, t.inverted()) || beginClip()) {
                 setScissor(area);
                 return;
             }

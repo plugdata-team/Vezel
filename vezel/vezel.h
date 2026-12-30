@@ -46,16 +46,17 @@
 #endif
 
 /** Config: VEZEL_ACCURATE_LAYERS
-    Draws transparency layers with more than one shape to a texture first, like JUCE does. Without this, every shape gets the opacity
-    of the layer, so you can see through the ones that overlap. Blend modes in a layer then also change what is behind it.
+    Draws transparency layers to a texture first if their shapes can overlap, so they look like they do in JUCE. Without this, every
+    shape gets the opacity of the layer, so you can see through the ones that overlap. Blend modes in a layer then also change what is
+    behind it.
 */
 #ifndef VEZEL_ACCURATE_LAYERS
 #    define VEZEL_ACCURATE_LAYERS 1
 #endif
 
 /** Config: VEZEL_ACCURATE_CLIPS
-    Clips to paths, images and multiple rectangles with a texture. Without this, it clips to their bounds. Rectangles and round
-    corners don't need it, unless they're rotated or inside of each other.
+    Clips to paths, images and lists of rectangles with a texture. Without this, it clips to their bounds. Rectangles and round
+    corners don't need it, unless they're rotated or stick out of each other. Lists of up to 8 rectangles on whole pixels don't either.
 */
 #ifndef VEZEL_ACCURATE_CLIPS
 #    define VEZEL_ACCURATE_CLIPS 1
