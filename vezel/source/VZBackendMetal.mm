@@ -533,6 +533,7 @@ private:
         colour.blendingEnabled = mode != juce::BlendMode::source; // so the GPU can skip what is behind it
         colour.sourceRGBBlendFactor = colour.sourceAlphaBlendFactor = source;
         colour.destinationRGBBlendFactor = colour.destinationAlphaBlendFactor = destination;
+        colour.rgbBlendOperation = colour.alphaBlendOperation = mode == maximumBlendMode ? MTLBlendOperationMax : MTLBlendOperationAdd;
 
         descriptor.fragmentFunction = fragmentFunction;
         result.normal = createPipeline(descriptor);
@@ -668,7 +669,7 @@ private:
     Function vertexFunction, fragmentFunction, singleFragmentFunction, solidFragmentFunction;
     Owned<MTLVertexDescriptor*> const vertexDescriptor { [MTLVertexDescriptor new] };
     StencilState noStencil, shapeStencil, fringeStencil[2], coverStencil[2]; // the last one of two is for even-odd fills
-    Pipelines pipelines[static_cast<size_t>(juce::BlendMode::destinationOut) + 1];
+    Pipelines pipelines[static_cast<size_t>(maximumBlendMode) + 1];
 
     std::unordered_map<int, Texture> textures;
     std::vector<Upload> uploads;

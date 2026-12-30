@@ -333,6 +333,7 @@ public:
             });
             drawPass(passes.front(), framebufferBounds, areas);
 
+            glBlendEquation(GL_FUNC_ADD);
             glDisable(primitiveRestart);
             glBindVertexArray(0);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -653,6 +654,7 @@ private:
             bound.blendMode = batch.blendMode;
             auto const [source, destination] = getBlendFactors(batch.blendMode);
             glBlendFunc(source, destination);
+            glBlendEquation(batch.blendMode == maximumBlendMode ? GL_MAX : GL_FUNC_ADD);
 
             // Without blending, the GPU can skip what is behind it
             if (batch.blendMode == juce::BlendMode::source)

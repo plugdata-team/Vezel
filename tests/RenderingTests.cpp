@@ -29,6 +29,7 @@ void expect(bool condition, char const* message)
 // Exercise the real recorder and renderer without a GPU or a window.
 struct TestBackend final : VZBackend {
     int created = 0, updated = 0, deleted = 0;
+    int combinedLines = 0; // batches that keep the strongest colour of every pixel
     Uniforms uniforms {};
     std::vector<VZVertex> vertices;
 
@@ -36,11 +37,20 @@ struct TestBackend final : VZBackend {
     void updateImage(int, int, int, int, int, int, void const*) override { ++updated; }
     void deleteImage(int) override { ++deleted; }
 
-    bool createFramebuffer(int, int) override { return true; }
+    bool createFramebuffer(int width, int height) override
+    {
+        framebufferBounds = { width, height };
+        return true;
+    }
     void readPixels(Rectangle<int>, uint32_t*) override { }
     void present(int, int, float, Colour) override { }
     void beginFrame(float, float, bool) override { }
-    void endFrame(std::span<Rectangle<int> const>) override { clearBatches(); }
+    void endFrame(std::span<Rectangle<int> const>) override
+    {
+        for (auto const& pass : passes)
+            combinedLines += static_cast<int>(std::ranges::count(pass.batches, maximumBlendMode, &Batch::blendMode));
+        clearBatches();
+    }
     void beginTimer() override { }
     void endTimer() override { }
     std::optional<double> getTimerResult() override { return {}; }
@@ -86,6 +96,41 @@ void testTextureCache()
     context.beginFrame(g, 1.0f);
     renderer->runTasks();
     expect(backend.deleted == count - 1, "Unused textures weren't released");
+}
+
+void testTransparentLines()
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto& backend = static_cast<TestBackend&>(renderer->getBackend());
+    backend.createFramebuffer(100, 100);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+
+    // Also draws it a second time, with the triangles from the cache
+    auto const countCombinedLines = [&](Colour colour, bool crossesItself, float thickness) {
+        Path path;
+        path.startNewSubPath(10.0f, 10.0f);
+        path.cubicTo(30.0f, 20.0f, 60.0f, 30.0f, 90.0f, 40.0f);
+        if (crossesItself)
+            path.cubicTo(60.0f, 30.0f, 30.0f, 20.0f, 10.0f, 10.0f);
+
+        backend.combinedLines = 0;
+        for (int frame = 0; frame < 2; ++frame) {
+            context.beginFrame(g, 1.0f);
+            g.setColour(colour);
+            g.strokePath(path, PathStrokeType(thickness));
+            renderer->runTasks();
+            renderer->beginFrame(100.0f, 100.0f, 1.0f, true, { { 100, 100 } });
+            renderer->draw(g);
+            renderer->endFrame();
+        }
+        return backend.combinedLines;
+    };
+    auto const transparent = Colours::white.withAlpha(0.5f);
+    expect(countCombinedLines(transparent, true, 4.0f) == 2, "A transparent line gets brighter where it crosses itself");
+    expect(countCombinedLines(transparent, true, 1.0f) == 2, "A thin transparent line gets brighter where it crosses itself");
+    expect(countCombinedLines(transparent, false, 4.0f) == 0, "A line that doesn't cross itself uses a texture");
+    expect(countCombinedLines(Colours::white, true, 4.0f) == 0, "An opaque line uses a texture");
 }
 
 void testRecordingReuse()
@@ -345,6 +390,7 @@ int main()
     ScopedJuceInitialiser_GUI juce;
     testRecordingReuse();
     testTextureCache();
+    testTransparentLines();
     testImageClips();
     testParallelText();
     testTextAcrossTiles();

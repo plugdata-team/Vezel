@@ -62,7 +62,8 @@
 #endif
 
 /** Config: VEZEL_ACCURATE_STROKES
-    Draws transparent lines that cross themselves in a few steps, like JUCE does. Without this, they are less transparent where they cross.
+    Draws transparent lines that cross themselves to a texture first, so they look like they do in JUCE. Without this, they are less
+    transparent where they cross.
 */
 #ifndef VEZEL_ACCURATE_STROKES
 #    define VEZEL_ACCURATE_STROKES 1

@@ -142,7 +142,7 @@ public:
         }
     }
 
-    // Where a transparent line crosses itself, it can't be drawn twice. So the part that doesn't need antialiasing also becomes a fill
+    // Transparent lines that cross themselves can't be drawn directly, so this also finds out which ones do
     void expandStroke(float const width, juce::PathStrokeType const& type, bool const isTransparent)
     {
         auto const cap = type.getEndStyle();
@@ -154,14 +154,18 @@ public:
         auto const inset = fringeWidth * 0.5f;
         calculateJoins(width + inset, joint, getMiterLimit(type), false);
 
-        auto const needsFill = isTransparent && width > inset && canCrossItself(width);
+        crossesItself = isTransparent && canCrossItself(width);
         auto const numJoinPoints = joint == juce::PathStrokeType::curved ? numRoundPoints : 0;
         int maxVertices = 0;
         for (auto const& subpath : subpaths)
             maxVertices += (subpath.numPoints + subpath.numBevels * (std::max(numJoinPoints, 3) + 2) + (numRoundPoints + 1) * 2) * 2;
 
-        auto* end = reserveVertices(needsFill ? maxVertices * 2 : maxVertices);
-        auto const addLine = [&](VZSubpath const& subpath, Strip strip, float const fringe) -> std::span<VZVertex const> {
+        Strip strip { .end = reserveVertices(maxVertices), .leftWidth = width + inset, .rightWidth = width + inset };
+
+        for (auto& subpath : subpaths) {
+            if (subpath.numPoints < 2)
+                continue;
+
             auto const* start = strip.end;
             auto const line = getPoints(subpath);
 
@@ -173,7 +177,7 @@ public:
                     if (cap == juce::PathStrokeType::rounded)
                         strip.addRoundCap(point, direction, numRoundPoints, isStart);
                     else
-                        strip.addFlatCap(point, direction, cap == juce::PathStrokeType::square ? width - inset : -inset, fringe, isStart);
+                        strip.addFlatCap(point, direction, cap == juce::PathStrokeType::square ? width - inset : -inset, fringeWidth, isStart);
                 };
 
                 addCap(line.front(), line.front(), true);
@@ -181,19 +185,10 @@ public:
                     strip.addJoin(line[i - 1], line[i], numJoinPoints);
                 addCap(line.back(), line[line.size() - 2], false);
             }
-            end = strip.end;
-            return { start, end };
-        };
 
-        for (auto& subpath : subpaths) {
-            if (subpath.numPoints < 2)
-                continue;
-
-            subpath.stroke = addLine(subpath, { .end = end, .leftWidth = width + inset, .rightWidth = width + inset }, fringeWidth);
-            if (needsFill) {
-                subpath.fill = addLine(subpath, { .end = end, .leftWidth = width - inset, .rightWidth = width - inset, .leftU = 0.5f, .rightU = 0.5f }, 0.0f);
+            subpath.stroke = { start, strip.end };
+            if (crossesItself)
                 bounds.include(subpath.stroke);
-            }
         }
     }
 
@@ -232,6 +227,9 @@ public:
 
     std::span<VZSubpath const> getSubpaths() const { return subpaths; }
     VZBounds const& getBounds() const { return bounds; }
+
+    // Whether the last line from expandStroke() is transparent, and may cross itself
+    bool doesCrossItself() const { return crossesItself; }
 
     // Length of the last line from expandWide(), relative to half of its width
     float getLineLength() const { return lineLength; }
@@ -398,6 +396,7 @@ private:
     void finishSubpaths(bool const findHoles, bool const evenOdd)
     {
         bounds = {};
+        crossesItself = false;
 
         subpathBounds.clear();
         if (findHoles && subpaths.size() > 1)
@@ -658,6 +657,7 @@ private:
     std::vector<VZVertex> vertices;
     VZBounds bounds;
     float lineLength = 0.0f;
+    bool crossesItself = false;
 
     float tessellationTolerance = 0.25f;
     float distanceTolerance = 0.01f;
@@ -673,6 +673,7 @@ public:
         VZBounds bounds;
         float lineLength;
         juce::AffineTransform transform; // to where the path is now
+        bool crossesItself = false;
     };
 
     void beginFrame(float const pixelRatio)
@@ -744,6 +745,7 @@ private:
         juce::AffineTransform transform;
         VZBounds bounds;
         float lineLength = 0.0f;
+        bool crossesItself = false;
 
         // About the last time it was drawn
         uint64_t frame = 0; // 0 if it's new
@@ -758,7 +760,7 @@ private:
     {
         auto const getUncached = [&]() -> Triangles {
             tessellate();
-            return { tessellator.getSubpaths(), tessellator.getBounds(), tessellator.getLineLength(), {} };
+            return { tessellator.getSubpaths(), tessellator.getBounds(), tessellator.getLineLength(), {}, tessellator.doesCrossItself() };
         };
 
         // This takes as long as finding them in the cache
@@ -791,7 +793,7 @@ private:
             offset = juce::AffineTransform::translation(transform.mat02 - saved.mat02, transform.mat12 - saved.mat12);
         else if (!hasSimilarSize(offset, 1.01f)) // it stays sharp if it only rotates
             blurry = true;
-        return { entry.subpaths, entry.bounds, entry.lineLength, offset };
+        return { entry.subpaths, entry.bounds, entry.lineLength, offset, entry.crossesItself };
     }
 
     Entry& findEntry(uint64_t hash, juce::AffineTransform const& transform)
@@ -832,6 +834,7 @@ private:
         entry.transform = transform;
         entry.bounds = tessellator.getBounds();
         entry.lineLength = tessellator.getLineLength();
+        entry.crossesItself = tessellator.doesCrossItself();
     }
 
     // Only keeps what was drawn in the last frame, or nothing if that is too much already
@@ -1248,11 +1251,13 @@ struct VZRenderer::Impl final {
         return VEZEL_ACCURATE_CLIPS && beginTexture(std::move(fill), std::move(finish));
     }
 
-    // Returns false if there's nothing to see
-    bool beginTexture(std::function<void()> fill = nullptr, std::function<void()> finish = nullptr)
+    // Returns false if there's nothing to see. If you know where everything is, in physical pixels, the texture can be smaller
+    bool beginTexture(std::function<void()> fill = nullptr, std::function<void()> finish = nullptr, std::optional<juce::Rectangle<int>> const bounds = {})
     {
         auto const& scissor = state().scissor;
         auto area = scissor.cut.getIntersection(layers.empty() ? backend->getFramebufferBounds() : layers.back().area);
+        if (bounds)
+            area = area.getIntersection(*bounds);
         if (layers.empty())
             area = area.getIntersection(std::accumulate(damage.begin(), damage.end(), juce::Rectangle<int>(), [](auto const& a, auto const& b) { return a.getUnion(b); }));
 
@@ -1518,7 +1523,24 @@ struct VZRenderer::Impl final {
         auto const [width, alpha] = getVisibleWidth(type.getStrokeThickness());
         applyAlpha(paint, alpha);
         auto const triangles = paths.getStroke(path, transform.followedBy(state().transform), type, width, isTransparent);
-        backend->drawStroke(getStyle(paint), triangles.subpaths, triangles.bounds, width, triangles.lineLength, triangles.transform);
+        if (!triangles.crossesItself) {
+            backend->drawStroke(getStyle(paint), triangles.subpaths, width, triangles.lineLength, triangles.transform);
+            return;
+        }
+
+        // Every part of the line that goes over a pixel draws it again, but only the strongest one should count. That needs a texture,
+        // so that it doesn't include what is behind the line
+        auto const [x1, y1, x2, y2] = triangles.bounds;
+        auto const area = juce::Rectangle<float>::leftTopRightBottom(x1, y1, x2, y2).transformedBy(triangles.transform) * pixelRatio;
+        save();
+        state().alpha = 1.0f; // the paint has it already
+        state().blendMode = juce::BlendMode::sourceOver; // that's only for images
+        if (beginTexture(nullptr, nullptr, area.getSmallestIntegerContainer())) {
+            auto style = getStyle(paint);
+            style.blendMode = maximumBlendMode;
+            backend->drawStroke(style, triangles.subpaths, width, triangles.lineLength, triangles.transform);
+        }
+        restore();
     }
 
     void drawLine(juce::Line<float> const line, float const thickness)
@@ -1534,7 +1556,7 @@ struct VZRenderer::Impl final {
         auto const [width, alpha] = getVisibleWidth(thickness);
         applyAlpha(paint, alpha);
         auto const triangles = paths.getLine(line, state().transform, width);
-        backend->drawStroke(getStyle(paint), triangles.subpaths, triangles.bounds, width, triangles.lineLength, triangles.transform);
+        backend->drawStroke(getStyle(paint), triangles.subpaths, width, triangles.lineLength, triangles.transform);
     }
 
     void drawDashedLine(juce::Line<float> const line, float const thickness, float const dashLength)
@@ -1586,7 +1608,7 @@ struct VZRenderer::Impl final {
         auto style = getStyle(paint);
         style.parameters = &visible;
         auto const triangles = paths.getWideStroke(*path, state().transform, thickness, width);
-        backend->drawStroke(style, triangles.subpaths, triangles.bounds, width, triangles.lineLength, triangles.transform);
+        backend->drawStroke(style, triangles.subpaths, width, triangles.lineLength, triangles.transform);
     }
 
     // The shaders read these texture coordinates as the coverage of the edge, not as a position in an image

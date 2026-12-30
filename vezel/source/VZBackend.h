@@ -107,6 +107,9 @@ enum {
 };
 }
 
+// Keeps the strongest colour of everything that gets drawn to a pixel, JUCE doesn't have this one
+static constexpr auto maximumBlendMode = static_cast<juce::BlendMode>(static_cast<int>(juce::BlendMode::destinationOut) + 1);
+
 struct VZScissor {
     static constexpr float unlimited = 1.0e6f;
 
@@ -332,27 +335,15 @@ public:
         });
     }
 
-    // The bounds are only for lines with a fill
-    void drawStroke(Style const& style, std::span<VZSubpath const> const subpaths, VZBounds const& fillBounds, float const width, float const lineLength, juce::AffineTransform const& transform = {})
+    void drawStroke(Style const& style, std::span<VZSubpath const> const subpaths, float const width, float const lineLength, juce::AffineTransform const& transform = {})
     {
-        auto const stencil = std::ranges::any_of(subpaths, [](auto const& subpath) { return !subpath.fill.empty(); });
-
         Call call;
         call.offsets[0] = numIndices;
         for (auto const& subpath : subpaths)
-            addStrip(subpath.fill);
-        call.offsets[1] = numIndices;
-        for (auto const& subpath : subpaths)
             addStrip(subpath.stroke);
-        call.offsets[2] = numIndices;
-        if (stencil)
-            addCover(fillBounds);
         call.offsets[3] = numIndices;
 
-        addCall(style, width, lineLength, transform, call, stencil, false, [&] {
-            if (stencil)
-                return fillBounds;
-
+        addCall(style, width, lineLength, transform, call, false, false, [&] {
             VZBounds bounds;
             for (auto const& subpath : subpaths)
                 bounds.include(subpath.stroke);
