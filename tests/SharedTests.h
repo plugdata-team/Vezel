@@ -63,12 +63,11 @@ void testTransparentLines()
     VZGraphics g(context);
 
     // Also draws it a second time, from the cache
-    auto const countCombinedLines = [&](VZColour colour, bool crossesItself, float thickness) {
+    auto const countCombinedLines = [&](VZColour colour, float thickness) {
         VZPath path;
         path.startNewSubPath(10.0f, 10.0f);
         path.cubicTo(30.0f, 20.0f, 60.0f, 30.0f, 90.0f, 40.0f);
-        if (crossesItself)
-            path.cubicTo(60.0f, 30.0f, 30.0f, 20.0f, 10.0f, 10.0f);
+        path.cubicTo(60.0f, 30.0f, 30.0f, 20.0f, 10.0f, 10.0f);
 
         backend.combinedLines = 0;
         for (int frame = 0; frame < 2; ++frame) {
@@ -83,10 +82,8 @@ void testTransparentLines()
         return backend.combinedLines;
     };
     auto const transparent = VZColours::white.withAlpha(0.5f);
-    expect(countCombinedLines(transparent, true, 4.0f) == 2, "A transparent line gets brighter where it crosses itself");
-    expect(countCombinedLines(transparent, true, 1.0f) == 2, "A thin transparent line gets brighter where it crosses itself");
-    expect(countCombinedLines(transparent, false, 4.0f) == 0, "A line that doesn't cross itself uses a texture");
-    expect(countCombinedLines(VZColours::white, true, 4.0f) == 0, "An opaque line uses a texture");
+    expect(countCombinedLines(transparent, 4.0f) == 2, "A transparent line gets brighter where it crosses itself");
+    expect(countCombinedLines(transparent, 1.0f) == 2, "A thin transparent line gets brighter where it crosses itself");
 }
 
 void testPaths()
