@@ -556,6 +556,52 @@ void testStrokes()
     expect(countParts(1.0f, round).second == 0 && countParts(0.5f, round).second == 3, "The inside of a transparent round end is missing");
 }
 
+void testWideLines()
+{
+    // Two lines, the first one has a corner and a curve. The second one starts in the same direction
+    Path path;
+    path.startNewSubPath(10.0f, 10.0f);
+    path.lineTo(50.0f, 10.0f);
+    path.cubicTo(50.0f, 200.0f, 300.0f, 100.0f, 300.0f, 300.0f);
+    Path second;
+    second.addEllipse(20.0f, 20.0f, 50.0f, 30.0f);
+    auto const lengths = std::array { path.getLength(), second.getLength() };
+    path.addPath(second);
+    VZWideLineEncoder encoder;
+    encoder.encode(path, 1.0f);
+    auto const points = encoder.getPoints();
+    expect(std::abs(points[3].w - lengths[0]) < 0.5f && std::abs(points.back().w - lengths[1]) < 0.5f && std::abs(encoder.getMiter() - std::sqrt(2.0f)) < 0.01f, "A line has the wrong length or corners");
+
+    int numLines = 0;
+    for (size_t i = 0; i < points.size(); i += 4) {
+        auto const [length, part, numParts, total] = points[i + 3];
+        auto const isStart = std::hypot(points[i + 2].x, points[i + 2].y) < 0.5f;
+        numLines += part < 1.0f && isStart;
+        expect(!isStart || length < 0.001f, "A corner isn't connected");
+        auto const isLast = part + 16.0f >= numParts;
+        if (i + 4 < points.size())
+            expect(isLast ? points[i + 7].y < 1.0f : std::abs(points[i + 7].y - part - 16.0f) < 0.1f, "A part of a curve is missing");
+    }
+    expect(numLines == 2, "The lines of a path aren't separate");
+
+    // Every curve needs a direction at both ends
+    for (auto const& [b, c, d] : { std::array<Point<float>, 3> { { { 0, 0 }, { 0, 0 }, { 9, 9 } } }, { { { 0, 0 }, { 9, 9 }, { 9, 9 } } }, { { { 9, 9 }, { 9, 9 }, { 9, 9 } } }, { { { 5, 0 }, { 0, 5 }, { 0, 0 } } } }) {
+        Path curve;
+        curve.startNewSubPath(0.0f, 0.0f);
+        curve.cubicTo(b, c, d);
+        curve.lineTo(20.0f, 0.0f);
+        encoder.encode(curve, 1.0f);
+        expect(std::ranges::all_of(encoder.getPoints(), [](VZPoint const& p) { return std::isfinite(p.x + p.y + p.z + p.w); }), "A curve has no direction");
+    }
+
+    Path steps;
+    steps.startNewSubPath(0.0f, 0.0f);
+    for (int i = 1; i <= 1000; i++)
+        steps.lineTo(static_cast<float>(i) * 0.004f, 0.0f);
+    encoder.encode(steps, 1.0f);
+    expect(!encoder.getPoints().empty() && std::abs(encoder.getPoints().back().w - 4.0f) < 0.02f, "A line with very small steps isn't visible");
+}
+
 void testPathCache()
 {
     // Even with a limit between two powers of two, a shape must stay in one piece when the buffer grows
@@ -700,6 +746,7 @@ int main()
     testClips();
     testUnevenStrokes();
     testPaths();
+    testWideLines();
     testStrokes();
     testPathCache();
     testGradients();

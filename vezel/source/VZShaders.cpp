@@ -146,6 +146,7 @@ flat out int callIndex;
 #    define QUADS 0
 #    define LINE 1
 #    define CELLS 2
+#    define WIDE_LINE 3
 
 // Mirrors VZLineFlags
 #    define LINE_START 1
@@ -183,6 +184,29 @@ vec2 getMiter(vec2 a, vec2 b)
 // Moves the points before the line gets its width, so that stays the same
 #    define getLinePoint(i) transformPoint(calls[index].transform, getPoint(i).xy)
 
+// The direction and speed of a curve, from its start, control and end points
+vec2 getSlope(vec4 p01, vec4 p23, float t)
+{
+    float s = 1.0f - t;
+    return 3.0f * (s * s * (p01.zw - p01.xy) + 2.0f * s * t * (p23.xy - p01.zw) + t * t * (p23.zw - p23.xy));
+}
+
+// The length of a curve until t, the same as VZWideLineEncoder::getLength()
+float getCurveLength(vec4 p01, vec4 p23, float t)
+{
+    vec4 position = vec4(0.1834346425f, 0.5255324099f, 0.7966664774f, 0.9602898565f), weight = vec4(0.3626837834f, 0.3137066459f, 0.2223810345f, 0.1012285363f);
+    float result = 0.0f, middle = t * 0.5f;
+    for (int i = 0; i < 4; i++)
+        result += weight[i] * (length(getSlope(p01, p23, middle - middle * position[i])) + length(getSlope(p01, p23, middle + middle * position[i])));
+    return result * middle;
+}
+
+// After the transform
+vec2 getDirection(Transform t, vec2 d)
+{
+    return normalize(vec2(d.x * t.mat00 + d.y * t.mat01, d.x * t.mat10 + d.y * t.mat11));
+}
+
 // Has no vertices. Every instance is a chunk of a shape: some parts that are behind each other in the points, with four corners each.
 // See VZBackend::arrange()
 #    ifdef __METAL_VERSION__
@@ -205,6 +229,28 @@ void main()
 
     if (part >= int(chunk.z) / 4) {
         // This chunk has fewer parts than the others, so there's nothing to draw
+    } else if (kind == WIDE_LINE) {
+        // A part of a curve, see VZWideLineEncoder. The end of the chunk can be past the end of the curve
+        Transform t = calls[index].transform;
+        vec4 p01 = getPoint(first), p23 = getPoint(first + 1), neighbours = getPoint(first + 2), info = getPoint(first + 3);
+        float current = min(info.y + float(part + id / 2), info.z), u = current / info.z, s = 1.0f - u, side = id % 2 == 0 ? 1.0f : -1.0f;
+        bool isStart = current == 0.0f;
+        vec2 slope = getSlope(p01, p23, u), next = isStart ? neighbours.xy : neighbours.zw;
+        vec2 d = getDirection(t, dot(slope, slope) == 0.0f ? p23.zw - p01.xy : slope), offset = getNormal(d);
+        float halfWidth = (calls[index].strokeMultiplier - 0.5f) * view.x * view.z;
+
+        // The length of the line, and the position across and along it with space for a round cap on both sides. All of it in line thicknesses
+        coords.yzw = vec3(info.w * calls[index].lineLength, -0.5f * side, (info.x + getCurveLength(p01, p23, u)) * calls[index].lineLength);
+        pos = transformPoint(t, s * s * s * p01.xy + 3.0f * s * s * u * p01.zw + 3.0f * s * u * u * p23.xy + u * u * u * p23.zw);
+        if (isStart || current == info.z) {
+            if (dot(next, next) == 0.0f) {
+                pos += (isStart ? -halfWidth : halfWidth) * d;
+                coords.w += isStart ? -0.5f : 0.5f;
+            } else {
+                offset = getMiter(offset, getNormal(getDirection(t, next)));
+            }
+        }
+        pos += offset * side * halfWidth;
     } else if (kind != LINE) {
         vec4 area = getPoint(first + part * 2), info = getPoint(first + part * 2 + 1);
         bool isRight = id % 2 == 0, isBottom = id > 1;
@@ -240,13 +286,10 @@ void main()
         // A straight part of a line, or a part of a corner or a cap
         int current = first + part;
         vec4 point = getPoint(current);
-        bool isWide = calls[index].type >= CUSTOM; // custom shaders draw the edges and the ends themselves
-        int flags = int(point.w), style = isWide ? 0 : int(calls[index].values.w);
+        int flags = int(point.w), style = int(calls[index].values.w);
         float fringe = view.x * view.z, width = calls[index].strokeMultiplier * fringe; // from the middle to the outside of the fringe
         bool isRoundCap = (style & ROUND_CAP) != 0, isSeparate = (style & SEPARATE) != 0;
         float capLength = isRoundCap ? 0.0f : (style & SQUARE_CAP) != 0 ? width - fringe : -0.5f * fringe;
-        if (isWide)
-            capLength = width -= 0.5f * fringe;
         float side = id % 2 == 0 ? width : -width;
         coords.x = id % 2 == 0 ? 0.0f : 1.0f;
 
@@ -269,8 +312,6 @@ void main()
                     forward = capLength;
                 else if ((int(cornerPoint.w) & CORNER) == 0 || (isSeparate && getTurn(n1, n2) * side < 0.0f))
                     offset = miter;
-                if (isWide) // `z` goes from 0 to 1 along the line, the unit is half of a thickness here
-                    coords.zw = vec2(id % 2 == 0 ? -0.5f : 0.5f, 0.5f * cornerPoint.z + (isCap ? (isEnd ? 0.5f : -0.5f) / calls[index].lineLength : 0.0f));
             } else if (isCap && !isRoundCap) {
                 forward = capLength + (id > 1 ? fringe : 0.0f);
                 coords.y = id > 1 ? 0.0f : 1.0f;
@@ -510,13 +551,13 @@ float getScale()
 // Across the line from -0.5 to 0.5, and along it from the start. Both in line thicknesses, it sticks out by 0.5 at both ends
 vec2 getLinePosition()
 {
-    return vec2(texCoords.z, texCoords.w * uniforms.lineLength);
+    return texCoords.zw;
 }
 
 // In line thicknesses
 float getLineLength()
 {
-    return uniforms.lineLength * 0.5f;
+    return texCoords.y;
 }
 
 // In physical pixels

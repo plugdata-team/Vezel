@@ -157,36 +157,6 @@ public:
         }
     }
 
-    // For custom shaders, which draw the edges and the ends of the line themselves. All corners are sharp
-    void makeWideLine()
-    {
-        line.clear();
-        lineLength = 0.0f;
-        for (auto const& subpath : subpaths) {
-            auto corners = getPoints(subpath);
-            if (corners.size() < 2)
-                continue;
-
-            auto const first = line.size();
-            float length = 0.0f;
-            for (auto const* previous = &corners[0]; auto const& p : corners) {
-                length += p.getDistanceFrom(*previous);
-                line.push_back({ p.x, p.y, length, 0.0f });
-                previous = &p;
-            }
-            if (subpath.closed) {
-                length += corners.back().getDistanceFrom(corners[0]);
-                line.push_back({ corners[0].x, corners[0].y, length, 0.0f });
-            }
-            line[first].w = VZLineFlags::Start;
-            line[line.size() - 2].w += VZLineFlags::End;
-            line.back().w = VZLineFlags::Hidden;
-            lineLength = std::max(lineLength, length);
-        }
-        for (auto& p : line)
-            p.z /= lineLength;
-    }
-
     std::span<VZPoint const> getLine() const
     {
         return line;
@@ -201,12 +171,6 @@ public:
     bool doesCrossItself() const
     {
         return crossesItself;
-    }
-
-    // Of the last line from makeWideLine()
-    float getLineLength() const
-    {
-        return lineLength;
     }
 
     // Calls the function with the start and end of every line segment
@@ -351,7 +315,6 @@ private:
     std::vector<Subpath> subpaths;
     std::vector<VZPoint> line;
     VZBounds bounds;
-    float lineLength = 0.0f;
     bool crossesItself = false;
     float const tolerance;
 };
@@ -706,6 +669,120 @@ private:
     VZBounds bounds;
 };
 
+// Splits the lines of custom shaders into curves, which the vertex shader follows. Every 16 parts of a curve have four points: two for its
+// start, control and end points, one for the directions of what is connected to its start and end (or 0), and then the length of the line
+// before this curve, the first of these parts, the number of parts in the curve, and the length of the whole line
+class VZWideLineEncoder {
+public:
+    void encode(juce::Path const& path, float const scale)
+    {
+        points.clear();
+        bounds = {};
+        miter = 1.0f;
+        firstPoint = lastCurve = 0;
+
+        Point start;
+        for (juce::Path::Iterator i(path); i.next();) {
+            auto const p1 = Point(i.x1, i.y1) * scale, p2 = Point(i.x2, i.y2) * scale, p3 = Point(i.x3, i.y3) * scale;
+            switch (i.elementType) {
+            case juce::Path::Iterator::startNewSubPath:
+                finishLine();
+                start = last = p1;
+                break;
+            case juce::Path::Iterator::lineTo:
+                addCurve(last, last, p1, p1);
+                break;
+            case juce::Path::Iterator::quadraticTo:
+                addCurve(last, last + (p1 - last) * (2.0f / 3.0f), p2 + (p1 - p2) * (2.0f / 3.0f), p2);
+                break;
+            case juce::Path::Iterator::cubicTo:
+                addCurve(last, p1, p2, p3);
+                break;
+            case juce::Path::Iterator::closePath:
+                addCurve(last, last, start, start);
+                break;
+            }
+        }
+
+        finishLine();
+    }
+
+    std::span<VZPoint const> getPoints() const
+    {
+        return points;
+    }
+
+    VZBounds const& getBounds() const
+    {
+        return bounds;
+    }
+
+    float getMiter() const { return miter; } // the longest one, relative to the line width
+
+private:
+    using Point = juce::Point<float>;
+
+    void finishLine()
+    {
+        for (auto i = firstPoint + 3; i < points.size(); i += 4)
+            points[i].w = length;
+        firstPoint = lastCurve = points.size();
+        length = 0.0f;
+    }
+
+    void addCurve(Point const a, Point b, Point c, Point const d)
+    {
+        auto const isSame = [](Point const p1, Point const p2) { return p1.getDistanceSquaredFrom(p2) < 0.0001f; };
+        auto const isLine = isSame(a, b) && isSame(c, d);
+        if (isLine && isSame(a, d))
+            return;
+
+        // It needs a direction at both ends
+        auto const size = isLine ? 1.0f / 3.0f : 0.01f;
+        auto const second = isSame(a, b) ? a + ((isSame(a, c) || isLine ? d : c) - a) * size : b;
+        if (isSame(c, d))
+            c = d + ((isSame(b, d) || isLine ? a : b) - d) * size;
+        b = second;
+
+        auto const getDirection = [](Point const from, Point const to) { return (to - from) / to.getDistanceFrom(from); };
+        auto const direction = getDirection(a, b);
+        Point before;
+        if (lastCurve < points.size()) {
+            before = lastDirection;
+            for (auto i = lastCurve + 2; i < points.size(); i += 4) {
+                points[i].z = direction.x;
+                points[i].w = direction.y;
+            }
+            miter = std::max(miter, 2.0f / std::max((before + direction).getDistanceFromOrigin(), 0.08f));
+        }
+        lastCurve = points.size();
+        lastDirection = getDirection(c, d);
+
+        auto const bend = std::max((a - b * 2.0f + c).getDistanceFromOrigin(), (b - c * 2.0f + d).getDistanceFromOrigin());
+        auto const numParts = std::clamp(std::ceil(std::sqrt(5.0f * bend)), 1.0f, 1024.0f);
+        for (float part = 0.0f; part < numParts; part += 16.0f)
+            points.insert(points.end(), { { a.x, a.y, b.x, b.y }, { c.x, c.y, d.x, d.y }, { before.x, before.y, 0.0f, 0.0f }, { length, part, numParts, 0.0f } });
+        for (auto const p : { a, b, c, d })
+            bounds.include({ p.x, p.y, p.x, p.y });
+        length += getLength(b - a, c - b, d - c);
+        last = d;
+    }
+
+    // Gauss-Legendre quadrature, just like in the vertex shader
+    static float getLength(Point const a, Point const b, Point const c)
+    {
+        auto const getSpeed = [&](float const t) { return (a * ((1.0f - t) * (1.0f - t)) + b * (2.0f * (1.0f - t) * t) + c * (t * t)).getDistanceFromOrigin(); };
+        auto const getPair = [&](float const position, float const weight) { return weight * (getSpeed(0.5f - 0.5f * position) + getSpeed(0.5f + 0.5f * position)); };
+        return 1.5f * (getPair(0.1834346425f, 0.3626837834f) + getPair(0.5255324099f, 0.3137066459f) + getPair(0.7966664774f, 0.2223810345f) + getPair(0.9602898565f, 0.1012285363f));
+    }
+
+    std::vector<VZPoint> points;
+    VZBounds bounds;
+    Point last, lastDirection;
+    size_t firstPoint = 0, lastCurve = 0; // of the current line
+    float length = 0.0f, miter = 1.0f;
+};
+
 // Unlike AffineTransform::getScaleFactor(), this also works if it's rotated
 static float getAverageScale(juce::AffineTransform const& t)
 {
@@ -740,8 +817,8 @@ public:
     struct Shape {
         VZGeometry const& geometry;
         juce::AffineTransform transform; // to where the path is now
-        float lineLength = 0.0f; // after the transform, only for wide lines
         bool crossesItself = false;
+        float miter = 0.0f; // the longest one of a wide line
     };
 
     void beginFrame()
@@ -779,18 +856,20 @@ public:
             lineEncoder.makeLine(halfWidth, type, isTransparent);
             saveLine(e);
         });
-        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .crossesItself = entry.crossesItself };
+        return { entry.geometry, juce::AffineTransform::scale(1.0f / scale).followedBy(transform), entry.crossesItself };
     }
 
     Shape getWideLine(juce::Path const& path, juce::AffineTransform const& transform, float const pixelRatio)
     {
-        auto const size = getAverageScale(transform), scale = getPowerOfTwo(size * pixelRatio * 1.98f);
+        auto const scale = getPowerOfTwo(getAverageScale(transform) * pixelRatio * 1.98f);
         auto const& entry = findEntry(getHash(getPathHash(path), std::array { 4.0f, scale }), [&](Entry& e) {
-            lineEncoder.flatten(path, juce::AffineTransform::scale(scale));
-            lineEncoder.makeWideLine();
-            saveLine(e);
+            wideLine.encode(path, scale);
+            auto const points = wideLine.getPoints();
+            e.geometry = { .kind = VZGeometry::Kind::WideLine, .numParts = static_cast<int>(points.size()) * 4, .bounds = wideLine.getBounds() };
+            e.miter = wideLine.getMiter();
+            backend.store(e.geometry, points);
         });
-        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .lineLength = entry.lineLength / scale * size };
+        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .miter = entry.miter };
     }
 
     static uint64_t getPathHash(juce::Path const& path)
@@ -831,7 +910,7 @@ private:
         uint64_t hash = 0;
         uint64_t lastFrame = 0; // that used it
         VZGeometry geometry;
-        float lineLength = 0.0f;
+        float miter = 0.0f;
         bool crossesItself = false;
     };
 
@@ -865,7 +944,6 @@ private:
     {
         auto const line = lineEncoder.getLine();
         entry.geometry = { .kind = VZGeometry::Kind::Line, .numParts = static_cast<int>(line.size()), .bounds = lineEncoder.getBounds() };
-        entry.lineLength = lineEncoder.getLineLength();
         entry.crossesItself = lineEncoder.doesCrossItself();
         backend.store(entry.geometry, line);
     }
@@ -889,6 +967,7 @@ private:
     VZBackend& backend;
     VZLineEncoder lineEncoder;
     VZPathEncoder encoder;
+    VZWideLineEncoder wideLine;
     std::vector<Entry> entries = std::vector<Entry>(1024);
     uint64_t frame = 2; // so that new entries weren't used in the last frame
 };
@@ -1732,9 +1811,17 @@ struct VZRenderer::Impl final {
         auto style = getStyle(paint);
         style.parameters = &visible;
         style.lineWidth = width;
-        style.miterLimit = 4.0f;
-        auto const shape = paths.getWideLine(*path, state().transform, pixelRatio);
-        style.lineLength = shape.lineLength / (width * 0.5f);
+
+        // The shader measures along the line, which has to be the same in all directions
+        auto transform = state().transform;
+        juce::Path stretched;
+        if (isStretched(transform)) {
+            stretched = *path;
+            stretched.applyTransform(std::exchange(transform, {}));
+        }
+        auto const shape = paths.getWideLine(stretched.isEmpty() ? *path : stretched, transform, pixelRatio);
+        style.miterLimit = shape.miter;
+        style.lineLength = getAverageScale(shape.transform) / width;
         backend->draw(style, shape.geometry, shape.transform);
     }
 

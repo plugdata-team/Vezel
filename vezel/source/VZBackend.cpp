@@ -145,11 +145,12 @@ struct VZBounds {
 // - Lines have one for each part, see VZLineFlags
 // - Cells of a path also have two: their position in the same way, and then the first curve, the number of curves, the winding on
 //   their left side, and VZCellFlags. Curves have two for their start, control and end point
+// - Lines for custom shaders have four for every 16 parts, see VZWideLineEncoder
 struct VZPoint {
     float x, y, z, w;
 };
 
-// `w` of the points of a line. `z` is only for custom shaders, it goes from 0 to 1 along the line
+// `w` of the points of a line
 namespace VZLineFlags {
 inline constexpr float Start = 1; // the line starts here
 inline constexpr float End = 2; // the line ends at the next point
@@ -178,19 +179,24 @@ inline constexpr float Overlaps = 8; // the winding of its curves changes by mor
 
 // A shape in the memory of the GPU, from VZBackend::store(). The shaders move it to where it gets drawn
 struct VZGeometry {
-    enum class Kind : uint8_t { Quads, Line, Cells };
+    enum class Kind : uint8_t { Quads, Line, Cells, WideLine };
 
     Kind kind = Kind::Quads;
-    int numParts = 0; // quads, points of a line, or cells
+    int numParts = 0; // quads, points of a line, cells, or straight parts of a wide line
     int numCurvePoints = 0; // these are before the cells
     int numInnerParts = 0; // the last cells, which don't have curves
     float innerArea = 0.0f; // of those
     uint64_t address = 0;
     VZBounds bounds; // without the width of a line
 
+    int getFirstPoint(int const part) const
+    {
+        return kind == Kind::Line ? part : kind == Kind::WideLine ? part / 4 : numCurvePoints + part * 2;
+    }
+
     int getNumPoints() const
     {
-        return kind == Kind::Line ? numParts : numCurvePoints + numParts * 2;
+        return getFirstPoint(numParts);
     }
 };
 
@@ -428,7 +434,7 @@ public:
         bool opaque = false; // if it fully covers every pixel it touches (or only on the inside of a path), so it doesn't need blending
         bool evenOdd = false; // only for cells
         float lineWidth = 0.0f; // after the transform, just like the length
-        float lineLength = 0.0f; // only for custom shaders, relative to half of the width
+        float lineLength = 0.0f; // only for custom shaders, how many line widths fit in one unit of the path
         float miterLimit = 0.0f;
         int lineStyle = 0; // VZLineStyle
     };
@@ -447,7 +453,7 @@ public:
         auto const isUpright = transform.mat01 == 0.0f && transform.mat10 == 0.0f && transform.mat00 > 0.0f && transform.mat11 > 0.0f;
         auto area = juce::Rectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2);
         area = isUpright ? juce::Rectangle<float>(area.getX() * transform.mat00 + transform.mat02, area.getY() * transform.mat11 + transform.mat12, area.getWidth() * transform.mat00, area.getHeight() * transform.mat11) : area.transformedBy(transform);
-        if (geometry.kind == VZGeometry::Kind::Line)
+        if (geometry.kind == VZGeometry::Kind::Line || geometry.kind == VZGeometry::Kind::WideLine)
             area = area.expanded(style.lineWidth * 0.5f * std::max(1.5f, style.miterLimit) + getPixelWidth());
         VZBounds const bounds { area.getX(), area.getY(), area.getRight(), area.getBottom() };
 
@@ -644,11 +650,10 @@ protected:
                 batch.firstChunk = index;
                 for (int i = batch.firstCall; i >= 0; i = calls[static_cast<size_t>(i)].next) {
                     auto const& [geometry, bounds, uniforms, next] = calls[static_cast<size_t>(i)];
-                    auto const firstCurve = getIndex(geometry.address), firstPart = firstCurve + geometry.numCurvePoints;
-                    auto const pointsPerPart = geometry.kind == VZGeometry::Kind::Line ? 1 : 2;
+                    auto const firstPoint = getIndex(geometry.address);
                     for (int part = 0; part < geometry.numParts; part += maxChunkSize, index++) {
                         auto const size = std::min(geometry.numParts - part, maxChunkSize);
-                        *chunk++ = { static_cast<float>(uniforms), static_cast<float>(firstPart + part * pointsPerPart), static_cast<float>(static_cast<int>(geometry.kind) + size * 4), static_cast<float>(firstCurve) };
+                        *chunk++ = { static_cast<float>(uniforms), static_cast<float>(firstPoint + geometry.getFirstPoint(part)), static_cast<float>(static_cast<int>(geometry.kind) + size * 4), static_cast<float>(firstPoint) };
                         batch.chunkSize = std::max(batch.chunkSize, size);
                     }
                 }
