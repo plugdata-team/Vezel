@@ -1166,7 +1166,9 @@ struct VZRenderer::Impl final {
 
     VZBackend::Style getStyle(VZPaint const& paint) const
     {
-        return { paint, state().scissor, state().blendMode, paths.getFringeWidth() };
+        // Just like in JUCE, the blend mode is only for images. Those can also be inside of a clip region that needs a texture, then all of it gets the blend mode
+        auto const isImage = paint.type == VZPaintType::Image || paint.type == VZPaintType::AlphaImage || paint.type == VZPaintType::PixelImage || paint.type == VZPaintType::Layer;
+        return { paint, state().scissor, isImage ? state().blendMode : juce::BlendMode::sourceOver, paths.getFringeWidth() };
     }
 
     void save()
@@ -1193,8 +1195,12 @@ struct VZRenderer::Impl final {
     {
         save();
         state().alpha *= opacity;
-        if (VEZEL_ACCURATE_LAYERS && needsTexture)
+        if (VEZEL_ACCURATE_LAYERS && (needsTexture || state().blendMode != juce::BlendMode::sourceOver)) {
+            // The blend mode is only for the images inside of the layer
+            auto const blendMode = std::exchange(state().blendMode, juce::BlendMode::sourceOver);
             beginTexture();
+            state().blendMode = blendMode;
+        }
     }
 
     // Returns false if there's nothing to see, or if the clip region should only be an approximation
@@ -1581,7 +1587,7 @@ struct VZRenderer::Impl final {
         auto const& scissor = state().scissor;
         auto const& t = state().transform;
         auto const colour = paint.type == VZPaintType::DotGrid ? paint.backgroundColour : paint.innerColour;
-        if (!colour.isOpaque() || state().alpha < 1.0f || state().blendMode != juce::BlendMode::sourceOver)
+        if (!colour.isOpaque() || state().alpha < 1.0f)
             return false;
 
         // Then the edges need antialiasing

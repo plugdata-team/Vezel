@@ -502,8 +502,7 @@ private:
             } else if (!frame->isComplete()) {
                 graphicsContext->saveState();
                 graphicsContext->setImageBlendMode(BlendMode::source);
-                graphicsContext->setFill(Colours::transparentBlack);
-                graphicsContext->fillAll();
+                graphicsContext->drawImage(transparentImage, AffineTransform::scale(bounds.toFloat().getWidth(), bounds.toFloat().getHeight()));
                 graphicsContext->restoreState();
             }
         }
@@ -853,6 +852,7 @@ private:
     bool isShowingFrame = false;
 
     std::vector<Rectangle<int>> invalidAreas; // everything that needs to be in the next frame
+    Image const transparentImage { Image::ARGB, 1, 1, true, SoftwareImageType() }; // erases what is behind it
 
     float frameScale = 0.0f; // the render scale of the last recorded frame
 
