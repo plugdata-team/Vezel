@@ -359,6 +359,11 @@ public:
             getTarget().fillRect(area);
     }
 
+    void drawRect(Rectangle<float> const& area, float const thickness) override
+    {
+        getTarget().drawRect(area, thickness);
+    }
+
     void fillRoundedRectangle(Rectangle<float> const& area, float const cornerSize) override
     {
         getTarget().fillRoundedRectangle(area, cornerSize);

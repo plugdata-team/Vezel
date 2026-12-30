@@ -451,6 +451,12 @@ void testHiddenShapes()
     expect(getNumDrawn([&] { drawLayer(true); }) > getNumDrawn([&] { drawLayer(false); }), "A shape behind a transparent layer wasn't drawn");
 }
 
+void testThinOutlines()
+{
+    auto const svg = VZGraphics::createSVG({ 100, 100 }, [](VZGraphics& g) { g.drawRect({ 10.0f, 10.0f, 50.0f, 1.0f }, 1.0f); });
+    expect((std::ostringstream() << svg).str().find("height=\"1\"") != std::string::npos, "A thin outline is missing from the SVG image");
+}
+
 void testClipsToPaths()
 {
     // It shouldn't matter if a rectangle moves before or after it becomes a path
@@ -477,6 +483,7 @@ void runSharedTests()
     testPathCache();
     testGradients();
     testHiddenShapes();
+    testThinOutlines();
     testClipsToPaths();
 }
 }

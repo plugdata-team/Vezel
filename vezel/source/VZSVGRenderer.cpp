@@ -173,7 +173,11 @@ public:
 
     void strokeRect(VZRectangle<float> const area, float const thickness)
     {
-        stroke("<rect" + getArea(area.reduced(thickness * 0.5f)), VZStroke(thickness));
+        // A line that's as thick as the area leaves no rectangle to stroke
+        if (thickness > 0.0f && std::min(area.getWidth(), area.getHeight()) <= thickness * 2.0f)
+            fillRect(area);
+        else
+            stroke("<rect" + getArea(area.reduced(thickness * 0.5f)), VZStroke(thickness));
     }
 
     void fillRoundedRect(VZRectangle<float> const area, float const radius)
