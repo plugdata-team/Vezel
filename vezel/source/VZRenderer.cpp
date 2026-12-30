@@ -89,8 +89,13 @@ public:
         auto const convex = subpaths.size() == 1 && subpaths[0].convex;
         auto const inset = 0.5f * fringeWidth;
         if (convex) // the inside doesn't have inner bevels, so there would be holes between it and its fringe
-            for (auto& p : getPoints(subpaths[0]))
+            for (auto& p : getPoints(subpaths[0])) {
                 p.flags &= ~Point::InnerBevel;
+                if (p.flags & Point::Bevel) { // in a sharp corner this can be past the other end of the shape
+                    p.dmx = (std::clamp(p.x + p.dmx * inset, bounds.x1, bounds.x2) - p.x) / inset;
+                    p.dmy = (std::clamp(p.y + p.dmy * inset, bounds.y1, bounds.y2) - p.y) / inset;
+                }
+            }
 
         // Enough for the shape and its fringe, bevels need extra ones
         int maxVertices = 0;
