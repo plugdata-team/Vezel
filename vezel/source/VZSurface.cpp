@@ -442,7 +442,14 @@ private:
         if (usesJUCE() ? !prepareJUCE(bounds) : !prepareGPU())
             return;
 
-        auto const deviceBounds = Rectangle<int>(jmax(1, roundToInt(bounds.getWidth() * frameScale)), jmax(1, roundToInt(bounds.getHeight() * frameScale)));
+        auto deviceBounds = Rectangle<int>(jmax(1, roundToInt(bounds.getWidth() * frameScale)), jmax(1, roundToInt(bounds.getHeight() * frameScale)));
+        {
+            ScopedLock const lock(frameLock);
+            if (windowSize.bounds == bounds)
+                deviceBounds = windowSize.deviceBounds;
+        }
+        // The GPU stretches everything to whole pixels, but the threads don't
+        auto const toDevice = isThreaded() ? AffineTransform::scale(frameScale) : AffineTransform::scale(static_cast<float>(deviceBounds.getWidth()) / bounds.getWidth(), static_cast<float>(deviceBounds.getHeight()) / bounds.getHeight());
 
         auto const prepareStartMs = Time::getMillisecondCounterHiRes();
 
@@ -479,8 +486,8 @@ private:
         std::vector<Rectangle<int>> visibleAreas;
         for (auto const& area : damage) {
             // Everything that touches the damaged pixels has to be drawn again
-            auto const deviceArea = frame->deviceDamage.emplace_back((area.toFloat() * frameScale).getSmallestIntegerContainer().getIntersection(deviceBounds));
-            visibleAreas.push_back((deviceArea.toFloat() / frameScale).getSmallestIntegerContainer().getIntersection(bounds));
+            auto const deviceArea = frame->deviceDamage.emplace_back(area.toFloat().transformedBy(toDevice).getSmallestIntegerContainer().getIntersection(deviceBounds));
+            visibleAreas.push_back(deviceArea.toFloat().transformedBy(toDevice.inverted()).getSmallestIntegerContainer().getIntersection(bounds));
         }
         frame->damage = std::move(damage);
 
@@ -578,6 +585,7 @@ private:
         // The message thread waits for this, so recordFrame() can't be running
         ++contextGeneration;
         failedFramebuffer = {};
+        windowSize = {};
         renderer.store(nullptr);
         graphicsContext.reset();
         pendingFrame.reset();
@@ -589,25 +597,29 @@ private:
 
     void renderFrame(float const scale, bool const alwaysPresent) override
     {
-        auto const viewWidth = jmax(1, roundToInt(logicalWidth.load() * scale));
-        auto const viewHeight = jmax(1, roundToInt(logicalHeight.load() * scale));
-
         auto* currentRenderer = renderer.load();
         if (!currentRenderer)
             return;
 
         auto& backend = currentRenderer->getBackend();
+        auto viewBounds = backend.getWindowBounds();
+        if (viewBounds.isEmpty())
+            viewBounds = { jmax(1, roundToInt(logicalWidth.load() * scale)), jmax(1, roundToInt(logicalHeight.load() * scale)) };
+        auto const viewWidth = viewBounds.getWidth(), viewHeight = viewBounds.getHeight();
 
         // In this order, because the frame can only use textures that were created before it was finished
         auto frame = takePendingFrame();
         currentRenderer->runTasks();
 
-        Rectangle<int> const viewBounds(viewWidth, viewHeight);
-        if (backend.getFramebufferBounds() != viewBounds) {
-            // We need a new framebuffer, which only works if we can fill all of it
+        if (backend.getFramebufferBounds() != viewBounds || (frame && frame->deviceBounds != viewBounds)) {
+            // We need a new framebuffer, which only works if we can fill all of it. Or the frame is for another size, then we need a new one
             auto const canFill = frame && frame->deviceBounds == viewBounds && frame->isComplete();
             auto const isCreated = canFill && backend.createFramebuffer(viewWidth, viewHeight);
             if (!isCreated) {
+                if (frame) {
+                    ScopedLock const lock(frameLock);
+                    windowSize = { frame->bounds, viewBounds };
+                }
                 recycle(std::move(frame));
                 // A resize often needs another recording. Only count actual allocation failures,
                 // and retry once at the same size before falling back instead of repainting forever.
@@ -835,6 +847,9 @@ private:
     std::unique_ptr<Frame> pendingFrame;
     std::vector<std::unique_ptr<Frame>> unusedFrames;
     std::unique_ptr<Frame> threadedFrame; // the one that threadedRenderer is busy with
+    struct {
+        Rectangle<int> bounds, deviceBounds;
+    } windowSize; // from the last time that a frame didn't fit, because at a fractional scale the window can be a pixel larger or smaller
     bool isShowingFrame = false;
 
     std::vector<Rectangle<int>> invalidAreas; // everything that needs to be in the next frame

@@ -183,6 +183,9 @@ public:
         return format == juce::Image::SingleChannel ? (width + 3) & ~3 : width * 4;
     }
 
+    // The size of the window at the start of a frame, or nothing if present() can choose it
+    virtual juce::Rectangle<int> getWindowBounds() const { return {}; }
+
     // Everything gets drawn to the framebuffer, which stays the same until the next frame. If this fails, the old one is still there
     virtual bool createFramebuffer(int width, int height) = 0;
     juce::Rectangle<int> getFramebufferBounds() const { return framebufferBounds; }

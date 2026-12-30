@@ -187,6 +187,14 @@ public:
         }
     }
 
+    // JUCE sets this right before every frame
+    juce::Rectangle<int> getWindowBounds() const override
+    {
+        GLint viewport[4] {};
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        return { viewport[2], viewport[3] };
+    }
+
     bool createFramebuffer(int const width, int const height) override
     {
         Framebuffer newFramebuffer { .texture = createTexture(juce::Image::ARGB, width, height, 0, nullptr).texture };
