@@ -85,6 +85,7 @@ public:
     GLBackend()
     {
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &screenFramebuffer);
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxImageSize);
 
         // Whole multiples of 16 satisfy any GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
         GLint maxBlockSize = 16384;

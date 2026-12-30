@@ -189,6 +189,9 @@ public:
     virtual void updateImage(int image, int x, int y, int width, int height, int bytesPerRow, void const* data) = 0;
     virtual void deleteImage(int image) = 0;
 
+    // Larger ones have to be split up. This is safe to call from any thread
+    int getMaxImageSize() const { return maxImageSize; }
+
     static int getBytesPerRow(juce::Image::PixelFormat const format, int const width)
     {
         return format == juce::Image::SingleChannel ? (width + 3) & ~3 : width * 4;
@@ -236,7 +239,7 @@ public:
     // Everything until endLayer() goes to a separate texture, but only what is inside of this area, in physical pixels
     void beginLayer(juce::Rectangle<int> const area)
     {
-        constexpr int maxHeight = 8192;
+        auto const maxHeight = std::min(8192, maxImageSize);
 
         // If a texture is full, it goes in a deeper one
         for (auto index = getCurrentPass() + 1;; index++) {
@@ -540,6 +543,7 @@ protected:
 
     juce::Rectangle<int> framebufferBounds; // empty if there is none
     float viewSize[2] {}; // of the framebuffer, in logical pixels
+    int maxImageSize = 8192; // every GPU with Metal can do this, OpenGL tells us its own limit
     std::vector<Pass> passes { 1 };
 
 private:

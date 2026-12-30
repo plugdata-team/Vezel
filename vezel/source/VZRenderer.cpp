@@ -1968,7 +1968,7 @@ VZTexture::VZTexture(std::shared_ptr<VZRenderer> const& targetRenderer, juce::Im
         return;
     }
 
-    constexpr int maxTextureSize = 4096;
+    auto const maxTextureSize = targetRenderer->getBackend().getMaxImageSize();
     auto const pixelImage = withSupportedFormat(source);
     for (int y = 0; y < bounds.getHeight(); y += maxTextureSize) {
         for (int x = 0; x < bounds.getWidth(); x += maxTextureSize) {
