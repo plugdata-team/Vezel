@@ -9,6 +9,7 @@
 
 // The shader that draws everything, for both Metal and OpenGL. It's written in GLSL, and Metal gets the types and functions that
 // have another name there. OpenGL compiles it once per stage, with VERTEX_SHADER or FRAGMENT_SHADER defined, and these options:
+// PATHS         if there are cells of paths, other shapes are faster without this
 // SINGLE_CALL   for drawing one call. The GPU can load its uniforms ahead of time, which is faster for big fills
 // SOLID_COLOUR  for filling with one opaque colour
 // Metal compiles all of it at once, and has a function for each of the options
@@ -22,6 +23,7 @@ using namespace metal;
 #define FRAGMENT_SHADER
 #define dFdx dfdx
 #define dFdy dfdy
+#define getPoint(index) points[index]
 typedef float2 vec2;
 typedef float3 vec3;
 typedef float4 vec4;
@@ -39,6 +41,8 @@ struct sampler2D {
 template<typename X, typename Y>
 X mod(X x, Y y) { return x - y * floor(x / y); }
 
+float atan(float y, float x) { return atan2(y, x); }
+
 vec4 texture(sampler2D t, vec2 pos) { return t.image.sample(t.settings, pos); }
 vec4 texture(sampler2D t, vec2 pos, float offset) { return t.image.sample(t.settings, pos, bias(offset)); }
 vec4 textureLod(sampler2D t, vec2 pos, float lod) { return t.image.sample(t.settings, pos, level(lod)); }
@@ -47,6 +51,7 @@ uint2 textureSize(sampler2D t, int lod) { return uint2(t.image.get_width(lod), t
 #elif defined(GL_ES)
 precision highp float;
 precision highp int;
+#define noperspective
 #endif
 
 // Mirrors VZPaintType
@@ -63,6 +68,7 @@ precision highp int;
 #define COLOUR_RAMP 10
 #define PIXEL_IMAGE 11
 #define LAYER 12
+#define CUSTOM 13 // and everything after it
 
 // Mirrors juce::AffineTransform, with padding
 struct Transform {
@@ -87,62 +93,241 @@ vec2 transformPoint(Transform t, vec2 p)
     return vec2(p.x * t.mat00 + p.y * t.mat01 + t.mat02, p.x * t.mat10 + p.y * t.mat11 + t.mat12);
 }
 
+// How large a pixel is before the transform, horizontally and vertically. If it's rotated, this is a square with the same size
+vec2 getPixelSize(Transform t, vec4 view)
+{
+    vec2 size = view.xy * view.zw;
+    return vec2(length(vec2(t.mat11, t.mat01) * size), length(vec2(t.mat10, t.mat00) * size)) / abs(t.mat00 * t.mat11 - t.mat01 * t.mat10);
+}
+
 #ifndef __METAL_VERSION__
 layout(std140) uniform Calls {
     Uniforms calls[CALLS_PER_BLOCK];
 };
+
+// The size of the target in logical pixels, and 1 / its size in physical pixels
+uniform vec4 view;
+
+// Mirrors VZPoint. OpenGL 3.2 and ES 3 can only read this many of them from a texture
+uniform highp sampler2D points;
+
+vec4 getPoint(int index)
+{
+    uint i = uint(index), n = uint(POINTS_PER_ROW); // unsigned, because that divides faster
+    return texelFetch(points, ivec2(i % n, i / n), 0);
+}
 #endif
+
+// Mirrors VZCellFlags, the last one is only for the shaders
+#define SWAPPED 2
+#define ONLY_LINES 4
+#define OVERLAPS 8
+#define ROTATED 16
 
 #ifdef VERTEX_SHADER
 #    ifdef __METAL_VERSION__
-struct Vertex {
-    vec2 position [[attribute(0)]];
-    vec4 tcoord [[attribute(1)]];
-    uint call [[attribute(2)]];
-};
-
 struct VertexOutput {
     vec4 gl_Position [[position]];
-    vec4 texCoords, localPos;
-    uint callIndex [[flat]];
+    vec4 texCoords [[center_no_perspective]], localPos [[center_no_perspective]];
+    ivec4 cell [[flat]];
+    int callIndex [[flat]];
 };
 
-#        define IN(name) vert.name
 #        define OUT(name) result.name
-vertex VertexOutput vertexShader(Vertex vert [[stage_in]], constant vec2& viewSize [[buffer(1)]], constant Uniforms* calls [[buffer(2)]])
+#        define FINISH return result
+#    else
+noperspective out vec4 texCoords, localPos;
+flat out ivec4 cell;
+flat out int callIndex;
+
+#        define OUT(name) name
+#        define FINISH return
+#    endif
+
+// Mirrors VZGeometry::Kind
+#    define QUADS 0
+#    define LINE 1
+#    define CELLS 2
+
+// Mirrors VZLineFlags
+#    define LINE_START 1
+#    define LINE_END 2
+#    define CORNER 4
+#    define PART 8
+#    define HIDDEN 16
+#    define PART_COUNT 32
+
+// Mirrors VZLineStyle
+#    define MITERED 1
+#    define ROUND_JOINT 2
+#    define SQUARE_CAP 4
+#    define ROUND_CAP 8
+#    define SEPARATE 16
+
+// The left side of a line that goes in this direction
+vec2 getNormal(vec2 d)
+{
+    return vec2(d.y, -d.x);
+}
+
+float getTurn(vec2 a, vec2 b)
+{
+    return a.x * b.y - a.y * b.x;
+}
+
+// From the normals on both sides of a corner to where the edges meet
+vec2 getMiter(vec2 a, vec2 b)
+{
+    vec2 sum = a + b;
+    return sum * (2.0f / max(dot(sum, sum), 0.0067f));
+}
+
+// Moves the points before the line gets its width, so that stays the same
+#    define getLinePoint(i) transformPoint(calls[index].transform, getPoint(i).xy)
+
+// Has no vertices. Every instance is a chunk of a shape: some parts that are behind each other in the points, with four corners each.
+// See VZBackend::arrange()
+#    ifdef __METAL_VERSION__
+vertex VertexOutput vertexShader(uint gl_VertexID [[vertex_id]], uint gl_InstanceID [[instance_id]], constant vec4& view [[buffer(0)]], constant Uniforms* calls [[buffer(1)]],
+    device const vec4* points [[buffer(2)]], constant int& firstChunk [[buffer(3)]])
 {
     VertexOutput result;
 #    else
-uniform vec2 viewSize;
-in vec2 position;
-in vec4 tcoord;
-in uint call;
-out vec4 texCoords, localPos;
-flat out int callIndex;
+uniform int firstChunk;
 
-#        define IN(name) name
-#        define OUT(name) name
 void main()
 {
 #    endif
-    // One draw covers many calls, so every vertex has the index of its call
-    int index = int(IN(call));
-    vec2 pos = transformPoint(calls[index].transform, IN(position));
+    vec4 chunk = getPoint(firstChunk + int(gl_InstanceID));
+    int part = int(gl_VertexID) / 4, id = int(gl_VertexID) % 4, index = int(chunk.x), first = int(chunk.y), kind = int(chunk.z) % 4;
+    vec2 pos = vec2(0.0f);
+    vec4 coords = vec4(0.5f, 1.0f, 0.0f, 0.0f);
     OUT(callIndex) = index;
-    // 1 is 1 << 14 in VZVertex, which arrives here as 0.5
-    OUT(texCoords) = vec4(IN(tcoord).xy * 2.0f, IN(tcoord).zw);
+    OUT(cell) = ivec4(0);
+
+    if (part >= int(chunk.z) / 4) {
+        // This chunk has fewer parts than the others, so there's nothing to draw
+    } else if (kind != LINE) {
+        vec4 area = getPoint(first + part * 2), info = getPoint(first + part * 2 + 1);
+        bool isRight = id % 2 == 0, isBottom = id > 1;
+        if (kind == CELLS) {
+            Transform t = calls[index].transform;
+            vec2 size = getPixelSize(t, view);
+            int flags = int(info.w);
+            bool isSwapped = (flags & SWAPPED) != 0;
+            if (info.y == 0.0f && calls[index].lineLength != 0.0f && (int(info.z) & 1) == 0)
+                area = vec4(0.0f); // a hole, with the even-odd rule
+
+            bool isRotated = (t.mat01 != 0.0f || t.mat10 != 0.0f) && (t.mat00 != 0.0f || t.mat11 != 0.0f);
+            if (info.y == 0.0f && !isRotated) {
+                flags = 0; // completely inside, so it's a normal rectangle
+            } else {
+                // The top left of the pixel and the size of the path, in pixels
+                coords = vec4(vec2(isRight ? area.z : area.x, isBottom ? area.w : area.y) / size - 0.5f, 1.0f / size);
+                if (isSwapped)
+                    coords = coords.yxwz;
+            }
+            if (isRotated) {
+                // Rounding would leave gaps between bands, so make them a bit larger. The fragment shader finds out which one a pixel is in
+                coords.xy = isSwapped ? area.xz : area.yw;
+                area += (isSwapped ? vec4(-1.0f, 0.0f, 1.0f, 0.0f) : vec4(0.0f, -1.0f, 0.0f, 1.0f)) * (0.02f * size.xyxy + abs(area) * 1.5e-7f);
+                flags += ROTATED;
+            }
+            OUT(cell) = ivec4(int(chunk.w) + int(info.x), int(info.y), int(info.z), flags);
+        } else {
+            coords.xy = vec2(isRight ? info.z : info.x, isBottom ? info.w : info.y);
+        }
+        pos = transformPoint(calls[index].transform, vec2(isRight ? area.z : area.x, isBottom ? area.w : area.y));
+    } else {
+        // A straight part of a line, or a part of a corner or a cap
+        int current = first + part;
+        vec4 point = getPoint(current);
+        bool isWide = calls[index].type >= CUSTOM; // custom shaders draw the edges and the ends themselves
+        int flags = int(point.w), style = isWide ? 0 : int(calls[index].values.w);
+        float fringe = view.x * view.z, width = calls[index].strokeMultiplier * fringe; // from the middle to the outside of the fringe
+        bool isRoundCap = (style & ROUND_CAP) != 0, isSeparate = (style & SEPARATE) != 0;
+        float capLength = isRoundCap ? 0.0f : (style & SQUARE_CAP) != 0 ? width - fringe : -0.5f * fringe;
+        if (isWide)
+            capLength = width -= 0.5f * fringe;
+        float side = id % 2 == 0 ? width : -width;
+        coords.x = id % 2 == 0 ? 0.0f : 1.0f;
+
+        if ((flags & HIDDEN) == 0) {
+            // Everything that touches a corner or a cap gets its position from the same calculation. If it's a bit different, rounding leaves gaps
+            bool isPart = (flags & PART) != 0, isEnd = isPart ? (flags & LINE_START) == 0 : id > 1;
+            bool isCap = (flags & (isEnd ? LINE_END : LINE_START)) != 0;
+            int corner = isPart ? current - int(point.x) : isEnd ? current + 1 : current;
+            vec4 cornerPoint = getPoint(corner);
+            vec2 p = getLinePoint(corner);
+            vec2 d1 = normalize(p - getLinePoint(isCap && !isEnd ? corner : corner - 1)), d2 = normalize(getLinePoint(isCap && isEnd ? corner : corner + 1) - p);
+            vec2 n1 = getNormal(d1), n2 = getNormal(d2), miter = getMiter(n1, n2);
+            vec2 d = isEnd ? d1 : -d2, offset = isEnd ? n1 : n2;
+            float size = side, forward = 0.0f;
+
+            if (!isPart) {
+                // The start and then the end of a straight part, first on the left side. Almost straight parts can meet in the middle, and so
+                // can the inside of a corner if nothing gets drawn twice
+                if (isCap)
+                    forward = capLength;
+                else if ((int(cornerPoint.w) & CORNER) == 0 || (isSeparate && getTurn(n1, n2) * side < 0.0f))
+                    offset = miter;
+                if (isWide) // `z` goes from 0 to 1 along the line, the unit is half of a thickness here
+                    coords.zw = vec2(id % 2 == 0 ? -0.5f : 0.5f, 0.5f * cornerPoint.z + (isCap ? (isEnd ? 0.5f : -0.5f) / calls[index].lineLength : 0.0f));
+            } else if (isCap && !isRoundCap) {
+                forward = capLength + (id > 1 ? fringe : 0.0f);
+                coords.y = id > 1 ? 0.0f : 1.0f;
+            } else {
+                vec2 n = isEnd ? n1 : -n2, next = isCap ? -n : n2;
+                bool turnsLeft = !isCap && getTurn(n, next) < 0.0f;
+                float u = turnsLeft ? 1.0f : 0.0f;
+                size = turnsLeft ? -width : width;
+                coords.x = u;
+
+                if (id == 1) {
+                    // Rounding never puts the centre exactly on the edge of the straight part, which leaves gaps. So this goes over it a bit, or
+                    // stays next to it if nothing gets drawn twice
+                    offset = normalize((isCap ? -d : d2) - d);
+                    size = isSeparate ? (isCap ? -0.02f : 0.0f) * fringe : 0.02f * fringe;
+                    coords.x = 0.5f;
+                } else if (point.y < 0.0f) {
+                    // What is in between the straight parts and the other parts of this corner or cap
+                    bool isMiter = id == 2 && !isCap;
+                    offset = id == 0 ? n : isMiter ? miter : next;
+                    size = isMiter ? -size : size;
+                    coords.x = id == 0 || (id == 3 && !isCap) ? u : 1.0f - u;
+                } else {
+                    // Two triangles between the centre and three points around the outside
+                    float around = point.y + (id == 0 ? 0.0f : id == 3 ? 1.0f : 0.5f), count = float(flags / PART_COUNT);
+                    if (around == 0.0f) {
+                        offset = n;
+                    } else if (around == count) {
+                        offset = next;
+                    } else if (isCap || (style & ROUND_JOINT) != 0) {
+                        float angle = (isCap ? 3.14159265f : atan(abs(getTurn(n, next)), dot(n, next)) * (turnsLeft ? -1.0f : 1.0f)) * around / count;
+                        offset = n * cos(angle) - getNormal(n) * sin(angle);
+                    } else {
+                        vec2 middle = (n + next) * 0.5f;
+                        float middleSize = dot(middle, middle), miterLimit = calls[index].values.z;
+                        offset = (style & MITERED) != 0 && middleSize * miterLimit * miterLimit >= 1.0f ? middle / middleSize : middle;
+                    }
+                }
+            }
+            pos = p + offset * size + d * forward;
+        }
+    }
+
+    OUT(texCoords) = coords;
     OUT(localPos) = vec4(transformPoint(calls[index].scissorTransform, pos), transformPoint(calls[index].paintTransform, pos));
     pos += vec2(calls[index].transform.extra1, calls[index].transform.extra2);
-    OUT(gl_Position) = vec4(2.0f * pos.x / viewSize.x - 1.0f, 1.0f - 2.0f * pos.y / viewSize.y, 0.0f, 1.0f);
-#    ifdef __METAL_VERSION__
-    return result;
-#    endif
+    OUT(gl_Position) = vec4(2.0f * pos.x / view.x - 1.0f, 1.0f - 2.0f * pos.y / view.y, 0.0f, 1.0f);
+    FINISH;
 }
 #endif // VERTEX_SHADER
-
+)" // MSVC can't have more than 16380 characters in one string
+R"(
 // Fills with one opaque colour
 #ifdef __METAL_VERSION__
-fragment vec4 solidFragmentShader(constant vec4& solidColour [[buffer(1)]])
+fragment vec4 solidFragmentShader(constant vec4& solidColour [[buffer(3)]])
 {
     return solidColour;
 }
@@ -162,13 +347,19 @@ void main()
 struct FragmentShader {
     constant Uniforms& uniforms;
     sampler2D tex;
-    vec4 texCoords, localPos;
+    vec4 view;
+    device const vec4* points;
+    vec4 gl_FragCoord, texCoords, localPos;
+    ivec4 cell;
+    float pathCoverage;
 #    else
 uniform sampler2D tex;
 uniform int singleCall;
-in vec4 texCoords, localPos;
+noperspective in vec4 texCoords, localPos;
+flat in ivec4 cell;
 flat in int callIndex;
 out vec4 outColour;
+float pathCoverage;
 
 #        ifdef SINGLE_CALL
 #            define uniforms calls[singleCall]
@@ -180,13 +371,19 @@ out vec4 outColour;
 // fringeCoord  x is the coverage from 0 to 1 and back to 0 across a line, y the coverage at its ends. Text uses it as texture coordinates
 // scissorPos   the position relative to the scissor
 // paintPos     the position relative to the paint
+// cell         its first curve, the number of curves, the winding on its left side and flags, which are 0 if this isn't a path
+// pathCoverage how much of the pixel is inside of that path
 #    define fringeCoord texCoords.xy
 #    define scissorPos localPos.xy
 #    define paintPos localPos.zw
 
 vec4 convertColour(int argb)
 {
+#    ifdef __METAL_VERSION__
+    vec4 colour = unpack_unorm4x8_to_float(uint(argb)).bgra;
+#    else
     vec4 colour = vec4((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF, (argb >> 24) & 0xFF) / 255.0f;
+#    endif
     return vec4(colour.rgb * colour.a, colour.a);
 }
 
@@ -225,55 +422,31 @@ float getDashes(vec2 pos, float dashLength, float thickness)
 // Stroke - from [0..1] to clipped pyramid, where the slope is 1px.
 float strokeMask()
 {
+    if (cell.w != 0)
+        return pathCoverage;
     return min(1.0f, (1.0f - abs(fringeCoord.x * 2.0f - 1.0f)) * uniforms.strokeMultiplier) * min(1.0f, fringeCoord.y);
 }
 
-float mitchell(float x, float B, float C)
+vec4 sampleRow(vec3 x, float y, vec3 weights)
 {
-    x = abs(x);
-    if (x < 1.0f)
-        return ((12.0f - 9.0f * B - 6.0f * C) * x * x * x + (-18.0f + 12.0f * B + 6.0f * C) * x * x + (6.0f - 2.0f * B)) / 6.0f;
-    if (x < 2.0f)
-        return ((-B - 6.0f * C) * x * x * x + (6.0f * B + 30.0f * C) * x * x + (-12.0f * B - 48.0f * C) * x + (8.0f * B + 24.0f * C)) / 6.0f;
-    return 0.0f;
+    return textureLod(tex, vec2(x.x, y), 0.0f) * weights.x + textureLod(tex, vec2(x.y, y), 0.0f) * weights.y + textureLod(tex, vec2(x.z, y), 0.0f) * weights.z;
 }
 
 vec4 textureMitchellNetravali(vec2 pos, vec2 texSize)
 {
-    const float B = 1.0f / 2.0f;
-    const float C = 1.0f / 6.0f;
+    vec2 texel = floor(pos * texSize - 0.5f) + 0.5f;
+    vec2 f = pos * texSize - texel;
 
-    vec2 samplePos = pos * texSize;
-    vec2 texPos1 = floor(samplePos - 0.5f) + 0.5f;
-    vec2 f = samplePos - texPos1;
+    // The weights of 4 texels in each direction, with B = 1/2 and C = 1/6
+    vec2 w0 = (0.5f + f * (-2.5f + f * (3.5f - 1.5f * f))) / 6.0f;
+    vec2 w2 = (0.5f + f * (2.5f + f * (8.5f - 6.5f * f))) / 6.0f;
+    vec2 w3 = f * f * (1.5f * f - 1.0f) / 6.0f;
+    vec2 w12 = 1.0f - w0 - w3;
 
-    // Calculate weights for 4 taps in each direction
-    float wx[4], wy[4];
-    for (int i = 0; i < 4; i++) {
-        wx[i] = mitchell(f.x - float(i - 1), B, C);
-        wy[i] = mitchell(f.y - float(i - 1), B, C);
-    }
-
-    // Sample both middle taps at once with bilinear filtering, so 9 samples are enough
-    float wx12 = wx[1] + wx[2];
-    float wy12 = wy[1] + wy[2];
-    vec2 offset12 = vec2(wx[2] / (wx12 + 0.0001f), wy[2] / (wy12 + 0.0001f));
-
-    vec2 texPos0 = (texPos1 - 1.0f) / texSize;
-    vec2 texPos3 = (texPos1 + 2.0f) / texSize;
-    vec2 texPos12 = (texPos1 + offset12) / texSize;
-
-    vec4 result = vec4(0.0f);
-    result += textureLod(tex, vec2(texPos0.x, texPos0.y), 0.0f) * wx[0] * wy[0];
-    result += textureLod(tex, vec2(texPos12.x, texPos0.y), 0.0f) * wx12 * wy[0];
-    result += textureLod(tex, vec2(texPos3.x, texPos0.y), 0.0f) * wx[3] * wy[0];
-    result += textureLod(tex, vec2(texPos0.x, texPos12.y), 0.0f) * wx[0] * wy12;
-    result += textureLod(tex, vec2(texPos12.x, texPos12.y), 0.0f) * wx12 * wy12;
-    result += textureLod(tex, vec2(texPos3.x, texPos12.y), 0.0f) * wx[3] * wy12;
-    result += textureLod(tex, vec2(texPos0.x, texPos3.y), 0.0f) * wx[0] * wy[3];
-    result += textureLod(tex, vec2(texPos12.x, texPos3.y), 0.0f) * wx12 * wy[3];
-    result += textureLod(tex, vec2(texPos3.x, texPos3.y), 0.0f) * wx[3] * wy[3];
-    return result;
+    // Sample both middle texels at once with bilinear filtering, so 9 samples are enough
+    vec2 p0 = (texel - 1.0f) / texSize, p12 = (texel + w2 / w12) / texSize, p3 = (texel + 2.0f) / texSize;
+    vec3 x = vec3(p0.x, p12.x, p3.x), weights = vec3(w0.x, w12.x, w3.x);
+    return sampleRow(x, p0.y, weights) * w0.y + sampleRow(x, p12.y, weights) * w12.y + sampleRow(x, p3.y, weights) * w3.y;
 }
 
 // Only interpolates smoothly when it's enlarged
@@ -431,27 +604,175 @@ CUSTOM_CASES
     return vec4(0.0f);
 }
 
-vec4 shade()
+)" // MSVC can't have more than 16380 characters in one string
+R"(
+// Where a curve that only goes in one direction reaches a position on one axis, from 0 to 1. The position is 0 in `c`
+float findPosition(float a, float b, float c, float direction, float fallback)
 {
-    return getPaintColour() * getCoverage(sdRoundedRect(scissorPos, uniforms.scissorExtent, uniforms.scissorRadius) - 0.04f);
+    float slope = b + sign(direction) * sqrt(max(b * b - a * c, 0.0f));
+    return slope != 0.0f ? clamp(-c / slope, 0.0f, 1.0f) : fallback;
+}
+
+// Where an edge is at four heights
+vec4 getPositions(vec2 p0, vec2 p1, vec2 p2, bool isLine, vec4 y)
+{
+    vec2 d = p2 - p0;
+    vec4 c = p0.y - y;
+    if (isLine)
+        return p0.x - c * (d.y != 0.0f ? d.x / d.y : 0.0f);
+
+    vec2 a = p0 - 2.0f * p1 + p2, b = p1 - p0;
+    vec4 slope = b.y + sign(d.y) * sqrt(max(b.y * b.y - a.y * c, vec4(0.0f)));
+    vec4 t = clamp(-c / (slope + (vec4(1.0f) - abs(sign(slope))) * 1e-9f), vec4(0.0f), vec4(1.0f));
+    return (a.x * t + 2.0f * b.x) * t + p0.x;
+}
+
+vec4 getInside(vec4 winding)
+{
+    winding = abs(winding);
+    return uniforms.lineLength != 0.0f ? mod(winding, 2.0f) : min(winding, vec4(1.0f)); // even-odd or non-zero
+}
+
+// Where edges overlap, their areas can't be added up. This looks at 16 positions in the pixel instead, two at each height
+float getOverlapCoverage(float area, vec2 pixel, vec2 scale)
+{
+    vec4 y1 = vec4(0.5f, 1.5f, 2.5f, 3.5f) / 8.0f, y2 = y1 + 0.5f;
+    vec4 x1 = vec4(0.5f, 4.5f, 2.5f, 6.5f) / 16.0f, x2 = x1 + 0.0625f;
+    vec4 w0 = vec4(float(cell.z)), w1 = w0, w2 = w0, w3 = w0;
+    bool isLine = (cell.w & ONLY_LINES) != 0;
+    for (int i = 0; i < cell.y; i++) {
+        vec4 p01 = getPoint(cell.x + (isLine ? i : i * 2));
+        vec2 p0 = p01.xy * scale - pixel, p1 = p01.zw * scale - pixel, p2 = isLine ? p1 : getPoint(cell.x + i * 2 + 1).xy * scale - pixel;
+        if (min(p0.x, p2.x) >= 1.0f)
+            break; // curves are sorted by where they start, so the others are on the right too
+        if (max(p0.y, p2.y) <= 0.0f || min(p0.y, p2.y) >= 1.0f)
+            continue;
+
+        vec4 crossed1 = step(vec4(p0.y), y1) - step(vec4(p2.y), y1), position1 = getPositions(p0, p1, p2, isLine, y1);
+        vec4 crossed2 = step(vec4(p0.y), y2) - step(vec4(p2.y), y2), position2 = getPositions(p0, p1, p2, isLine, y2);
+        w0 += crossed1 * step(position1, x1);
+        w1 += crossed1 * step(position1, x1 + 0.5f);
+        w2 += crossed2 * step(position2, x2);
+        w3 += crossed2 * step(position2, x2 + 0.5f);
+    }
+
+    vec4 low = min(min(w0, w1), min(w2, w3)), high = max(max(w0, w1), max(w2, w3));
+    if (max(max(high.x, high.y), max(high.z, high.w)) - min(min(low.x, low.y), min(low.z, low.w)) < 1.5f)
+        return area;
+    return dot(getInside(w0) + getInside(w1) + getInside(w2) + getInside(w3), vec4(1.0f / 16.0f));
+}
+
+// The centre of the pixel in the coordinates of the path. The calculation is the same for every cell, so a pixel is always in exactly one band
+vec2 getCentre()
+{
+    Transform t = uniforms.transform;
+    vec2 d = gl_FragCoord.xy;
+#    ifndef __METAL_VERSION__
+    d.y = 1.0f / view.w - d.y; // OpenGL draws upside down
+#    endif
+    d = d * view.xy * view.zw - vec2(t.mat02 + t.extra1, t.mat12 + t.extra2);
+    return vec2(t.mat11 * d.x - t.mat01 * d.y, t.mat00 * d.y - t.mat10 * d.x) / (t.mat00 * t.mat11 - t.mat01 * t.mat10);
+}
+
+// Antialiasing means that a pixel at the edge gets as much colour as the part of it that is inside. This calculates exactly how much that
+// is, instead of estimating it with a few samples. For example, with an edge that goes down through the pixel, and one that goes up:
+//
+//     +---|-----+             +-------|-+             +---|---|-+
+//     |   |#####|    minus    |       |#|    equals   |   |###| |
+//     |   |#####|             |       |#|             |   |###| |
+//     +---|-----+             +-------|-+             +---|---|-+
+//
+// It starts with the winding of the cell, which has the edges that are further to the left. If parts of the path overlap inside of the
+// pixel, adding up their areas would count some of it twice, so only those pixels do use samples. See VZPathEncoder for the cells
+float getPathCoverage()
+{
+    vec2 pixel = texCoords.xy, scale = texCoords.zw;
+    if ((cell.w & ROTATED) != 0) {
+        vec2 centre = (cell.w & SWAPPED) != 0 ? getCentre().yx : getCentre();
+        if (centre.y < texCoords.x || centre.y >= texCoords.y)
+            return 0.0f;
+        pixel = centre * scale - 0.5f;
+    }
+
+    float area = float(cell.z);
+    bool onlyLines = (cell.w & ONLY_LINES) != 0;
+    vec2 heights = vec2(0.0f); // of the edges that go down and up in this pixel
+    for (int i = 0; i < cell.y; i++) {
+        vec4 p01 = getPoint(cell.x + (onlyLines ? i : i * 2));
+        vec2 p0 = p01.xy * scale - pixel, p2 = (onlyLines ? p01.zw : getPoint(cell.x + i * 2 + 1).xy) * scale - pixel;
+        float top = clamp(p0.y, 0.0f, 1.0f), bottom = clamp(p2.y, 0.0f, 1.0f), height = bottom - top; // where it enters and leaves the pixel
+        if (height == 0.0f || min(p0.x, p2.x) >= 1.0f)
+            continue;
+        bool isLeft = max(p0.x, p2.x) <= 0.0f;
+        if (!isLeft || abs(height) < 1.0f)
+            heights += max(vec2(height, -height), vec2(0.0f));
+        if (isLeft) {
+            area += height;
+            continue;
+        }
+
+        vec2 d = p2 - p0;
+        if (onlyLines) {
+            // How much of the pixel is on the right side of the line, on average
+            vec2 x = p0.x + (vec2(top, bottom) - p0.y) * d.x / d.y, inside = clamp(x, 0.0f, 1.0f), sums = min(x, 0.0f) + inside * (1.0f - 0.5f * inside);
+            float width = x.y - x.x;
+            area += height * (abs(width) > 0.001f ? (sums.y - sums.x) / width : 1.0f - inside.x);
+            continue;
+        }
+
+        // The part of the curve that is inside of the pixel
+        vec2 p1 = p01.zw * scale - pixel, a = p0 - 2.0f * p1 + p2, b = p1 - p0, ends = clamp(vec2(p0.x, p2.x), 0.0f, 1.0f);
+        float t1 = findPosition(a.y, b.y, p0.y - top, d.y, 0.0f), t2 = findPosition(a.y, b.y, p0.y - bottom, d.y, 1.0f);
+        float u1 = p0.x == ends.x ? t1 : clamp(findPosition(a.x, b.x, p0.x - ends.x, d.x, 0.0f), t1, t2);
+        float u2 = p2.x == ends.y ? t2 : clamp(findPosition(a.x, b.x, p0.x - ends.y, d.x, 1.0f), t1, t2), t = u2 - u1;
+        vec2 start = clamp((a * u1 + 2.0f * b) * u1 + p0, vec2(0.0f), vec2(1.0f)), end = clamp((a * u2 + 2.0f * b) * u2 + p0, vec2(0.0f), vec2(1.0f));
+        float y1 = u1 > t1 ? start.y : top, y2 = u2 < t2 ? end.y : bottom;
+
+        // What is next to a straight line, then the area between that and the curve, and then where the curve is on the left side of the pixel
+        area += (y2 - y1) * (1.0f - (start.x + end.x) * 0.5f) - (b.x * d.y - b.y * d.x) * t * t * t / 3.0f;
+        area += (p0.x < 0.0f ? y1 - top : 0.0f) + (p2.x < 0.0f ? bottom - y2 : 0.0f);
+    }
+
+    area = abs(area);
+    area = uniforms.lineLength != 0.0f ? 1.0f - abs(mod(area, 2.0f) - 1.0f) : min(area, 1.0f); // even-odd or non-zero
+    return (cell.w & OVERLAPS) != 0 && max(heights.x, heights.y) > 1.01f ? getOverlapCoverage(area, pixel, scale) : area; // edges that are connected are never higher than the pixel
+}
+
+vec4 shade(bool hasPaths)
+{
+    pathCoverage = hasPaths && cell.w != 0 ? getPathCoverage() : 1.0f;
+    vec4 colour = hasPaths && uniforms.type == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
+    return colour * getCoverage(sdRoundedRect(scissorPos, uniforms.scissorExtent, uniforms.scissorRadius) - 0.04f);
 }
 
 #    ifdef __METAL_VERSION__
 };
 
-fragment vec4 fragmentShader(VertexOutput in [[stage_in]], constant Uniforms* calls [[buffer(0)]], texture2d<float> image [[texture(0)]], sampler settings [[sampler(0)]])
+fragment vec4 fragmentShader(VertexOutput in [[stage_in]], constant vec4& view [[buffer(0)]], constant Uniforms* calls [[buffer(1)]], device const vec4* points [[buffer(2)]],
+    texture2d<float> image [[texture(0)]], sampler settings [[sampler(0)]])
 {
-    return FragmentShader { calls[in.callIndex], { image, settings }, in.texCoords, in.localPos }.shade();
+    return FragmentShader { calls[in.callIndex], { image, settings }, view, points, in.gl_Position, in.texCoords, in.localPos, in.cell, 1.0f }.shade(false);
 }
 
-fragment vec4 singleFragmentShader(VertexOutput in [[stage_in]], constant Uniforms& call [[buffer(1)]], texture2d<float> image [[texture(0)]], sampler settings [[sampler(0)]])
+fragment vec4 pathFragmentShader(VertexOutput in [[stage_in]], constant vec4& view [[buffer(0)]], constant Uniforms* calls [[buffer(1)]], device const vec4* points [[buffer(2)]],
+    texture2d<float> image [[texture(0)]], sampler settings [[sampler(0)]])
 {
-    return FragmentShader { call, { image, settings }, in.texCoords, in.localPos }.shade();
+    return FragmentShader { calls[in.callIndex], { image, settings }, view, points, in.gl_Position, in.texCoords, in.localPos, in.cell, 1.0f }.shade(true);
+}
+
+fragment vec4 singleFragmentShader(VertexOutput in [[stage_in]], constant vec4& view [[buffer(0)]], constant Uniforms& call [[buffer(3)]], device const vec4* points [[buffer(2)]],
+    texture2d<float> image [[texture(0)]], sampler settings [[sampler(0)]])
+{
+    return FragmentShader { call, { image, settings }, view, points, in.gl_Position, in.texCoords, in.localPos, in.cell, 1.0f }.shade(false);
 }
 #    else
 void main()
 {
-    outColour = shade();
+#        ifdef PATHS
+    outColour = shade(true);
+#        else
+    outColour = shade(false);
+#        endif
 }
 #    endif
 #endif // FRAGMENT_SHADER

@@ -252,16 +252,6 @@ private:
         });
     }
 
-    // For the render thread, after a frame with blurry paths. This doesn't start over for every frame, because then something
-    // that never stops zooming would keep everything else blurry as well
-    void sharpenLater()
-    {
-        MessageManager::callAsync([_this = Component::SafePointer<VZSurface>(&surface)] {
-            if (_this && !_this->impl->isTimerRunning())
-                _this->impl->startTimer(200);
-        });
-    }
-
     void timerCallback() override
     {
         stopTimer();
@@ -617,8 +607,6 @@ private:
             currentRenderer->draw(frame->graphics);
             currentRenderer->endFrame();
             recycle(std::move(frame));
-            if (currentRenderer->isBlurry())
-                sharpenLater();
 
             if (showFrameTimes) {
                 backend.endTimer();

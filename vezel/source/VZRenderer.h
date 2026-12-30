@@ -28,9 +28,6 @@ public:
     void beginFrame(float width, float height, float pixelRatio, bool clear, std::vector<juce::Rectangle<int>> areas);
     void endFrame();
 
-    // While zooming, paths keep the triangles of an earlier scale. If the last frame did that, draw another one when the zooming stops
-    bool isBlurry() const;
-
     void draw(VZGraphics const& graphics);
 
 private:

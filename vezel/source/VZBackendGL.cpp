@@ -69,13 +69,11 @@ void main()
 #if !JUCE_OPENGL_ES
 static constexpr auto glslVersion = "#version 150 core\n";
 static constexpr GLint requiredMinorVersion = 2;
-static constexpr GLenum primitiveRestart = GL_PRIMITIVE_RESTART;
 static constexpr GLenum pixelFormat = GL_BGRA;
 static constexpr GLenum timeElapsed = GL_TIME_ELAPSED;
 #else
 static constexpr auto glslVersion = "#version 300 es\n";
 static constexpr GLint requiredMinorVersion = 0;
-static constexpr GLenum primitiveRestart = GL_PRIMITIVE_RESTART_FIXED_INDEX;
 static constexpr GLenum pixelFormat = GL_RGBA; // doesn't always support BGRA, so we swap red and blue ourselves
 static constexpr GLenum timeElapsed = GL_TIME_ELAPSED_EXT;
 #endif
@@ -101,6 +99,7 @@ public:
         if (!compiled)
             return;
 
+        pathShader = createShader(shaderSource, "#define PATHS\n", error);
         singleShader = createShader(shaderSource, "#define SINGLE_CALL\n", error);
         solidShader = createShader(shaderSource, "#define SOLID_COLOUR\n", error);
         blitProgram = createProgram(blitShaderSource, {}, { "position" }, error);
@@ -109,18 +108,15 @@ public:
             return;
         }
 
-        glGenVertexArrays(1, &vertexArray);
-        for (auto* buffer : { &vertexBuffer, &vertexCallBuffer, &indexBuffer, &uniformBuffer })
-            glGenBuffers(1, &buffer->id);
+        limitPointCapacity(maxImageSize * pointsPerRow);
 
+        // Only has indices, the shader finds everything else
+        glGenBuffers(1, &uniformBuffer.id);
+        glGenBuffers(1, &indexBuffer);
+        glGenVertexArrays(1, &vertexArray);
         glBindVertexArray(vertexArray);
-        for (int i = 0; i < 3; i++)
-            glEnableVertexAttribArray(i);
-        glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer.id);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(VZVertex), nullptr);
-        glVertexAttribPointer(1, 4, GL_SHORT, GL_TRUE, sizeof(VZVertex), reinterpret_cast<void*>(offsetof(VZVertex, u)));
-        glBindBuffer(GL_ARRAY_BUFFER, vertexCallBuffer.id);
-        glVertexAttribIPointer(2, 1, GL_UNSIGNED_SHORT, 0, nullptr);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBuffer);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(chunkIndices), chunkIndices.data(), GL_STATIC_DRAW);
 
         constexpr float corners[] = { -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f };
         glGenVertexArrays(1, &blitVertexArray);
@@ -139,18 +135,19 @@ public:
 
     ~GLBackend() override
     {
-        for (auto const program : { normalShader.program, singleShader.program, solidShader.program, blitProgram })
+        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, solidShader.program, blitProgram })
             glDeleteProgram(program);
-        for (auto const buffer : { vertexBuffer.id, vertexCallBuffer.id, indexBuffer.id, uniformBuffer.id, blitBuffer })
+        for (auto const buffer : { indexBuffer, uniformBuffer.id, blitBuffer })
             glDeleteBuffers(1, &buffer);
         for (auto const array : { vertexArray, blitVertexArray })
             glDeleteVertexArrays(1, &array);
         for (auto const& [id, texture] : textures)
             glDeleteTextures(1, &texture.texture);
         glDeleteTextures(1, &emptyTexture.texture);
+        glDeleteTextures(1, &pointTexture);
         glDeleteQueries(1, &timerQuery);
         deleteFramebuffer(framebuffer);
-        deleteFramebuffer(layerFramebuffer);
+        glDeleteFramebuffers(1, &layerFramebuffer);
     }
 
     bool isValid() const { return emptyTexture.texture != 0; }
@@ -201,22 +198,9 @@ public:
         Framebuffer newFramebuffer { .texture = createTexture(juce::Image::ARGB, width, height, 0, nullptr).texture };
         glGenFramebuffers(1, &newFramebuffer.id);
         glBindFramebuffer(GL_FRAMEBUFFER, newFramebuffer.id);
-        glGenRenderbuffers(1, &newFramebuffer.stencil);
-        glBindRenderbuffer(GL_RENDERBUFFER, newFramebuffer.stencil);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, newFramebuffer.texture, 0);
-
-        // Some graphics cards need a depth buffer along with the stencil
-        bool complete = false;
-        for (auto const& [format, attachment] : { std::pair<GLenum, GLenum>(GL_STENCIL_INDEX8, GL_STENCIL_ATTACHMENT), std::pair<GLenum, GLenum>(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT) }) {
-            glRenderbufferStorage(GL_RENDERBUFFER, format, width, height);
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER, newFramebuffer.stencil);
-            complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-            if (complete)
-                break;
-        }
-
+        auto const complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         glBindFramebuffer(GL_FRAMEBUFFER, screenFramebuffer);
-        glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
         if (complete) {
             std::swap(framebuffer, newFramebuffer);
@@ -276,37 +260,24 @@ public:
     {
         if (hasBatches()) {
             glEnable(GL_SCISSOR_TEST);
-            glEnable(GL_CULL_FACE);
-            glCullFace(GL_BACK);
-            glFrontFace(GL_CCW);
+            glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_STENCIL_TEST);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glActiveTexture(GL_TEXTURE0);
-
-            if (hasStencilFills())
-                clearStencil(areas);
 
             // The bound range always spans a whole uniform block, so the buffer has to as well
             auto const blockSize = callsPerBlock * sizeof(Uniforms);
             auto const numBlocks = (uniforms.size() + callsPerBlock - 1) / callsPerBlock;
             uniformBuffer.upload(GL_UNIFORM_BUFFER, uniforms.data(), uniforms.size() * sizeof(Uniforms), numBlocks * blockSize);
 
+            arrange();
+            uploadPointTexture();
             glBindVertexArray(vertexArray);
-            arrangedIndices.resize(getNumIndices());
-            arrangeIndices(arrangedIndices.data());
-            indexBuffer.upload(GL_ELEMENT_ARRAY_BUFFER, arrangedIndices.data(), arrangedIndices.size() * sizeof(uint32_t));
-            vertexCallBuffer.upload(GL_ARRAY_BUFFER, vertexCalls.data(), numVertices * sizeof(uint16_t));
-            vertexBuffer.upload(GL_ARRAY_BUFFER, vertices.data(), numVertices * sizeof(VZVertex));
-
-            glEnable(primitiveRestart);
-#if !JUCE_OPENGL_ES
-            glPrimitiveRestartIndex(stripEnd); // GLES always takes the highest index
-#endif
 
             drawLayers([&](Pass const& pass) {
                 juce::Rectangle<int> const bounds(pass.width, pass.height);
-                bindLayerFramebuffer(findImage(pass.image)->texture, bounds);
+                bindLayerFramebuffer(findImage(pass.image)->texture);
                 clear(juce::Colours::transparentBlack);
                 glEnable(GL_SCISSOR_TEST);
                 drawPass(pass, bounds, { &bounds, 1 });
@@ -315,18 +286,17 @@ public:
             drawPass(passes.front(), framebufferBounds, areas);
 
             glBlendEquation(GL_FUNC_ADD);
-            glDisable(primitiveRestart);
             glBindVertexArray(0);
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
-            glDisable(GL_CULL_FACE);
             glUseProgram(0);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, 0);
         }
 
         clearBatches();
         addDamage(areas);
         uniforms.clear();
-        numVertices = 0;
     }
 
     // Measures one frame at a time, because the result arrives later
@@ -370,12 +340,12 @@ private:
     };
 
     struct Framebuffer {
-        GLuint id = 0, texture = 0, stencil = 0;
+        GLuint id = 0, texture = 0;
     };
 
     struct Shader {
         GLuint program = 0;
-        GLint viewSize = -1, texture = -1, singleCall = -1, colour = -1;
+        GLint view = -1, texture = -1, singleCall = -1, colour = -1, points = -1, firstChunk = -1;
     };
 
     struct Buffer {
@@ -396,17 +366,19 @@ private:
 
     Shader createShader(juce::String const& source, std::string const& option, juce::String& error) const
     {
-        auto const program = createProgram(source.toRawUTF8(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n" + option, { "position", "tcoord", "call" }, error);
+        auto const program = createProgram(source.toRawUTF8(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + option, {}, error);
         if (!program)
             return {};
 
         glUniformBlockBinding(program, glGetUniformBlockIndex(program, "Calls"), 0);
         return {
             .program = program,
-            .viewSize = glGetUniformLocation(program, "viewSize"),
+            .view = glGetUniformLocation(program, "view"),
             .texture = glGetUniformLocation(program, "tex"),
             .singleCall = glGetUniformLocation(program, "singleCall"),
-            .colour = glGetUniformLocation(program, "solidColour")
+            .colour = glGetUniformLocation(program, "solidColour"),
+            .points = glGetUniformLocation(program, "points"),
+            .firstChunk = glGetUniformLocation(program, "firstChunk")
         };
     }
 
@@ -498,10 +470,45 @@ private:
         return texture;
     }
 
+    // A shader can only read textures here, not buffers
+    void growPoints(int const capacity) override
+    {
+        std::vector<VZPoint> newPoints(static_cast<size_t>(capacity));
+        movePoints(newPoints.data(), capacity);
+        pointCopy = std::move(newPoints);
+    }
+
+    // Only the new points
+    void uploadPointTexture()
+    {
+        glActiveTexture(GL_TEXTURE1);
+        if (!pointTexture) {
+            glGenTextures(1, &pointTexture);
+            glBindTexture(GL_TEXTURE_2D, pointTexture);
+            for (auto const filter : { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER })
+                glTexParameteri(GL_TEXTURE_2D, filter, GL_NEAREST);
+        }
+
+        glBindTexture(GL_TEXTURE_2D, pointTexture);
+        setUnpackRowLength(4, 0);
+        if (std::exchange(textureCapacity, pointCapacity) != pointCapacity)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, pointsPerRow, pointCapacity / pointsPerRow, 0, GL_RGBA, GL_FLOAT, nullptr);
+
+        uploadPoints([this](int first, int n) {
+            while (n > 0) {
+                // A part of a row, or as many whole ones as possible
+                auto const x = first % pointsPerRow, rows = x == 0 ? std::max(1, n / pointsPerRow) : 1;
+                auto const width = std::min(n, pointsPerRow - x);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, x, first / pointsPerRow, width, rows, GL_RGBA, GL_FLOAT, pointCopy.data() + first);
+                first += width * rows;
+                n -= width * rows;
+            }
+        });
+        glActiveTexture(GL_TEXTURE0);
+    }
     static void deleteFramebuffer(Framebuffer const& framebuffer)
     {
         glDeleteFramebuffers(1, &framebuffer.id);
-        glDeleteRenderbuffers(1, &framebuffer.stencil);
         glDeleteTextures(1, &framebuffer.texture);
     }
 
@@ -524,45 +531,10 @@ private:
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     }
 
-    // glClear() makes some tile-based GPUs load and store the whole framebuffer, even with a scissor
-    void clearStencil(std::span<juce::Rectangle<int> const> const areas)
-    {
-        glEnable(GL_STENCIL_TEST);
-        glStencilMask(0xff);
-        glStencilFunc(GL_ALWAYS, 0, 0xff);
-        glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
-        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-
-        glUseProgram(blitProgram);
-        glBindTexture(GL_TEXTURE_2D, emptyTexture.texture);
-        glBindVertexArray(blitVertexArray);
-        for (auto const& area : areas) {
-            setScissor(area);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        }
-
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glDisable(GL_STENCIL_TEST);
-    }
-
     Texture const* findImage(int const image) const
     {
         auto const it = textures.find(image);
         return it != textures.end() ? &it->second : nullptr;
-    }
-
-    uint32_t addVertices(std::span<VZVertex const> const newVertices) override
-    {
-        auto const first = numVertices;
-        numVertices += static_cast<int>(newVertices.size());
-        if (static_cast<size_t>(numVertices) > vertices.size()) {
-            vertices.resize(numVertices * 2 + 4096);
-            vertexCalls.resize(vertices.size());
-        }
-
-        std::memcpy(vertices.data() + first, newVertices.data(), newVertices.size_bytes());
-        std::fill_n(vertexCalls.data() + first, newVertices.size(), static_cast<uint16_t>(uniforms.size() % callsPerBlock));
-        return first;
     }
 
     std::pair<Uniforms&, int> addUniforms(Batch& batch) override
@@ -596,11 +568,13 @@ private:
 
     void drawPass(Pass const& pass, juce::Rectangle<int> const bounds, std::span<juce::Rectangle<int> const> const areas)
     {
+        auto const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
         glViewport(0, 0, bounds.getWidth(), bounds.getHeight());
-        for (auto const* shader : { &solidShader, &singleShader, &normalShader }) {
+        for (auto const* shader : { &solidShader, &singleShader, &pathShader, &normalShader }) {
             glUseProgram(shader->program);
             glUniform1i(shader->texture, 0);
-            glUniform2f(shader->viewSize, static_cast<float>(bounds.getWidth()) * getPixelWidth(), static_cast<float>(bounds.getHeight()) * getPixelHeight());
+            glUniform1i(shader->points, 1);
+            glUniform4f(shader->view, width * getPixelWidth(), height * getPixelHeight(), 1.0f / width, 1.0f / height);
         }
 
         bound = {};
@@ -610,23 +584,12 @@ private:
         targetHeight = framebufferBounds.getHeight();
     }
 
-    void bindLayerFramebuffer(GLuint const texture, juce::Rectangle<int> const bounds)
+    void bindLayerFramebuffer(GLuint const texture)
     {
-        auto& target = layerFramebuffer;
-        if (!target.id) {
-            glGenFramebuffers(1, &target.id);
-            glGenRenderbuffers(1, &target.stencil);
-        }
-
-        glBindFramebuffer(GL_FRAMEBUFFER, target.id);
+        if (!layerFramebuffer)
+            glGenFramebuffers(1, &layerFramebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, layerFramebuffer);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-        if (!layerStencilBounds.contains(bounds)) {
-            layerStencilBounds = layerStencilBounds.getUnion(bounds);
-            glBindRenderbuffer(GL_RENDERBUFFER, target.stencil);
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, layerStencilBounds.getWidth(), layerStencilBounds.getHeight());
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, target.stencil);
-            glBindRenderbuffer(GL_RENDERBUFFER, 0);
-        }
     }
 
     void prepareToDraw(Batch const& batch) override
@@ -650,10 +613,10 @@ private:
             glBindBufferRange(GL_UNIFORM_BUFFER, 0, uniformBuffer.id, batch.uniformBlock * blockSize, blockSize);
         }
 
-        auto const program = (batch.solidColour ? solidShader : batch.singleCall >= 0 ? singleShader : normalShader).program;
-        if (bound.program != program) {
-            bound.program = program;
-            glUseProgram(program);
+        auto const& shader = getShader(batch);
+        if (bound.program != shader.program) {
+            bound.program = shader.program;
+            glUseProgram(shader.program);
         }
 
         if (bound.image != batch.image) {
@@ -663,57 +626,36 @@ private:
         }
     }
 
-    static void drawIndices(Batch const& batch, int const part = 0)
+    Shader const& getShader(Batch const& batch) const
     {
-        auto const offset = batch.offsets[part] * sizeof(uint32_t);
-        glDrawElements(GL_TRIANGLE_STRIP, batch.offsets[part + 1] - batch.offsets[part], GL_UNSIGNED_INT, reinterpret_cast<void*>(offset));
+        return batch.solidColour ? solidShader : batch.singleCall >= 0 ? singleShader : batch.hasPaths ? pathShader : normalShader;
     }
 
     void draw(Batch const& batch) override
     {
+        auto const& shader = getShader(batch);
         if (auto const& colour = batch.solidColour)
-            glUniform4f(solidShader.colour, colour->getFloatRed(), colour->getFloatGreen(), colour->getFloatBlue(), 1.0f);
+            glUniform4f(shader.colour, colour->getFloatRed(), colour->getFloatGreen(), colour->getFloatBlue(), 1.0f);
         else if (batch.singleCall >= 0)
-            glUniform1i(singleShader.singleCall, batch.singleCall);
-        drawIndices(batch);
+            glUniform1i(shader.singleCall, batch.singleCall);
+        glUniform1i(shader.firstChunk, batch.firstChunk);
+        glDrawElementsInstanced(GL_TRIANGLES, batch.chunkSize * 6, GL_UNSIGNED_SHORT, nullptr, batch.numChunks);
     }
 
-    void drawStencilFills(Batch const& batch) override
-    {
-        // Count how many times the shapes go around every pixel, without drawing anything
-        glEnable(GL_STENCIL_TEST);
-        glStencilFunc(GL_ALWAYS, 0, 0xff);
-        glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
-        glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
-        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-        glDisable(GL_CULL_FACE);
-        drawIndices(batch, 0);
-        glEnable(GL_CULL_FACE);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    static constexpr int pointsPerRow = 2048; // every GPU supports textures that are this wide
 
-        // Draw the fringes, but only outside of the shapes
-        GLuint const mask = batch.evenOdd ? 1 : 0xff;
-        glStencilFunc(GL_EQUAL, 0, mask);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-        drawIndices(batch, 1);
-
-        // Fill the shapes, and set the stencil back to 0
-        glStencilFunc(GL_NOTEQUAL, 0, mask);
-        glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
-        drawIndices(batch, 2);
-
-        glDisable(GL_STENCIL_TEST);
-    }
-
-    Shader normalShader, singleShader, solidShader;
-    Buffer vertexBuffer, vertexCallBuffer, indexBuffer, uniformBuffer;
-    GLuint vertexArray = 0;
+    Shader normalShader, pathShader, singleShader, solidShader;
+    Buffer uniformBuffer;
+    GLuint vertexArray = 0, indexBuffer = 0;
+    GLuint pointTexture = 0;
+    int textureCapacity = 0;
+    std::vector<VZPoint> pointCopy; // what is in the texture
     GLuint blitProgram = 0, blitVertexArray = 0, blitBuffer = 0;
     GLint screenFramebuffer = 0;
     int callsPerBlock = 0; // how many uniforms fit in a uniform block
 
-    Framebuffer framebuffer, layerFramebuffer;
-    juce::Rectangle<int> layerStencilBounds;
+    Framebuffer framebuffer;
+    GLuint layerFramebuffer = 0; // its texture is that of the layers that get drawn now
     int targetHeight = 0; // of what we're drawing to now
     float presentedCornerRadius = 0.0f;
     std::unordered_map<int, Texture> textures;
@@ -723,11 +665,7 @@ private:
     enum class TimerState { Idle, Active, Pending } timerState = TimerState::Idle;
 
     // The frame we're currently drawing
-    std::vector<VZVertex> vertices;
-    std::vector<uint16_t> vertexCalls; // for every vertex, the index of its uniforms within the block
-    std::vector<uint32_t> arrangedIndices; // in the order of the batches
     std::vector<Uniforms> uniforms;
-    int numVertices = 0;
 
     struct {
         std::optional<juce::BlendMode> blendMode;

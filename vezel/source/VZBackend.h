@@ -122,34 +122,79 @@ struct VZScissor {
 
     // Everything gets drawn once for each of these, also in physical pixels. There is no limit if this is null
     std::shared_ptr<juce::RectangleList<int> const> parts;
-};
 
-struct VZBounds {
-    float x1 = 1e6f, y1 = 1e6f, x2 = -1e6f, y2 = -1e6f; // empty
-
-    void include(auto const& points)
+    juce::Rectangle<float> getBounds() const
     {
-        for (auto const& p : points)
-            *this = { std::min(x1, p.x), std::min(y1, p.y), std::max(x2, p.x), std::max(y2, p.y) };
+        return juce::Rectangle<float>().expanded(extent[0], extent[1]).transformedBy(transform);
     }
 };
 
-// The texture coordinates are fixed point, with 1.0 as 1 << 14
-struct VZVertex {
-    float x, y;
-    int16_t u, v, s, t;
+struct VZBounds {
+    float x1 = 1e30f, y1 = 1e30f, x2 = -1e30f, y2 = -1e30f; // empty
+
+    void include(VZBounds const& other)
+    {
+        *this = { std::min(x1, other.x1), std::min(y1, other.y1), std::max(x2, other.x2), std::max(y2, other.y2) };
+    }
+
+    bool intersects(VZBounds const& other) const
+    {
+        return x1 < other.x2 && x2 > other.x1 && y1 < other.y2 && y2 > other.y1;
+    }
 };
 
-// A contiguous part of a flattened path, with the triangle fan that fills it and the triangle strip of its outline
-struct VZSubpath {
-    int first = 0;
-    int numPoints = 0;
-    int numBevels = 0;
-    std::span<VZVertex const> fill;
-    std::span<VZVertex const> stroke;
-    bool reversed = false;
-    bool closed = false;
-    bool convex = false;
+// The shaders read all shapes from these:
+// - Quads have two: the position of the left, top, right and bottom side, and then the texture coordinates there
+// - Lines have one for each part, see VZLineFlags
+// - Cells of a path also have two: their position in the same way, and then the first curve, the number of curves, the winding on
+//   their left side, and VZCellFlags. Curves have two for their start, control and end point
+struct VZPoint {
+    float x, y, z, w;
+};
+
+// `w` of the points of a line. `z` is only for custom shaders, it goes from 0 to 1 along the line
+namespace VZLineFlags {
+inline constexpr float Start = 1; // the line starts here
+inline constexpr float End = 2; // the line ends at the next point
+inline constexpr float Corner = 4; // there are extra points for this corner. The others are almost straight
+inline constexpr float Part = 8; // this is one of those, or for a cap: `x` is how many points back the corner is. `y` is which part of it this is, or -1 for the inside
+inline constexpr float Hidden = 16; // only for the points before and after it
+inline constexpr float PartCount = 32; // the rest is how many parts the corner has
+}
+
+namespace VZLineStyle {
+enum {
+    Mitered = 1 << 0,
+    RoundJoint = 1 << 1,
+    SquareCap = 1 << 2,
+    RoundCap = 1 << 3,
+    Separate = 1 << 4 // none of its parts are on top of each other
+};
+}
+
+namespace VZCellFlags {
+inline constexpr float Visible = 1;
+inline constexpr float Swapped = 2; // the curves have x and y the other way around
+inline constexpr float OnlyLines = 4; // these have one point, for both ends
+inline constexpr float Overlaps = 8; // the winding of its curves changes by more than one
+}
+
+// A shape in the memory of the GPU, from VZBackend::store(). The shaders move it to where it gets drawn
+struct VZGeometry {
+    enum class Kind : uint8_t { Quads, Line, Cells };
+
+    Kind kind = Kind::Quads;
+    int numParts = 0; // quads, points of a line, or cells
+    int numCurvePoints = 0; // these are before the cells
+    int numInnerParts = 0; // the last cells, which don't have curves
+    float innerArea = 0.0f; // of those
+    uint64_t address = 0;
+    VZBounds bounds; // without the width of a line
+
+    int getNumPoints() const
+    {
+        return kind == Kind::Line ? numParts : numCurvePoints + numParts * 2;
+    }
 };
 
 class VZBackend;
@@ -184,6 +229,16 @@ public:
     virtual void setVsyncEnabled(bool shouldBeEnabled) = 0;
 };
 
+// How a frame gets to the screen:
+//
+// 1. store() copies the points of new shapes to the memory of the GPU. Shapes that are still there from an earlier frame skip this
+// 2. draw() adds a call: which points to use, and the uniforms with the transform, paint and clip region. Calls that need the same
+//    settings on the GPU go in one batch, also if there's something in between that they don't overlap with
+// 3. arrange() cuts every shape into chunks of up to 16 parts
+// 4. Every batch is one instanced draw, with a chunk per instance. There are no vertex buffers: the vertex shader finds the chunk, and
+//    then reads the points to know where its corners are
+// 5. Textures for layers get drawn before the framebuffer that uses them. present() copies what changed to the window
+//
 // Draws shapes with Metal or OpenGL, and combines them into as few draws as possible.
 // Everything in here has to be called from the render thread, except for creating a context
 class VZBackend {
@@ -252,6 +307,33 @@ public:
         areas.push_back(area);
     }
 
+    // Puts small images next to each other in a larger one
+    struct Rows {
+        // Returns nothing if there is no space
+        std::optional<juce::Point<int>> add(int const width, int const height, int const maxWidth, int const maxHeight)
+        {
+            if (next.x + width > maxWidth) {
+                next = { 0, getHeight() };
+                rowHeight = 0;
+            }
+            if (next.y + height > maxHeight)
+                return std::nullopt;
+
+            auto const position = next;
+            next.x += width;
+            rowHeight = std::max(rowHeight, height);
+            return position;
+        }
+
+        int getHeight() const
+        {
+            return next.y + rowHeight;
+        }
+
+        juce::Point<int> next;
+        int rowHeight = 0;
+    };
+
     // Everything until endLayer() goes to a separate texture, but only what is inside of this area, in physical pixels
     void beginLayer(juce::Rectangle<int> const area)
     {
@@ -263,17 +345,11 @@ public:
                 passes.push_back({ .image = reserveImage() });
 
             auto& pass = passes[index];
-            if (pass.nextX + area.getWidth() > framebufferBounds.getWidth()) {
-                pass.nextX = 0;
-                pass.nextY += pass.rowHeight;
-                pass.rowHeight = 0;
-            }
-            if (pass.nextY > 0 && pass.nextY + area.getHeight() > maxHeight)
+            auto const position = pass.rows.add(area.getWidth(), area.getHeight(), framebufferBounds.getWidth(), std::max(maxHeight, area.getHeight()));
+            if (!position)
                 continue;
 
-            layers.push_back({ area, juce::Point(pass.nextX, pass.nextY) - area.getPosition(), calls.size(), index });
-            pass.nextX += area.getWidth();
-            pass.rowHeight = std::max(pass.rowHeight, area.getHeight());
+            layers.push_back({ area, *position - area.getPosition(), calls.size(), index });
             return;
         }
     }
@@ -302,74 +378,98 @@ public:
     virtual void endTimer() = 0;
     virtual std::optional<double> getTimerResult() = 0;
 
-    // A fill that covers more than this many points gets its own draw, so the GPU can load its uniforms ahead of time
+    // Copies the points to the memory of the GPU, `address` gets filled in. They stay there until a lot of others need the space
+    void store(VZGeometry& geometry, std::span<VZPoint const> const first, std::span<VZPoint const> const second = {})
+    {
+        if (first.size() + second.size() > static_cast<size_t>(maxPointCapacity / 8)) {
+            jassertfalse; // this is much too large to draw
+            geometry = {};
+            return;
+        }
+
+        auto* const target = addPoints(first.size() + second.size(), geometry.address);
+        std::ranges::copy(first, target);
+        std::ranges::copy(second, target + first.size());
+    }
+
+    // Returns false if it isn't there anymore. Otherwise it stays there for at least this frame
+    bool keep(VZGeometry& geometry)
+    {
+        if (geometry.address < oldestPoint || geometry.address + static_cast<uint64_t>(pointCapacity) <= nextPoint)
+            return false;
+
+        // It's about to be overwritten, so give it a new place
+        if (geometry.address + static_cast<uint64_t>(pointCapacity / 2) <= nextPoint) {
+            auto const* const source = points + getIndex(geometry.address);
+            keptPoints.assign(source, source + geometry.getNumPoints());
+            store(geometry, keptPoints);
+        }
+        return true;
+    }
+
+    // A shape that covers more than this many points gets its own draw, so the GPU can load its uniforms ahead of time
     static constexpr float singleFillArea = 150.0f * 150.0f;
 
     struct Style {
         VZPaint const& paint;
         VZScissor const& scissor;
         juce::BlendMode blendMode;
-        float fringeWidth;
         VZShader::Parameters const* parameters = nullptr; // only for custom shaders
-        bool opaque = false; // if it fully covers every pixel it touches, so it doesn't need blending
-        bool evenOdd = false; // only for fills
+        bool opaque = false; // if it fully covers every pixel it touches (or only on the inside of a path), so it doesn't need blending
+        bool evenOdd = false; // only for cells
+        float lineWidth = 0.0f; // after the transform, just like the length
+        float lineLength = 0.0f; // only for custom shaders, relative to half of the width
+        float miterLimit = 0.0f;
+        int lineStyle = 0; // VZLineStyle
     };
 
-    void drawFill(Style const& style, std::span<VZSubpath const> const subpaths, VZBounds const& bounds, juce::AffineTransform const& transform = {})
+    void draw(Style const& style, VZGeometry const& geometry, juce::AffineTransform const& transform)
     {
-        auto const fringe = style.fringeWidth;
-        auto const stencil = subpaths.size() != 1 || !subpaths[0].convex;
-        auto const single = !stencil && (bounds.x2 - bounds.x1) * (bounds.y2 - bounds.y1) > singleFillArea;
+        if (geometry.numParts == 0 || transform.isSingularity())
+            return;
 
-        Call call;
-        call.offsets[0] = numIndices;
-        for (auto const& subpath : subpaths)
-            addFan(subpath.fill);
-        call.offsets[1] = numIndices;
-        for (auto const& subpath : subpaths)
-            addStrip(subpath.stroke);
-        call.offsets[2] = numIndices;
-        if (stencil)
-            addCover(bounds);
-        call.offsets[3] = numIndices;
+        Batch newBatch { .image = style.paint.image, .blendMode = style.blendMode, .cut = style.scissor.cut, .parts = style.scissor.parts };
+        if (!layers.empty()) {
+            newBatch.partsOffset = layers.back().offset;
+            newBatch.cut = newBatch.cut.getIntersection(layers.back().area) + newBatch.partsOffset;
+        }
+        auto const& b = geometry.bounds;
+        auto const isUpright = transform.mat01 == 0.0f && transform.mat10 == 0.0f && transform.mat00 > 0.0f && transform.mat11 > 0.0f;
+        auto area = juce::Rectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2);
+        area = isUpright ? juce::Rectangle<float>(area.getX() * transform.mat00 + transform.mat02, area.getY() * transform.mat11 + transform.mat12, area.getWidth() * transform.mat00, area.getHeight() * transform.mat11) : area.transformedBy(transform);
+        if (geometry.kind == VZGeometry::Kind::Line)
+            area = area.expanded(style.lineWidth * 0.5f * std::max(1.5f, style.miterLimit) + getPixelWidth());
+        VZBounds const bounds { area.getX(), area.getY(), area.getRight(), area.getBottom() };
 
-        addCall(style, fringe, 0.0f, transform, call, stencil, single, [&] {
-            return VZBounds { bounds.x1 - fringe, bounds.y1 - fringe, bounds.x2 + fringe, bounds.y2 + fringe };
-        });
-    }
+        auto const [uniforms, uniformIndex] = addUniforms(newBatch);
+        writeUniforms(uniforms, style, transform);
 
-    void drawStroke(Style const& style, std::span<VZSubpath const> const subpaths, float const width, float const lineLength, juce::AffineTransform const& transform = {})
-    {
-        Call call;
-        call.offsets[0] = numIndices;
-        for (auto const& subpath : subpaths)
-            addStrip(subpath.stroke);
-        call.offsets[3] = numIndices;
+        auto const isLarge = [&](float const size) { return size * std::abs(transform.getDeterminant()) > singleFillArea; };
+        auto isSingle = geometry.kind == VZGeometry::Kind::Quads && geometry.numParts <= 2 && isLarge((b.x2 - b.x1) * (b.y2 - b.y1))
+            && style.paint.type != VZPaintType::DashedLine; // which is long, but doesn't cover much
 
-        addCall(style, width, lineLength, transform, call, false, false, [&] {
-            VZBounds bounds;
-            for (auto const& subpath : subpaths)
-                bounds.include(subpath.stroke);
-            return bounds;
-        });
-    }
+        // The inside of a large path doesn't need the shader for its edges. That one has to find the pixels of every cell if it's rotated
+        auto rest = geometry;
+        auto const isTurned = (transform.mat01 != 0.0f || transform.mat10 != 0.0f) && (transform.mat00 != 0.0f || transform.mat11 != 0.0f);
+        if (!isTurned && isLarge(geometry.innerArea)) {
+            rest.numParts -= geometry.numInnerParts;
+            addCall({ .geometry = rest, .bounds = bounds, .uniforms = uniformIndex }, newBatch);
+            rest.numCurvePoints += rest.numParts * 2;
+            rest.numParts = geometry.numInnerParts;
+            isSingle = true;
+        }
 
-    // Every four vertices are a strip of two triangles
-    void drawQuads(Style const& style, std::span<VZVertex const> const v)
-    {
-        Call call;
-        call.offsets[0] = numIndices;
-        addQuads(v);
-        call.offsets[3] = numIndices;
+        if (isSingle) {
+            newBatch.singleCall = uniformIndex;
+            if (style.opaque) {
+                newBatch.blendMode = juce::BlendMode::source;
+                newBatch.cut = newBatch.cut.getIntersection((style.scissor.getBounds() / getPixelWidth()).toNearestInt() + newBatch.partsOffset); // because that ignores the clip region
+                if (style.paint.type == VZPaintType::Colour)
+                    newBatch.solidColour = style.paint.innerColour;
+            }
+        }
 
-        // The first triangle of a quad is half of it, also when it is rotated
-        auto const area = v.size() == 4 ? std::abs((v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y)) : 0.0f;
-        auto const single = area > singleFillArea && style.paint.type != VZPaintType::DashedLine; // which is long, but doesn't cover much
-        addCall(style, style.fringeWidth, 0.0f, {}, call, false, single, [&] {
-            VZBounds bounds;
-            bounds.include(v);
-            return bounds;
-        });
+        addCall({ .geometry = rest, .bounds = bounds, .uniforms = uniformIndex }, newBatch);
     }
 
 protected:
@@ -387,15 +487,14 @@ protected:
         int type;
         float extent[2], strokeMultiplier, lineLength;
         float values0[4]; // the built-in shaders use two of these for the radius and feather
-        float transform[6], layerOffset[2]; // is applied to all vertices, so we can draw a cached path in another place
+        float transform[6], layerOffset[2]; // from the coordinates of the shape to the view
     };
     static_assert(sizeof(Uniforms) == 160);
 
     // One or more calls that can be drawn at once
     struct Batch {
-        bool stencil = false;
-        bool evenOdd = false;
         int singleCall = -1; // set if this is a single big fill
+        bool hasPaths = false; // if it draws cells
         std::optional<juce::Colour> solidColour; // set if that is the colour of every pixel
         int image = 0;
         juce::BlendMode blendMode = juce::BlendMode::sourceOver;
@@ -403,16 +502,18 @@ protected:
         std::shared_ptr<juce::RectangleList<int> const> parts;
         juce::Point<int> partsOffset;
         int uniformBlock = 0; // only for OpenGL
-        int offsets[4] {}; // where the shapes, the fringes and the rectangles that cover both start in the arranged indices, and the end. Only stencil fills have more than one part
+        int firstChunk = 0, numChunks = 0;
+        int chunkSize = 0; // the number of parts in the largest one
 
         // In the list of calls
         int firstCall = 0, lastCall = 0;
         int numCalls = 0;
+        VZBounds bounds;
 
         // Calls without an image can be in a batch with any image
         bool matches(Batch const& other) const
         {
-            return stencil == other.stencil && evenOdd == other.evenOdd && singleCall < 0 && other.singleCall < 0
+            return singleCall < 0 && other.singleCall < 0
                 && uniformBlock == other.uniformBlock && blendMode == other.blendMode && cut == other.cut
                 && parts == other.parts && partsOffset == other.partsOffset
                 && (image == other.image || image == 0 || other.image == 0);
@@ -424,15 +525,29 @@ protected:
         std::vector<Batch> batches;
         int image = 0;
         int width = 0, height = 0;
-        int nextX = 0, nextY = 0, rowHeight = 0; // where the next layer goes
+        Rows rows; // of the layers in it
         int numUnusedFrames = 0;
     };
 
-    // Ends a triangle strip
-    static constexpr uint32_t stripEnd = std::numeric_limits<uint32_t>::max();
+    // The GPU draws this many parts of a shape at once, so that it needs fewer instances
+    static constexpr int maxChunkSize = 16;
 
-    // Returns the index of the first one. They belong to the next call of addUniforms(), so add them before that
-    virtual uint32_t addVertices(std::span<VZVertex const> vertices) = 0;
+    // The triangles of a chunk. Every part has four corners: the left and right one at the start, and then those at the end
+    static constexpr auto chunkIndices = [] {
+        std::array<uint16_t, maxChunkSize * 6> indices {};
+        for (size_t i = 0; i < indices.size(); i++)
+            indices[i] = static_cast<uint16_t>(i / 6 * 4 + std::array { 0, 1, 2, 2, 1, 3 }[i % 6]);
+        return indices;
+    }();
+
+    // When the buffer grows, each contiguous range in the old one must still fit without wrapping in the new one
+    void limitPointCapacity(int const limit)
+    {
+        maxPointCapacity = static_cast<int>(std::bit_floor(static_cast<unsigned>(std::min(maxPointCapacity, limit))));
+    }
+
+    // Has to call movePoints() with new memory for this many points
+    virtual void growPoints(int capacity) = 0;
 
     // Returns the uniforms to write to and the index of the call, and fills in where they are
     virtual std::pair<Uniforms&, int> addUniforms(Batch& batch) = 0;
@@ -440,16 +555,10 @@ protected:
     virtual void setScissor(juce::Rectangle<int> area) = 0;
     virtual void prepareToDraw(Batch const& batch) = 0;
     virtual void draw(Batch const& batch) = 0;
-    virtual void drawStencilFills(Batch const& batch) = 0;
 
     bool hasBatches() const
     {
         return !calls.empty();
-    }
-
-    bool hasStencilFills() const
-    {
-        return std::ranges::any_of(passes.front().batches, &Batch::stencil);
     }
 
     // Calls the function for every pass that isn't empty, except for the first one. Starts with the deepest one, because the others use it
@@ -460,7 +569,7 @@ protected:
             if (pass.batches.empty())
                 continue;
 
-            auto const width = framebufferBounds.getWidth(), height = pass.nextY + pass.rowHeight;
+            auto const width = framebufferBounds.getWidth(), height = pass.rows.getHeight();
             if (pass.width != width || pass.height < height) {
                 deleteImage(pass.image);
                 pass.width = width;
@@ -474,13 +583,60 @@ protected:
     float getPixelWidth() const { return viewSize[0] / static_cast<float>(framebufferBounds.getWidth()); }
     float getPixelHeight() const { return viewSize[1] / static_cast<float>(framebufferBounds.getHeight()); }
 
-    // Puts the indices of every batch in one piece
-    void arrangeIndices(uint32_t* const target)
+    // Moves everything that is still there to a larger piece of memory
+    void movePoints(VZPoint* const target, int const capacity)
     {
-        int size = 0;
+        jassert(std::has_single_bit(static_cast<unsigned>(capacity)) && capacity > pointCapacity);
+        if (nextPoint > oldestPoint + static_cast<uint64_t>(pointCapacity))
+            oldestPoint = nextPoint - static_cast<uint64_t>(pointCapacity);
+
+        for (auto i = oldestPoint; i < nextPoint;) {
+            auto const index = getIndex(i);
+            auto const n = std::min(static_cast<uint64_t>(pointCapacity - index), nextPoint - i);
+            std::copy_n(points + index, n, target + getIndex(i, capacity));
+            i += n;
+        }
+        points = target;
+        pointCapacity = capacity;
+        uploadedPoint = oldestPoint;
+    }
+
+    // Calls the function with the first index and the number of points, for everything that was added since the last time
+    void uploadPoints(auto const& upload)
+    {
+        while (uploadedPoint < nextPoint) {
+            auto const index = getIndex(uploadedPoint);
+            auto const n = static_cast<int>(std::min(static_cast<uint64_t>(pointCapacity - index), nextPoint - uploadedPoint));
+            upload(index, n);
+            uploadedPoint += static_cast<uint64_t>(n);
+        }
+    }
+
+    // Makes the chunks of every batch. Those are also points: the call, the first part, the kind with the number of parts, and the first curve
+    void arrange()
+    {
+        auto const numChunks = std::accumulate(calls.begin(), calls.end(), 0, [](int const sum, Call const& call) { return sum + (call.geometry.numParts + maxChunkSize - 1) / maxChunkSize; });
+        if (numChunks == 0)
+            return;
+
+        uint64_t address = 0;
+        auto* chunk = addPoints(static_cast<size_t>(numChunks), address);
+        auto index = getIndex(address);
         for (auto& pass : passes) {
-            for (auto& batch : pass.batches)
-                arrangeIndices(batch, target, size);
+            for (auto& batch : pass.batches) {
+                batch.firstChunk = index;
+                for (int i = batch.firstCall; i >= 0; i = calls[static_cast<size_t>(i)].next) {
+                    auto const& [geometry, bounds, uniforms, next] = calls[static_cast<size_t>(i)];
+                    auto const firstCurve = getIndex(geometry.address), firstPart = firstCurve + geometry.numCurvePoints;
+                    auto const pointsPerPart = geometry.kind == VZGeometry::Kind::Line ? 1 : 2;
+                    for (int part = 0; part < geometry.numParts; part += maxChunkSize, index++) {
+                        auto const size = std::min(geometry.numParts - part, maxChunkSize);
+                        *chunk++ = { static_cast<float>(uniforms), static_cast<float>(firstPart + part * pointsPerPart), static_cast<float>(static_cast<int>(geometry.kind) + size * 4), static_cast<float>(firstCurve) };
+                        batch.chunkSize = std::max(batch.chunkSize, size);
+                    }
+                }
+                batch.numChunks = index - batch.firstChunk;
+            }
         }
     }
 
@@ -501,10 +657,7 @@ protected:
                     setScissor(part);
                     current = part;
                 }
-                if (batch.stencil)
-                    drawStencilFills(batch);
-                else
-                    draw(batch);
+                draw(batch);
             };
             if (batch.parts)
                 for (auto const& part : *batch.parts)
@@ -525,13 +678,11 @@ protected:
                 pass.width = pass.height = 0;
             }
             pass.batches.clear();
-            pass.nextX = pass.nextY = pass.rowHeight = 0;
+            pass.rows = {};
         }
         calls.clear();
-        numIndices = 0;
+        firstPointOfFrame = nextPoint;
     }
-
-    int getNumIndices() const { return numIndices; }
 
     // Has to be called for everything that changes in the framebuffer
     void addDamage(std::span<juce::Rectangle<int> const> const areas)
@@ -562,14 +713,17 @@ protected:
     float viewSize[2] {}; // of the framebuffer, in logical pixels
     int maxImageSize = 8192; // every GPU with Metal can do this, OpenGL tells us its own limit
     std::vector<Pass> passes { 1 };
+    int maxPointCapacity = 1 << 24; // the shaders can't count further with floats
+    int pointCapacity = 0;
 
 private:
     // Batches with more calls than this stay where they are, to limit the number of overlap checks
     static constexpr int maxCallsToCheck = 64;
 
     struct Call {
+        VZGeometry geometry;
         VZBounds bounds;
-        int offsets[4] {}; // where the parts of a stencil fill start, and the end. Others only use the first and the last one
+        int uniforms;
         int next = -1; // in the same batch
     };
 
@@ -580,105 +734,72 @@ private:
         size_t pass;
     };
 
-    void arrangeIndices(Batch& batch, uint32_t* const target, int& size) const
+    static int getIndex(uint64_t const address, int const capacity)
     {
-        batch.offsets[0] = size;
-        auto const numParts = batch.stencil ? 3 : 1;
-        for (int part = 0; part < numParts; part++) {
-            auto const nextPart = batch.stencil ? part + 1 : 3;
-            int i = batch.firstCall;
-            while (i >= 0) {
-                // The indices of most calls directly follow those of the previous one, so copy them together
-                auto const first = calls[i].offsets[part];
-                auto end = first;
-                while (i >= 0 && calls[i].offsets[part] == end) {
-                    end = calls[i].offsets[nextPart];
-                    i = calls[i].next;
-                }
-                std::copy_n(indices.data() + first, end - first, target + size);
-                size += end - first;
+        return static_cast<int>(address & static_cast<uint64_t>(capacity - 1));
+    }
+
+    int getIndex(uint64_t const address) const
+    {
+        return getIndex(address, pointCapacity);
+    }
+
+    // Returns where to write them, that's valid until the next call
+    VZPoint* addPoints(size_t const n, uint64_t& address)
+    {
+        // The new ones overwrite the oldest ones. Until the GPU is done with this frame and the two before it, they can't reach
+        // anything that keep() returned
+        for (;;) {
+            address = nextPoint;
+            if (pointCapacity > 0) {
+                if (auto const end = static_cast<size_t>(getIndex(address)) + n; end > static_cast<size_t>(pointCapacity))
+                    address += static_cast<uint64_t>(pointCapacity - getIndex(address));
+                if (address + n - firstPointOfFrame <= static_cast<uint64_t>(pointCapacity / 8) || pointCapacity == maxPointCapacity)
+                    break;
             }
-            batch.offsets[part + 1] = size;
+            growPoints(std::min(std::max(pointCapacity * 2, 1 << 16), maxPointCapacity));
         }
-    }
-
-    uint32_t* addIndices(size_t const n)
-    {
-        if (numIndices + n > indices.size())
-            indices.resize((numIndices + n) * 2 + 4096);
-
-        numIndices += static_cast<int>(n);
-        return indices.data() + numIndices - n;
-    }
-
-    // Everything is drawn as strips, so that calls of any kind fit in one draw. In a fan, every other triangle is empty
-    void addFan(std::span<VZVertex const> const vertices)
-    {
-        if (vertices.size() <= 3) {
-            addStrip(vertices);
-            return;
-        }
-
-        auto const n = static_cast<uint32_t>(vertices.size());
-        auto const first = addVertices(vertices);
-        auto* index = addIndices(n * 2 - 3);
-        *index++ = first + 1;
-        *index++ = first + 2;
-        for (uint32_t i = 3; i < n; i++) {
-            *index++ = first;
-            *index++ = first + i;
-        }
-        *index = stripEnd;
-    }
-
-    void addStrip(std::span<VZVertex const> const vertices)
-    {
-        if (vertices.size() < 3)
-            return;
-
-        auto const first = addVertices(vertices);
-        auto* const index = addIndices(vertices.size() + 1);
-        std::iota(index, index + vertices.size(), first);
-        index[vertices.size()] = stripEnd;
-    }
-
-    // The rectangle that fills everything inside of the stencil
-    void addCover(VZBounds const& bounds)
-    {
-        constexpr int16_t half = 1 << 13, one = 1 << 14;
-        VZVertex const cover[4] = {
-            { bounds.x2, bounds.y2, half, one, 0, 0 },
-            { bounds.x2, bounds.y1, half, one, 0, 0 },
-            { bounds.x1, bounds.y2, half, one, 0, 0 },
-            { bounds.x1, bounds.y1, half, one, 0, 0 }
-        };
-        addStrip(cover);
-    }
-
-    void addQuads(std::span<VZVertex const> const vertices)
-    {
-        auto vertex = addVertices(vertices);
-        auto* index = addIndices(vertices.size() / 4 * 5);
-        for (size_t i = 0; i < vertices.size(); i += 4, index += 5) {
-            for (int corner = 0; corner < 4; corner++)
-                index[corner] = vertex++;
-            index[4] = stripEnd;
-        }
+        nextPoint = address + n;
+        return points + getIndex(address);
     }
 
     size_t getCurrentPass() const { return layers.empty() ? 0 : layers.back().pass; }
 
-    void writeUniforms(Uniforms& uniforms, Style const& style, float const lineWidth, float const lineLength, juce::AffineTransform const& transform) const
+    void addCall(Call const& call, Batch newBatch)
+    {
+        auto const index = newBatch.firstCall = static_cast<int>(calls.size());
+        auto& batches = passes[getCurrentPass()].batches;
+
+        // Large batches never get checked for overlaps
+        auto* batch = !batches.empty() && batches.back().matches(newBatch) ? &batches.back() : nullptr;
+        if (!batch || batch->numCalls <= maxCallsToCheck)
+            batch = findBatch(batches, newBatch, call.bounds);
+
+        if (batch)
+            calls[batch->lastCall].next = index;
+        else
+            batch = &batches.emplace_back(newBatch);
+
+        if (newBatch.image != 0)
+            batch->image = newBatch.image;
+        batch->hasPaths = batch->hasPaths || call.geometry.kind == VZGeometry::Kind::Cells;
+        batch->lastCall = index;
+        batch->numCalls++;
+        batch->bounds.include(call.bounds);
+        calls.push_back(call);
+    }
+
+    void writeUniforms(Uniforms& uniforms, Style const& style, juce::AffineTransform const& transform)
     {
         auto const& paint = style.paint;
         auto const& scissor = style.scissor;
-        auto const fringe = style.fringeWidth;
+        auto const fringe = getPixelWidth();
 
         uniforms = {};
         uniforms.type = static_cast<int>(paint.type);
         std::memcpy(uniforms.extent, paint.extent, sizeof(paint.extent));
-        uniforms.strokeMultiplier = (lineWidth * 0.5f + fringe * 0.5f) / fringe; // the slope of the antialiasing
-        uniforms.lineLength = lineLength;
+        uniforms.strokeMultiplier = (std::max(style.lineWidth, fringe) + fringe) * 0.5f / fringe; // the slope of the antialiasing
+        uniforms.lineLength = style.evenOdd ? 1.0f : style.lineLength;
         uniforms.scissorRadius = scissor.radius;
         std::memcpy(uniforms.scissorExtent, scissor.extent, sizeof(scissor.extent));
 
@@ -694,15 +815,24 @@ private:
             uniforms.colours[2] = paint.majorDotColour;
             uniforms.values0[0] = paint.radius;
             uniforms.values0[1] = paint.feather;
+            uniforms.values0[2] = style.miterLimit;
+            uniforms.values0[3] = static_cast<float>(style.lineStyle);
             if (paint.type >= VZPaintType::GradientText) {
                 uniforms.type = static_cast<int>(VZPaintType::Image);
                 uniforms.colours[3] = juce::Colour(static_cast<uint32_t>(paint.type));
             }
         }
 
-        auto const scissorTransform = scissor.transform.inverted(), paintTransform = paint.transform.inverted();
-        std::memcpy(uniforms.scissorTransform, &scissorTransform, sizeof(scissorTransform));
-        std::memcpy(uniforms.paintTransform, &paintTransform, sizeof(paintTransform));
+        // Most calls have the same scissor as the one before
+        if (scissor.transform != lastScissorTransform) {
+            lastScissorTransform = scissor.transform;
+            toLastScissor = scissor.transform.inverted();
+        }
+        std::memcpy(uniforms.scissorTransform, &toLastScissor, sizeof(toLastScissor));
+        if (paint.type != VZPaintType::Colour && paint.type != VZPaintType::Text) {
+            auto const toPaint = paint.transform.inverted();
+            std::memcpy(uniforms.paintTransform, &toPaint, sizeof(toPaint));
+        }
         std::memcpy(uniforms.transform, &transform, sizeof(transform));
         if (!layers.empty()) {
             uniforms.layerOffset[0] = static_cast<float>(layers.back().offset.x) * getPixelWidth();
@@ -710,82 +840,43 @@ private:
         }
     }
 
-    // Finds a batch that can draw this as well, if nothing after it overlaps
+    // Finds the first batch that can draw this as well, if nothing after it overlaps. That way, knobs next to each other all use the same few
     Batch* findBatch(std::vector<Batch>& batches, Batch const& newBatch, VZBounds const& bounds)
     {
         constexpr size_t maxDistance = 4;
         auto const numToCheck = std::min(batches.size(), maxDistance);
+        Batch* result = nullptr;
         for (size_t distance = 1; distance <= numToCheck; distance++) {
+            // The calls in a batch can overlap, because they get drawn in order
             auto& batch = batches[batches.size() - distance];
+            if (batch.matches(newBatch))
+                result = &batch;
 
-            // The calls in a batch can overlap, because they get drawn in order. Only stencil fills are drawn all at once
-            auto const matches = batch.matches(newBatch);
-            if (matches && !batch.stencil)
-                return &batch;
-
-            if (batch.numCalls > maxCallsToCheck)
-                return nullptr;
+            if (distance == numToCheck || batch.numCalls > maxCallsToCheck)
+                break;
 
             // If something overlaps, this has to be drawn after it
-            for (int c = batch.firstCall; c >= 0; c = calls[c].next) {
-                auto const& other = calls[c].bounds;
-                if (bounds.x1 < other.x2 && bounds.x2 > other.x1 && bounds.y1 < other.y2 && bounds.y2 > other.y1)
-                    return nullptr;
-            }
-
-            if (matches)
-                return &batch;
+            if (batch.bounds.intersects(bounds))
+                for (int c = batch.firstCall; c >= 0; c = calls[c].next)
+                    if (calls[c].bounds.intersects(bounds))
+                        return result;
         }
-        return nullptr;
-    }
-
-    void addCall(Style const& style, float const lineWidth, float const lineLength, juce::AffineTransform const& transform, Call call, bool const stencil, bool const single, auto const& calculateBounds)
-    {
-        auto const index = static_cast<int>(calls.size());
-        auto& batches = passes[getCurrentPass()].batches;
-        Batch newBatch { .stencil = stencil, .evenOdd = stencil && style.evenOdd, .image = style.paint.image, .blendMode = style.blendMode, .cut = style.scissor.cut, .parts = style.scissor.parts, .firstCall = index };
-        if (!layers.empty()) {
-            newBatch.partsOffset = layers.back().offset;
-            newBatch.cut = newBatch.cut.getIntersection(layers.back().area) + newBatch.partsOffset;
-        }
-        auto const [uniforms, uniformIndex] = addUniforms(newBatch);
-        writeUniforms(uniforms, style, lineWidth, lineLength, transform);
-        if (single) {
-            newBatch.singleCall = uniformIndex;
-            if (style.opaque) {
-                newBatch.blendMode = juce::BlendMode::source;
-                if (style.paint.type == VZPaintType::Colour)
-                    newBatch.solidColour = style.paint.innerColour;
-            }
-        }
-
-        // Most calls can go in the last batch. Large batches never get checked for overlaps, so then we don't need the bounds
-        auto* batch = !batches.empty() && !stencil && batches.back().matches(newBatch) ? &batches.back() : nullptr;
-        if (!batch || batch->numCalls <= maxCallsToCheck) {
-            auto const [x1, y1, x2, y2] = calculateBounds();
-            auto const area = juce::Rectangle<float>::leftTopRightBottom(x1, y1, x2, y2).transformedBy(transform);
-            call.bounds = { area.getX(), area.getY(), area.getRight(), area.getBottom() };
-        }
-        if (!batch)
-            batch = findBatch(batches, newBatch, call.bounds);
-
-        if (batch)
-            calls[batch->lastCall].next = index;
-        else
-            batch = &batches.emplace_back(newBatch);
-
-        if (newBatch.image != 0)
-            batch->image = newBatch.image;
-        batch->lastCall = index;
-        batch->numCalls++;
-        calls.push_back(call);
+        return result;
     }
 
     std::vector<bool> shaders; // which custom ones work
     std::vector<Layer> layers; // the ones that we're in now
     std::vector<Call> calls;
-    std::vector<uint32_t> indices; // in the order that they were added
-    int numIndices = 0;
+    juce::AffineTransform lastScissorTransform, toLastScissor;
+
+    // The GPU can still be reading the points of earlier frames while we write new ones, so those can't end up in the same place. Nothing
+    // has to wait for that, because there's always enough distance between them:
+    // - One frame adds at most 1/8 of the capacity, otherwise the buffer grows (until maxPointCapacity)
+    // - keep() copies a shape that is still in use to the front once it's half of the capacity behind, long before it gets overwritten
+    VZPoint* points = nullptr; // a ring buffer, the addresses keep counting
+    uint64_t nextPoint = 1, oldestPoint = 1, uploadedPoint = 1, firstPointOfFrame = 1;
+    std::vector<VZPoint> keptPoints;
+
     std::atomic<int> lastImage = 0;
 
     std::array<std::vector<juce::Rectangle<int>>, 8> damage; // what changed before each of the last presents, the next one is first

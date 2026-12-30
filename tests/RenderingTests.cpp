@@ -6,6 +6,7 @@ JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wsign-conversion", "-Wfloat-equal")
 JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wimplicit-int-float-conversion")
 #endif
 #include <vezel/source/VZGraphicsContext.h>
+#include <vezel/source/VZPathEncoder.h>
 #include <vezel/source/VZSoftwareRenderers.h>
 #if JUCE_CLANG
 JUCE_END_IGNORE_WARNINGS_GCC_LIKE
@@ -31,9 +32,13 @@ struct TestBackend final : VZBackend {
     int created = 0, updated = 0, deleted = 0;
     int combinedLines = 0; // batches that keep the strongest colour of every pixel
     int layerPixels = 0; // in the textures of layers
+    int solidBatches = 0; // that don't need blending
     std::vector<Rectangle<int>> scissors;
     Uniforms uniforms {};
-    std::vector<VZVertex> vertices;
+    int numUploaded = 0; // points, in the last frame
+    std::vector<VZPoint> memory, drawn; // everything for the GPU, and the points of the shapes in the last frame
+
+    using VZBackend::limitPointCapacity;
 
     void createImage(int, Image::PixelFormat, int, int, int, void const*) override { ++created; }
     void updateImage(int, int, int, int, int, int, void const*) override { ++updated; }
@@ -45,12 +50,21 @@ struct TestBackend final : VZBackend {
         return true;
     }
     void present(int, int, float, Colour) override { }
-    void beginFrame(float, float, bool) override { }
+    void beginFrame(float width, float height, bool) override
+    {
+        viewSize[0] = width;
+        viewSize[1] = height;
+    }
     void endFrame(std::span<Rectangle<int> const>) override
     {
+        arrange();
+        numUploaded = 0;
+        uploadPoints([this](int, int n) { numUploaded += n; });
+        drawn.clear();
         for (auto const& pass : passes) {
             combinedLines += static_cast<int>(std::ranges::count(pass.batches, maximumBlendMode, &Batch::blendMode));
-            layerPixels += pass.nextX * pass.rowHeight;
+            layerPixels += pass.rows.next.x * pass.rows.rowHeight;
+            solidBatches += static_cast<int>(std::ranges::count_if(pass.batches, [](Batch const& b) { return b.solidColour.has_value(); }));
             drawBatches(pass, framebufferBounds);
         }
         clearBatches();
@@ -59,17 +73,45 @@ struct TestBackend final : VZBackend {
     void endTimer() override { }
     std::optional<double> getTimerResult() override { return {}; }
 
-    uint32_t addVertices(std::span<VZVertex const> added) override
+    void growPoints(int capacity) override
     {
-        vertices.insert(vertices.end(), added.begin(), added.end());
-        return 0;
+        std::vector<VZPoint> newMemory(static_cast<size_t>(capacity));
+        movePoints(newMemory.data(), capacity);
+        memory = std::move(newMemory);
     }
     std::pair<Uniforms&, int> addUniforms(Batch&) override { return { uniforms, 0 }; }
     void setScissor(Rectangle<int> area) override { scissors.push_back(area); }
     void prepareToDraw(Batch const&) override { }
-    void draw(Batch const&) override { }
-    void drawStencilFills(Batch const&) override { }
+    void draw(Batch const& batch) override
+    {
+        for (auto const& chunk : std::span(memory).subspan(static_cast<size_t>(batch.firstChunk), static_cast<size_t>(batch.numChunks))) {
+            auto const numPoints = VZGeometry { .kind = static_cast<VZGeometry::Kind>(static_cast<int>(chunk.z) % 4), .numParts = static_cast<int>(chunk.z) / 4 }.getNumPoints();
+            auto const points = std::span(memory).subspan(static_cast<size_t>(chunk.y), static_cast<size_t>(numPoints));
+            drawn.insert(drawn.end(), points.begin(), points.end());
+        }
+    }
 };
+
+// Draws one frame with a new renderer
+std::shared_ptr<VZRenderer> drawFrame(std::function<void(VZGraphics&)> const& draw)
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    renderer->getBackend().createFramebuffer(400, 400);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    context.beginFrame(g, 1.0f);
+    draw(g);
+    renderer->runTasks();
+    renderer->beginFrame(400.0f, 400.0f, 1.0f, true, { { 400, 400 } });
+    renderer->draw(g);
+    renderer->endFrame();
+    return renderer;
+}
+
+TestBackend const& getBackend(std::shared_ptr<VZRenderer> const& renderer)
+{
+    return static_cast<TestBackend const&>(renderer->getBackend());
+}
 
 void testTextureCache()
 {
@@ -110,7 +152,7 @@ void testTransparentLines()
     VZGraphicsContext context(renderer);
     VZGraphics g(context);
 
-    // Also draws it a second time, with the triangles from the cache
+    // Also draws it a second time, from the cache
     auto const countCombinedLines = [&](Colour colour, bool crossesItself, float thickness) {
         Path path;
         path.startNewSubPath(10.0f, 10.0f);
@@ -253,27 +295,6 @@ void testImageClips()
     expect(!graphics.isClipEmpty(), "Restoring graphics state lost the original clip");
 }
 
-// Draws one frame with a new renderer
-std::shared_ptr<VZRenderer> drawFrame(std::function<void(VZGraphics&)> const& draw)
-{
-    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
-    renderer->getBackend().createFramebuffer(400, 400);
-    VZGraphicsContext context(renderer);
-    VZGraphics g(context);
-    context.beginFrame(g, 1.0f);
-    draw(g);
-    renderer->runTasks();
-    renderer->beginFrame(400.0f, 400.0f, 1.0f, true, { { 400, 400 } });
-    renderer->draw(g);
-    renderer->endFrame();
-    return renderer;
-}
-
-TestBackend const& getBackend(std::shared_ptr<VZRenderer> const& renderer)
-{
-    return static_cast<TestBackend const&>(renderer->getBackend());
-}
-
 void testLayers()
 {
     auto const getLayerPixels = [](std::function<void(VZGraphics&)> const& draw) { return getBackend(drawFrame(draw)).layerPixels; };
@@ -313,13 +334,13 @@ void testClips()
     areas.add(left);
     areas.add(right);
     auto const separate = drawClipped([&](VZGraphics& g) { g.reduceClipRegion(areas); });
-    expect(getBackend(separate).layerPixels == 0 && getBackend(separate).scissors == std::vector { left, right }, "Clipping to two rectangles doesn't draw in each of them");
+    expect(getBackend(separate).scissors == std::vector { left, right }, "Clipping to two rectangles doesn't draw in each of them");
     auto const nested = drawClipped([&](VZGraphics& g) {
         g.reduceClipRegion(areas);
         g.excludeClipRegion({ 0, 0, 100, 30 });
         g.excludeClipRegion({ 0, 40, 100, 5 });
     });
-    expect(getBackend(nested).layerPixels == 0 && getBackend(nested).scissors.size() == 4, "Rectangles inside of each other aren't combined");
+    expect(getBackend(nested).scissors.size() == 4, "Rectangles inside of each other aren't combined");
 
     auto const usesTexture = [&](Rectangle<float> const& inside, float const cornerSize) {
         return getBackend(drawClipped([&](VZGraphics& g) {
@@ -331,39 +352,139 @@ void testClips()
     expect(usesTexture({ 12.0f, 12.0f, 96.0f, 76.0f }, 5.0f) && usesTexture({ 50.0f, 20.0f, 100.0f, 80.0f }, 20.0f), "A round clip that sticks out of another one isn't cut off");
 }
 
+void testUnevenStrokes()
+{
+    // Everything inside of the line should be at most half of its width away from the path
+    auto const isTooThick = [](Path const& path, PathStrokeType::JointStyle const joint) {
+        auto const scale = AffineTransform::scale(1.0f, 1.03f);
+        auto const line = drawFrame([&](VZGraphics& g) {
+            g.addTransform(scale);
+            g.strokePath(path, PathStrokeType(10.0f, joint));
+        });
+        auto const& cells = getBackend(line).drawn;
+        auto const& t = getBackend(line).uniforms.transform;
+        AffineTransform const toView(t[0], t[1], t[2], t[3], t[4], t[5]);
+
+        int numInside = 0;
+        for (size_t i = 0; i < cells.size(); i += 2) {
+            if (cells[i + 1].y > 0.0f) // it has curves, so not all of it is inside
+                continue;
+
+            numInside++;
+            for (auto const& corner : { Point(cells[i].x, cells[i].y), Point(cells[i].z, cells[i].y), Point(cells[i].x, cells[i].w), Point(cells[i].z, cells[i].w) }) {
+                Point<float> nearest;
+                auto const point = corner.transformedBy(toView);
+                path.getNearestPoint(point, nearest, scale, 0.1f);
+                if (point.getDistanceFrom(nearest) > 5.5f)
+                    return true;
+            }
+        }
+        expect(numInside > 0, "A line with an uneven scale has no inside");
+        return false;
+    };
+
+    Path ellipse;
+    ellipse.addEllipse(50.0f, 50.0f, 200.0f, 140.0f);
+    for (auto const joint : { PathStrokeType::mitered, PathStrokeType::curved, PathStrokeType::beveled })
+        expect(!isTooThick(ellipse, joint), "A curve with an uneven scale is too thick");
+
+    Random random(1);
+    for (int i = 0; i < 40; ++i) {
+        auto const getPoint = [&] { return Point<float>(50.0f + random.nextFloat() * 300.0f, 50.0f + random.nextFloat() * 300.0f); };
+        Path crossed;
+        crossed.startNewSubPath(getPoint());
+        for (int j = 0; j < 3; ++j) {
+            auto const control1 = getPoint(), control2 = getPoint();
+            crossed.cubicTo(control1, control2, getPoint());
+        }
+        crossed.closeSubPath();
+        expect(!isTooThick(crossed, PathStrokeType::curved), "A closed line that crosses itself is too thick with an uneven scale");
+    }
+}
+
 void testPaths()
 {
-    // Only gets the rectangle that would fill the stencil
-    auto const flat = drawFrame([](VZGraphics& g) {
-        Path path;
-        path.addRectangle(10.0f, 10.0f, 100.0f, 0.0f);
-        path.addRoundedRectangle(10.0f, 1.11f, 100.0f, 0.0f, 4.0f); // its curves have rounding errors
-        g.fillPath(path);
-    });
-    expect(getBackend(flat).vertices.size() == 4, "A flat path is visible");
+    VZPathEncoder encoder;
+    auto const encode = [&](Path const& path) {
+        encoder.encode(path, {});
+        return encoder.getCells().size() / 2;
+    };
+    auto const isInside = [&](float x, float y) {
+        int numFound = 0, winding = 0;
+        for (size_t i = 0; i < encoder.getCells().size(); i += 2) {
+            auto const area = encoder.getCells()[i], cell = encoder.getCells()[i + 1];
+            if (x >= area.x && y >= area.y && x < area.z && y < area.w) {
+                numFound++;
+                winding = static_cast<int>(cell.z);
+            }
+        }
+        expect(numFound <= 1, "Cells overlap");
+        return winding != 0;
+    };
 
-    // The first ones are the shape itself, the edges go around it
-    auto const crossed = drawFrame([](VZGraphics& g) {
-        Path path;
-        path.startNewSubPath(100.0f, 50.0f);
-        path.lineTo(300.0f, 150.0f);
-        path.lineTo(300.0f, 50.0f);
-        path.lineTo(100.0f, 150.0f);
-        path.closeSubPath();
-        g.fillPath(path);
-    });
-    for (auto const& vertex : std::span(getBackend(crossed).vertices).first(4))
-        expect(vertex.x >= 100.0f && vertex.x <= 300.0f && vertex.y >= 50.0f && vertex.y <= 150.0f, "A shape that crosses itself leaves something in the stencil");
+    Path flat;
+    flat.addRectangle(10.0f, 10.0f, 100.0f, 0.0f);
+    expect(encode(flat) == 0, "A flat path is visible");
 
-    // The first four vertices are the inside, the fringe has to use the same ones. Otherwise there are holes in between
-    auto const narrow = drawFrame([](VZGraphics& g) {
-        Path path;
-        path.addLineSegment({ 10.0f, 10.0f, 100.0f, 50.0f }, 1.2f);
-        g.fillPath(path);
+    Path circle, ring;
+    circle.addEllipse(0.0f, 0.0f, 200.0f, 200.0f);
+    ring = circle;
+    ring.addPath(circle, AffineTransform::scale(-0.5f, 0.5f).translated(150.0f, 50.0f)); // in the other direction
+    expect(encode(ring) > 0 && isInside(20.0f, 100.0f) && isInside(180.0f, 100.0f), "A part of a path is missing");
+    expect(!isInside(100.0f, 100.0f) && !isInside(-20.0f, 100.0f), "There's something in a hole or next to a path");
+
+    // The cells without curves are at the end
+    auto const numInner = static_cast<size_t>(encoder.getNumInnerCells()), numCells = encoder.getCells().size() / 2;
+    for (size_t i = 0; i < numCells; ++i)
+        expect((encoder.getCells()[i * 2 + 1].y == 0.0f) == (i >= numCells - numInner), "The cells of a path are in the wrong order");
+
+    // Those only hide what is behind them if nothing is transparent, and not between the pixels at the edges of a clip region
+    auto const countSolid = [&](float const alpha, AffineTransform const& transform, float const clipX = 0.0f) {
+        return getBackend(drawFrame([&](VZGraphics& g) {
+            g.reduceClipRegion(Rectangle<float>(clipX, 0.0f, 300.0f, 300.0f));
+            g.addTransform(transform);
+            g.setColour(Colours::white.withAlpha(alpha));
+            g.fillPath(circle);
+        })).solidBatches;
+    };
+    expect(countSolid(0.5f, {}) == 0 && countSolid(1.0f, {}, 10.5f) == 0, "The inside of a transparent path isn't blended");
+    expect(countSolid(1.0f, AffineTransform::rotation(0.3f, 100.0f, 100.0f)) == 0 && countSolid(1.0f, AffineTransform::scale(0.3f)) == 0, "The inside of a small or rotated path is drawn separately");
+
+    auto const clipped = drawFrame([&](VZGraphics& g) {
+        g.reduceClipRegion(Rectangle<int>(0, 0, 90, 300));
+        g.setColour(Colours::white);
+        g.fillPath(circle);
     });
-    auto const vertices = std::span(getBackend(narrow).vertices);
-    for (auto const& inner : vertices.first(4))
-        expect(std::ranges::any_of(vertices.subspan(4), [&](auto const& vertex) { return approximatelyEqual(vertex.x, inner.x) && approximatelyEqual(vertex.y, inner.y); }), "A thin shape has holes");
+    expect(getBackend(clipped).solidBatches == 1 && std::ranges::count(getBackend(clipped).scissors, Rectangle<int>(0, 0, 90, 300)) == 1, "The inside of a large path isn't clipped");
+
+    // Only edges of different shapes can overlap
+    Path star;
+    star.addStar({ 100.0f, 100.0f }, 5, 40.0f, 80.0f);
+    auto const hasOverlaps = [&](Path const& path) {
+        encode(path);
+        for (size_t i = 1; i < encoder.getCells().size(); i += 2)
+            if ((static_cast<int>(encoder.getCells()[i].w) & static_cast<int>(VZCellFlags::Overlaps)) != 0)
+                return true;
+        return false;
+    };
+    auto twice = star;
+    twice.addPath(star, AffineTransform::translation(0.5f, 0.0f));
+    expect(!hasOverlaps(star) && !hasOverlaps(ring) && hasOverlaps(twice), "Edges that overlap aren't found");
+
+    Path invalid;
+    Path farLine;
+    farLine.startNewSubPath(0.0f, 1.0e7f);
+    farLine.lineTo(100.0f, 1.0e7f);
+    encoder.encode(farLine, AffineTransform::scale(4.0f));
+    expect(encoder.getCells().empty(), "A line without a height is visible");
+    invalid.startNewSubPath(0.0f, 0.0f);
+    invalid.lineTo(1.0e38f, 1.0e38f);
+    invalid.lineTo(-1.0e38f, 1.0e38f);
+    invalid.lineTo(std::numeric_limits<float>::infinity(), 50.0f);
+    invalid.startNewSubPath(100.0f, 100.0f);
+    invalid.quadraticTo(120.0f, std::numeric_limits<float>::infinity(), 140.0f, 100.0f);
+    invalid.addRectangle(50.0f, 50.0f, 100.0f, 100.0f);
+    expect(encode(invalid) > 0 && isInside(100.0f, 70.0f) && !isInside(20.0f, 100.0f), "An infinite coordinate hides other parts of the path");
 
     auto const thin = drawFrame([](VZGraphics& g) {
         g.setColour(Colours::white);
@@ -372,25 +493,76 @@ void testPaths()
     expect(std::abs(getBackend(thin).uniforms.colours[0].getFloatAlpha() - 0.5f) < 0.01f, "A thin line has the wrong opacity");
 }
 
+void testStrokes()
+{
+    // The parts on the inside of corners and round ends are only for transparent lines, so that nothing gets drawn twice
+    auto const countParts = [](float const alpha, PathStrokeType const& type) {
+        auto const line = drawFrame([&](VZGraphics& g) {
+            Path path;
+            path.startNewSubPath(50.0f, 50.0f);
+            path.lineTo(100.0f, 90.0f);
+            path.lineTo(150.0f, 50.0f);
+            g.setColour(Colours::white.withAlpha(alpha));
+            g.strokePath(path, type);
+        });
+        auto const& points = getBackend(line).drawn;
+        return std::pair(points.size(), std::ranges::count(points, -1.0f, &VZPoint::y));
+    };
+    PathStrokeType const mitered(10.0f), round(10.0f, PathStrokeType::curved, PathStrokeType::rounded);
+    expect(countParts(1.0f, mitered) == std::pair(size_t(6), std::ptrdiff_t(0)), "A line has the wrong number of parts");
+    expect(countParts(0.5f, mitered) == std::pair(size_t(7), std::ptrdiff_t(1)), "The inside of a transparent corner is missing");
+    expect(countParts(1.0f, round).second == 0 && countParts(0.5f, round).second == 3, "The inside of a transparent round end is missing");
+}
+
 void testPathCache()
 {
-    auto const renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
-    VZGraphicsContext context(renderer);
-    Path star;
-    star.addStar({}, 5, 20.0f, 50.0f);
+    // Even with a limit between two powers of two, a shape must stay in one piece when the buffer grows
+    TestBackend limited;
+    limited.limitPointCapacity(3 * 65536);
+    VZGeometry geometry;
+    std::vector<VZPoint> const block(9000);
+    limited.store(geometry, block);
+    limited.store(geometry, block);
+    expect(limited.memory.size() == 2 * 65536, "The last point buffer doesn't fit whole copies of the previous one");
 
-    // Zooms in while it rotates, and then only rotates
-    for (int i = 0; i < 100; ++i) {
+    auto const renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto const& backend = getBackend(renderer);
+    VZGraphicsContext context(renderer);
+    auto const draw = [&](AffineTransform const& transform, std::function<void(VZGraphics&)> const& paint) {
         VZGraphics g(context);
         context.beginFrame(g, 1.0f);
-        g.addTransform(AffineTransform::rotation(i * 0.1f).scaled(1.0f + std::min(i, 40) * 0.01f).translated(200.0f, 200.0f));
-        g.fillPath(star);
+        g.addTransform(transform);
+        paint(g);
         renderer->runTasks();
         renderer->beginFrame(400.0f, 400.0f, 1.0f, true, { { 400, 400 } });
         renderer->draw(g);
         renderer->endFrame();
-        expect(i < 45 || !renderer->isBlurry(), "A path stays blurry while it rotates");
+    };
+    Path shape;
+    shape.addStar({ 0.0f, 0.0f }, 5, 20.0f, 40.0f);
+    auto const drawShape = [&](VZGraphics& g) {
+        g.fillPath(shape);
+        g.strokePath(shape, PathStrokeType(3.0f));
+    };
+
+    // Everything that is still in use stays the same, while other shapes use all of the memory many times
+    renderer->getBackend().createFramebuffer(400, 400);
+    draw(AffineTransform::translation(200.0f, 200.0f), drawShape);
+    auto const expected = backend.drawn;
+    int64 numUploaded = 0;
+    for (int i = 1; i <= 400; ++i) {
+        draw(AffineTransform::translation(200.0f, 200.0f), [&](VZGraphics& g) {
+            drawShape(g);
+            Path wave;
+            wave.startNewSubPath(-200.0f, 0.0f);
+            for (int x = 1; x < 2000 + i % 7 * 1000; ++x)
+                wave.lineTo(-200.0f + static_cast<float>(x) * 0.05f, std::sin(static_cast<float>(x * i)) * 50.0f);
+            g.fillPath(wave);
+        });
+        numUploaded += backend.numUploaded;
+        expect(backend.drawn.size() > expected.size() && std::memcmp(expected.data(), backend.drawn.data(), expected.size() * sizeof(VZPoint)) == 0, "A path in the cache was overwritten");
     }
+    expect(numUploaded > static_cast<int64>(backend.memory.size()) * 3, "This test doesn't use all of the memory");
 }
 
 void testGradients()
@@ -480,7 +652,9 @@ int main()
     testTextAcrossTiles();
     testLayers();
     testClips();
+    testUnevenStrokes();
     testPaths();
+    testStrokes();
     testPathCache();
     testGradients();
     testFonts();

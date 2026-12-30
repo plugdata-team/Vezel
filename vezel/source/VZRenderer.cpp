@@ -6,60 +6,58 @@
  */
 
 #include "VZRenderer.h"
+#include "VZPathEncoder.h"
 
 #include <cstring>
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
 
-// Flattens a path, and turns it into triangles for a fill or a stroke
-class VZTessellator {
+// Turns the curves of a path into straight lines, and prepares those for the shader that gives them their width.
+class VZLineEncoder {
 public:
-    void setPixelRatio(float const ratio)
+    // How far a line can be from the curve
+    explicit VZLineEncoder(float const maxError = 0.25f)
+        : tolerance(maxError)
     {
-        tessellationTolerance = 0.25f / ratio;
-        distanceTolerance = 0.01f / ratio;
-        fringeWidth = 1.0f / ratio;
     }
 
-    float getFringeWidth() const { return fringeWidth; }
-
     // Turns the curves into lines
-    void flatten(juce::Path const& path, juce::AffineTransform const& transform, bool const findHoles)
+    void flatten(juce::Path const& path, juce::AffineTransform const& transform)
     {
         points.clear();
         subpaths.clear();
 
         for (juce::Path::Iterator i(path); i.next();) {
-            // After the end of a closed subpath, a fill continues from its first point and a stroke from its last one, like in JUCE
+            // After the end of a closed subpath, a line continues from its last point, like in JUCE
             if (i.elementType != juce::Path::Iterator::startNewSubPath && i.elementType != juce::Path::Iterator::closePath && !subpaths.empty() && subpaths.back().closed) {
-                auto const start = findHoles ? points[static_cast<size_t>(subpaths.back().first)] : points.back();
-                subpaths.push_back({ .first = static_cast<int>(points.size()) });
-                addPoint(start.x, start.y);
+                auto const start = points.back();
+                subpaths.push_back({ .first = points.size() });
+                addPoint(start);
             }
 
             switch (i.elementType) {
             case juce::Path::Iterator::startNewSubPath:
                 transform.transformPoint(i.x1, i.y1);
-                subpaths.push_back({ .first = static_cast<int>(points.size()) });
-                addPoint(i.x1, i.y1);
+                subpaths.push_back({ .first = points.size() });
+                addPoint({ i.x1, i.y1 });
                 break;
             case juce::Path::Iterator::lineTo:
                 transform.transformPoint(i.x1, i.y1);
-                addPoint(i.x1, i.y1);
+                addPoint({ i.x1, i.y1 });
                 break;
             case juce::Path::Iterator::quadraticTo:
                 transform.transformPoints(i.x1, i.y1, i.x2, i.y2);
                 if (!points.empty()) {
                     // Turns into a cubic curve
-                    juce::Point<float> const start(points.back().x, points.back().y), control(i.x1, i.y1), end(i.x2, i.y2);
+                    Point const start = points.back(), control(i.x1, i.y1), end(i.x2, i.y2);
                     addBezier(start, start + (control - start) * (2.0f / 3.0f), end + (control - end) * (2.0f / 3.0f), end);
                 }
                 break;
             case juce::Path::Iterator::cubicTo:
                 transform.transformPoints(i.x1, i.y1, i.x2, i.y2, i.x3, i.y3);
                 if (!points.empty())
-                    addBezier({ points.back().x, points.back().y }, { i.x1, i.y1 }, { i.x2, i.y2 }, { i.x3, i.y3 });
+                    addBezier(points.back(), { i.x1, i.y1 }, { i.x2, i.y2 }, { i.x3, i.y3 });
                 break;
             case juce::Path::Iterator::closePath:
                 if (!subpaths.empty())
@@ -68,176 +66,119 @@ public:
             }
         }
 
-        finishSubpaths(findHoles, !path.isUsingNonZeroWinding());
+        finishSubpaths();
     }
 
-    void setLine(juce::Line<float> line, juce::AffineTransform const& transform)
+    // This only stores the points along the middle of the line. The vertex shader moves them to both sides after the transform, so they can
+    // stay the same if the line moves, rotates or zooms a bit. Every subpath has its straight parts first, and then its corners and caps:
+    //
+    //     0 ------- 1     points 0 to 2: the straight parts from 0 to 1 and from 1 to 2. The last one only marks the end
+    //               |     after that: a corner at 1, and caps at 0 and 2. Instead of a position, these have how many points back that is
+    //               2
+    //
+    // `width` is half of the line. Pixels can be up to 2 wide, that's only important for transparent lines
+    void makeLine(float const width, juce::PathStrokeType const& type, bool const isTransparent)
     {
-        line.applyTransform(transform);
-        points.clear();
-        subpaths.assign(1, {});
-        addPoint(line.getStartX(), line.getStartY());
-        addPoint(line.getEndX(), line.getEndY());
-        finishSubpaths(false, false);
-    }
+        line.clear();
+        crossesItself = isTransparent && canCrossItself(width + 1.0f);
 
-    void expandFill()
-    {
-        calculateJoins(fringeWidth, juce::PathStrokeType::mitered, 2.4f, true);
+        auto const isRound = type.getJointStyle() == juce::PathStrokeType::curved;
+        auto const numWedges = static_cast<int>(std::ceil(std::min(256.0f, pi / (std::acos(width / (width + tolerance)) * 2.0f)))); // of half a circle, a part has two of them
 
-        // Convex shapes only get the outer half of the fringe, so they can be drawn without a stencil
-        auto const convex = subpaths.size() == 1 && subpaths[0].convex;
-        auto const inset = 0.5f * fringeWidth;
-        if (convex) // the inside doesn't have inner bevels, so there would be holes between it and its fringe
-            for (auto& p : getPoints(subpaths[0])) {
-                p.flags &= ~Point::InnerBevel;
-                if (p.flags & Point::Bevel) { // in a sharp corner this can be past the other end of the shape
-                    p.dmx = (std::clamp(p.x + p.dmx * inset, bounds.x1, bounds.x2) - p.x) / inset;
-                    p.dmy = (std::clamp(p.y + p.dmy * inset, bounds.y1, bounds.y2) - p.y) / inset;
-                }
-            }
+        // Below this angle, all types of corners look the same. That's about 16 degrees, or less for wide lines
+        auto const cosine = width / (width + tolerance * 0.5f);
+        auto const straight = type.getJointStyle() == juce::PathStrokeType::mitered ? 0.96f : std::max(0.96f, 2.0f * cosine * cosine - 1.0f);
 
-        // Enough for the shape and its fringe, bevels need extra ones
-        int maxVertices = 0;
-        for (auto const& subpath : subpaths)
-            maxVertices += subpath.numPoints + subpath.numBevels + 1 + (subpath.numPoints + subpath.numBevels * 5 + 1) * 2;
-
-        Strip strip {
-            .end = reserveVertices(maxVertices),
-            .leftWidth = convex ? inset : fringeWidth + inset,
-            .rightWidth = fringeWidth - inset,
-            .leftU = convex ? 0.5f : 0.0f
-        };
-
-        // Where a shape crosses itself or is very thin, this would make it larger. It has to stay inside of the bounds, because only
-        // that part of the stencil gets cleared
-        auto const addInside = [&](float const x, float const y) {
-            strip.add(std::clamp(x, bounds.x1, bounds.x2), std::clamp(y, bounds.y1, bounds.y2), 0.5f);
-        };
-
-        for (auto& subpath : subpaths) {
-            // There's nothing inside of a flat shape, but it would still get a fringe
-            auto const loop = getPoints(subpath);
-            VZBounds area;
-            area.include(loop);
-            if (area.x2 - area.x1 < distanceTolerance || area.y2 - area.y1 < distanceTolerance || loop.size() < 3)
+        for (auto const& subpath : subpaths) {
+            auto const corners = getPoints(subpath);
+            auto const n = corners.size();
+            if (n < 2)
                 continue;
 
-            auto* start = strip.end;
+            auto const add = [this](Point const p, float const flags) { line.push_back({ p.x, p.y, 0.0f, flags }); };
+            if (subpath.closed)
+                add(corners.back(), VZLineFlags::Hidden);
+            auto const first = line.size();
+            for (auto const p : corners)
+                add(p, 0.0f);
+            if (subpath.closed) {
+                add(corners[0], VZLineFlags::Hidden);
+                add(corners[1], VZLineFlags::Hidden);
+            } else {
+                line[first].w = VZLineFlags::Start;
+                line[first + n - 2].w += VZLineFlags::End;
+                line[first + n - 1].w = VZLineFlags::Hidden;
+            }
 
-            // The shape itself, half a fringe smaller
-            for (auto const* previous = &loop.back(); auto const& p : loop) {
-                if ((p.flags & Point::Bevel) && !(p.flags & Point::Left)) {
-                    addInside(p.x + previous->dy * inset, p.y - previous->dx * inset);
-                    addInside(p.x + p.dy * inset, p.y - p.dx * inset);
-                } else {
-                    addInside(p.x + p.dmx * inset, p.y + p.dmy * inset);
-                }
+            auto const addParts = [&](size_t const index, float const flags, int const count, bool const hasInside) {
+                for (int i = hasInside && isTransparent && !crossesItself ? -1 : 0; i < count; i++)
+                    line.push_back({ static_cast<float>(line.size() - index), static_cast<float>(i), 0.0f, flags + VZLineFlags::Part + static_cast<float>(count) * VZLineFlags::PartCount });
+            };
+            for (size_t i = subpath.closed ? 0 : 1; i < (subpath.closed ? n : n - 1); i++) {
+                auto const d1 = corners[i] - (i > 0 ? corners[i - 1] : corners.back()), d2 = (i + 1 < n ? corners[i + 1] : corners[0]) - corners[i];
+                auto const dot = d1.getDotProduct(d2), lengths = d1.getDistanceSquaredFromOrigin() * d2.getDistanceSquaredFromOrigin();
+                if (dot > 0.0f && dot * dot >= straight * straight * lengths)
+                    continue;
+
+                line[first + i].w += VZLineFlags::Corner;
+                if (subpath.closed && i == 0)
+                    line[first + n].w += VZLineFlags::Corner;
+                auto const angle = isRound ? std::acos(std::clamp(dot / std::sqrt(lengths), -1.0f, 1.0f)) : 0.0f;
+                addParts(first + i, 0.0f, std::max(1, static_cast<int>(std::ceil(angle / pi * static_cast<float>(numWedges) * 0.5f))), true);
+            }
+            if (!subpath.closed) {
+                auto const isRoundCap = type.getEndStyle() == juce::PathStrokeType::rounded;
+                auto const count = isRoundCap ? (numWedges + 1) / 2 : 1;
+                addParts(first, VZLineFlags::Start, count, isRoundCap);
+                addParts(first + n - 1, VZLineFlags::End, count, isRoundCap);
+            }
+        }
+    }
+
+    // For custom shaders, which draw the edges and the ends of the line themselves. All corners are sharp
+    void makeWideLine()
+    {
+        line.clear();
+        lineLength = 0.0f;
+        for (auto const& subpath : subpaths) {
+            auto corners = getPoints(subpath);
+            if (corners.size() < 2)
+                continue;
+
+            auto const first = line.size();
+            float length = 0.0f;
+            for (auto const* previous = &corners[0]; auto const& p : corners) {
+                length += p.getDistanceFrom(*previous);
+                line.push_back({ p.x, p.y, length, 0.0f });
                 previous = &p;
             }
-            // The stencil needs the direction that it had in the path, to count how many times it goes around
-            if (subpath.reversed && subpaths.size() > 1)
-                std::reverse(start, strip.end);
-            subpath.fill = { start, strip.end };
-
-            // The antialiased fringe around it
-            start = strip.end;
-            strip.addLoop(loop, 0);
-            subpath.stroke = { start, strip.end };
-        }
-    }
-
-    // Transparent lines that cross themselves can't be drawn directly, so this also finds out which ones do
-    void expandStroke(float const width, juce::PathStrokeType const& type, bool const isTransparent)
-    {
-        auto const cap = type.getEndStyle();
-        auto const joint = type.getJointStyle();
-
-        // Points per half circle, that's one more than the lines in between them
-        auto const numRoundPoints = static_cast<int>(std::ceil(pi / (std::acos(width / (width + tessellationTolerance)) * 2.0f))) + 1;
-
-        auto const inset = fringeWidth * 0.5f;
-        calculateJoins(width + inset, joint, getMiterLimit(type), false);
-
-        crossesItself = isTransparent && canCrossItself(width);
-        auto const numJoinPoints = joint == juce::PathStrokeType::curved ? numRoundPoints : 0;
-        int maxVertices = 0;
-        for (auto const& subpath : subpaths)
-            maxVertices += (subpath.numPoints + subpath.numBevels * (std::max(numJoinPoints, 3) + 2) + (numRoundPoints + 1) * 2) * 2;
-
-        Strip strip { .end = reserveVertices(maxVertices), .leftWidth = width + inset, .rightWidth = width + inset };
-
-        for (auto& subpath : subpaths) {
-            if (subpath.numPoints < 2)
-                continue;
-
-            auto const* start = strip.end;
-            auto const line = getPoints(subpath);
-
             if (subpath.closed) {
-                strip.addLoop(line, numJoinPoints);
-            } else {
-                // Square ends stick out by half of the line width
-                auto const addCap = [&](Point const& point, Point const& direction, bool const isStart) {
-                    if (cap == juce::PathStrokeType::rounded)
-                        strip.addRoundCap(point, direction, numRoundPoints, isStart);
-                    else
-                        strip.addFlatCap(point, direction, cap == juce::PathStrokeType::square ? width - inset : -inset, fringeWidth, isStart);
-                };
-
-                addCap(line.front(), line.front(), true);
-                for (size_t i = 1; i < line.size() - 1; i++)
-                    strip.addJoin(line[i - 1], line[i], numJoinPoints);
-                addCap(line.back(), line[line.size() - 2], false);
+                length += corners.back().getDistanceFrom(corners[0]);
+                line.push_back({ corners[0].x, corners[0].y, length, 0.0f });
             }
-
-            subpath.stroke = { start, strip.end };
-            if (crossesItself)
-                bounds.include(subpath.stroke);
+            line[first].w = VZLineFlags::Start;
+            line[line.size() - 2].w += VZLineFlags::End;
+            line.back().w = VZLineFlags::Hidden;
+            lineLength = std::max(lineLength, length);
         }
+        for (auto& p : line)
+            p.z /= lineLength;
     }
 
-    // For custom shaders, which draw the edges and the ends of the line themselves
-    void expandWide(float const width)
+    std::span<VZPoint const> getLine() const
     {
-        calculateJoins(width, juce::PathStrokeType::mitered, 10.0f, false);
-
-        Strip strip { .end = reserveVertices(static_cast<int>(points.size() + subpaths.size()) * 2), .leftWidth = width, .rightWidth = width };
-
-        for (auto& subpath : subpaths) {
-            if (subpath.numPoints < 2)
-                continue;
-
-            auto const* start = strip.end;
-            auto const line = getPoints(subpath);
-            auto const segments = subpath.closed ? line : line.first(line.size() - 1);
-
-            float length = 0.0f;
-            for (auto const& segment : segments)
-                length += segment.length / width;
-            lineLength = std::max(length, 1.01f); // positions have to stay below 2
-
-            // t goes from 0 to 1 along the line, and a bit further on both sides to have space for the round ends
-            strip.addPair(line[0], line[0], -width, 1, -1.0f / lineLength);
-            float t = 0.0f;
-            for (size_t i = 1; i < segments.size(); i++) {
-                t += line[i - 1].length / width / lineLength;
-                strip.addCorner(line[i], t);
-            }
-            strip.addPair(subpath.closed ? line.front() : line.back(), segments.back(), width, 1, (length + 1.0f) / lineLength);
-
-            subpath.stroke = { start, strip.end };
-        }
+        return line;
     }
-
-    std::span<VZSubpath const> getSubpaths() const { return subpaths; }
     VZBounds const& getBounds() const { return bounds; }
 
-    // Whether the last line from expandStroke() is transparent, and may cross itself
+    // Whether the last transparent line may cross itself
     bool doesCrossItself() const { return crossesItself; }
 
-    // Length of the last line from expandWide(), relative to half of its width
-    float getLineLength() const { return lineLength; }
+    // Of the last line from makeWideLine()
+    float getLineLength() const
+    {
+        return lineLength;
+    }
 
     // Calls the function with the start and end of every line segment
     template<typename Function>
@@ -253,209 +194,41 @@ public:
     }
 
 private:
+    using Point = juce::Point<float>;
+
     static constexpr auto pi = std::numbers::pi_v<float>;
 
-    struct Point {
-        enum Flags : uint8_t {
-            Left = 1 << 0,
-            Bevel = 1 << 1,
-            InnerBevel = 1 << 2
-        };
-
-        float x, y;
-        float dx, dy; // direction to the next point
-        float length; // distance to the next point
-        float dmx, dmy; // extrusion of the corner
-        uint8_t flags;
+    struct Subpath {
+        size_t first = 0, numPoints = 0;
+        bool closed = false;
     };
 
-    // Writes the triangle strip for a stroke or fringe
-    struct Strip {
-        VZVertex* end;
-        float leftWidth, rightWidth;
-        float leftU = 0.0f, rightU = 1.0f; // position across the line for the antialiasing, 0 and 1 are the edges and 0.5 is the middle
-
-        // Only custom shaders use `s` and `t`, for the position across and along the line
-        void add(float const x, float const y, float const u, float const v = 1.0f, float const s = 0.0f, float const t = 0.0f)
-        {
-            constexpr int one = 1 << 14;
-            end->x = x;
-            end->y = y;
-            end->u = static_cast<int16_t>(u * one);
-            end->v = static_cast<int16_t>(v * one);
-            end->s = static_cast<int16_t>(s * one);
-            end->t = static_cast<int16_t>(t * one);
-            end++;
-        }
-
-        void addCorner(Point const& p, float const t = 0.0f)
-        {
-            add(p.x + p.dmx * leftWidth, p.y + p.dmy * leftWidth, leftU, 1, -1, t);
-            add(p.x - p.dmx * rightWidth, p.y - p.dmy * rightWidth, rightU, 1, 1, t);
-        }
-
-        // Adds the corner at p1, where the line from p0 ends and the next one starts
-        void addJoin(Point const& p0, Point const& p1, int const numRoundPoints)
-        {
-            // A miter without any bevels only needs one pair
-            if ((p1.flags & (Point::Bevel | Point::InnerBevel)) == 0) {
-                addCorner(p1);
-                return;
-            }
-
-            bool const isLeft = p1.flags & Point::Left;
-            auto const inner = isLeft ? leftWidth : -rightWidth, outer = isLeft ? -rightWidth : leftWidth;
-            auto const innerU = isLeft ? leftU : rightU, outerU = isLeft ? rightU : leftU;
-
-            // Adds a pair with a point on the inside and one on the outside of the corner, a strip always needs the left one first
-            auto const addAcross = [&](float const innerX, float const innerY, float const u, float const outerX, float const outerY) {
-                if (isLeft)
-                    add(innerX, innerY, u);
-                add(outerX, outerY, outerU);
-                if (!isLeft)
-                    add(innerX, innerY, u);
-            };
-            auto const addLineEnd = [&](Point const& line) {
-                bool const bevel = p1.flags & Point::InnerBevel;
-                addAcross(p1.x + (bevel ? line.dy : p1.dmx) * inner, p1.y + (bevel ? -line.dx : p1.dmy) * inner, innerU, p1.x + line.dy * outer, p1.y - line.dx * outer);
-            };
-
-            addLineEnd(p0);
-            if (numRoundPoints > 0) {
-                // A fan that goes around the outside of the corner
-                auto const start = std::atan2(-p0.dx, p0.dy);
-                auto angle = std::atan2(-p1.dx, p1.dy) - start;
-                if (isLeft ? angle > 0.0f : angle < 0.0f)
-                    angle += isLeft ? -2.0f * pi : 2.0f * pi;
-
-                auto const n = std::clamp(static_cast<int>(std::ceil(std::abs(angle) / pi * (numRoundPoints - 1))) + 1, 2, numRoundPoints);
-                for (int i = 0; i < n; i++) {
-                    auto const a = start + i / static_cast<float>(n - 1) * angle;
-                    addAcross(p1.x, p1.y, 0.5f, p1.x + std::cos(a) * outer, p1.y + std::sin(a) * outer);
-                }
-            } else if (!(p1.flags & Point::Bevel)) {
-                // Only the inside has a bevel, so the outside still gets a sharp corner
-                auto const x = p1.x + p1.dmx * outer, y = p1.y + p1.dmy * outer;
-                addAcross(p1.x, p1.y, 0.5f, p1.x + p0.dy * outer, p1.y - p0.dx * outer);
-                addAcross(x, y, outerU, x, y);
-                addAcross(p1.x, p1.y, 0.5f, p1.x + p1.dy * outer, p1.y - p1.dx * outer);
-            }
-            addLineEnd(p1);
-        }
-
-        void addLoop(std::span<Point const> const loop, int const numRoundPoints)
-        {
-            if (loop.empty())
-                return;
-
-            auto const* start = end;
-            auto const* previous = &loop.back();
-            for (auto const& point : loop) {
-                addJoin(*previous, point, numRoundPoints);
-                previous = &point;
-            }
-            end = std::copy_n(start, 2, end); // back to the first pair
-        }
-
-        // Two vertices across the line, at some distance from the point
-        void addPair(Point const& p, Point const& line, float const distance, float const v, float const t = 0.0f)
-        {
-            auto const x = p.x + line.dx * distance, y = p.y + line.dy * distance;
-            add(x + line.dy * leftWidth, y - line.dx * leftWidth, leftU, v, -1, t);
-            add(x - line.dy * rightWidth, y + line.dx * rightWidth, rightU, v, 1, t);
-        }
-
-        // `extension` is how far it goes past the end of the line
-        void addFlatCap(Point const& p, Point const& line, float const extension, float const fringe, bool const isStart)
-        {
-            // The start goes from the outside to the line, and the end from the line to the outside
-            if (isStart) {
-                addPair(p, line, -extension - fringe, 0.0f);
-                addPair(p, line, -extension, 1.0f);
-            } else {
-                addPair(p, line, extension, 1.0f);
-                addPair(p, line, extension + fringe, 0.0f);
-            }
-        }
-
-        void addRoundCap(Point const& p, Point const& line, int const numPoints, bool const isStart)
-        {
-            if (!isStart)
-                addPair(p, line, 0, 1);
-
-            for (int i = 0; i < numPoints; i++) {
-                auto const a = i / static_cast<float>(numPoints - 1) * pi;
-                auto const across = std::cos(a) * leftWidth, along = std::sin(a) * (isStart ? -leftWidth : leftWidth);
-                if (!isStart)
-                    add(p.x, p.y, 0.5f);
-                add(p.x - line.dy * across + line.dx * along, p.y + line.dx * across + line.dy * along, leftU);
-                if (isStart)
-                    add(p.x, p.y, 0.5f);
-            }
-
-            if (isStart)
-                addPair(p, line, 0, 1);
-        }
-    };
-
-    void finishSubpaths(bool const findHoles, bool const evenOdd)
+    void finishSubpaths()
     {
         bounds = {};
-        crossesItself = false;
-
-        subpathBounds.clear();
-        if (findHoles && subpaths.size() > 1)
-            for (auto const& subpath : subpaths)
-                subpathBounds.emplace_back().include(getPoints(subpath));
-
-        for (int j = 0; j < static_cast<int>(subpaths.size()); j++) {
-            auto& subpath = subpaths[j];
-
+        for (auto& subpath : subpaths) {
             // If the first and last points are the same, remove the last and mark it as closed
-            if (auto const line = getPoints(subpath); isSamePoint(line.back(), line.front())) {
+            auto const corners = getPoints(subpath);
+            if (isSamePoint(corners.back(), corners.front())) {
                 subpath.numPoints--;
                 subpath.closed = true;
             }
-
-            // Holes go the other way around
-            if (findHoles && subpath.numPoints > 2) {
-                auto const hole = subpaths.size() > 1 && isHole(j, evenOdd);
-                auto const area = getArea(getPoints(subpath));
-                if (hole ? area > 0.0f : area < 0.0f) {
-                    std::ranges::reverse(getPoints(subpath));
-                    subpath.reversed = true;
-                }
-            }
-
-            if (subpath.numPoints == 0)
-                continue;
-
-            bounds.include(getPoints(subpath));
-            for (auto* previous = &getPoints(subpath).back(); auto& p : getPoints(subpath)) {
-                previous->dx = p.x - previous->x;
-                previous->dy = p.y - previous->y;
-                previous->length = normalise(previous->dx, previous->dy);
-                previous = &p;
-            }
+            for (auto const p : getPoints(subpath))
+                bounds.include({ p.x, p.y, p.x, p.y });
         }
     }
 
-    void addPoint(float const x, float const y)
+    void addPoint(Point const p)
     {
-        if (subpaths.empty())
+        if (subpaths.empty() || (subpaths.back().numPoints > 0 && isSamePoint(points.back(), p)))
             return;
 
-        auto& subpath = subpaths.back();
-        Point const point { .x = x, .y = y };
-        if (subpath.numPoints > 0 && isSamePoint(points.back(), point))
-            return;
-
-        points.push_back(point);
-        subpath.numPoints++;
+        points.push_back(p);
+        subpaths.back().numPoints++;
     }
 
     // Adaptive forward differencing
-    void addBezier(juce::Point<float> const p1, juce::Point<float> const p2, juce::Point<float> const p3, juce::Point<float> const p4)
+    void addBezier(Point const p1, Point const p2, Point const p3, Point const p4)
     {
         // Power basis
         auto const a = -p1 + p2 * 3.0f - p3 * 3.0f + p4;
@@ -466,12 +239,12 @@ private:
         auto p = p1, d1 = a + b + c, d2 = a * 6.0f + b * 2.0f, d3 = a * 6.0f;
 
         constexpr int one = 1 << 10;
-        float const tolerance = tessellationTolerance * 4.0f;
+        auto const maxCurvature = tolerance * 4.0f;
         auto const getCurvature = [&] { return d2.getDistanceSquaredFromOrigin() + d3.getDistanceSquaredFromOrigin(); };
 
         for (int t = 0, dt = one; t < one; t += dt) {
             // Halve the step size if we're moving a lot, or overshooting the end
-            while ((getCurvature() > tolerance && dt > 1) || t + dt > one) {
+            while ((getCurvature() > maxCurvature && dt > 1) || t + dt > one) {
                 d1 = d1 * 0.5f - d2 * 0.125f + d3 * 0.0625f;
                 d2 = d2 * 0.25f - d3 * 0.125f;
                 d3 *= 0.125f;
@@ -479,7 +252,7 @@ private:
             }
 
             // Double the step size if we're really flat, and wouldn't overshoot the end
-            while (getCurvature() > 0.0f && getCurvature() < tolerance / 32.0f && dt < one && t + 2 * dt <= one) {
+            while (getCurvature() > 0.0f && getCurvature() < maxCurvature / 32.0f && dt < one && t + 2 * dt <= one) {
                 d1 = d1 * 2.0f + d2;
                 d2 = d2 * 4.0f + d3 * 4.0f;
                 d3 *= 8.0f;
@@ -489,385 +262,163 @@ private:
             p += d1;
             d1 += d2;
             d2 += d3;
-            addPoint(p.x, p.y);
+            addPoint(p);
         }
     }
 
-    // Whether fewer shapes go around the inside of this subpath than around its outside
-    bool isHole(int const subpathIndex, bool const evenOdd)
-    {
-        auto const& subpath = subpaths[subpathIndex];
-        if (subpath.numPoints < 2)
-            return false;
-
-        // Takes a point on the edge, and counts how often the other subpaths go around it
-        auto const p = getPoints(subpath);
-        auto const testX = (p[0].x + p[1].x) * 0.5f;
-        auto const testY = (p[0].y + p[1].y) * 0.5f;
-
-        int winding = 0;
-        for (int i = 0; i < static_cast<int>(subpaths.size()); i++) {
-            auto const& other = subpaths[i];
-            if (i == subpathIndex || other.numPoints < 2)
-                continue;
-
-            // It can't go around a point outside of its bounds
-            auto const& area = subpathBounds[i];
-            if (testX > area.x2 || testX < area.x1 || testY > area.y2 || testY < area.y1)
-                continue;
-
-            int otherWinding = 0;
-            for (auto const* start = &getPoints(other).back(); auto const& end : getPoints(other)) {
-                if ((start->y > testY) != (end.y > testY)) {
-                    auto const xIntersect = (end.x - start->x) * (testY - start->y) / (end.y - start->y) + start->x;
-                    if (testX < xIntersect)
-                        otherWinding += start->y < end.y ? 1 : -1;
-                }
-                start = &end;
-            }
-            winding += other.reversed ? -otherWinding : otherWinding;
-        }
-
-        return evenOdd ? winding & 1 : std::abs(winding + (getArea(p) > 0.0f ? -1 : 1)) < std::abs(winding);
-    }
-
-    void calculateJoins(float const width, juce::PathStrokeType::JointStyle const joint, float const miterLimit, bool const findConvex)
-    {
-        auto const inverseWidth = width > 0.0f ? 1.0f / width : 0.0f;
-
-        // Calculate which joins need extra vertices, and count them
-        for (auto& subpath : subpaths) {
-            auto* p1 = points.data() + subpath.first;
-            auto* p0 = p1 + subpath.numPoints - 1;
-            int numLeft = 0;
-            float turning = 0.0f;
-            subpath.numBevels = 0;
-
-            for (int i = 0; i < subpath.numPoints; i++) {
-                // Extrusion, the average of both normals. It gets longer in sharp corners, to keep the line equally wide
-                p1->dmx = (p0->dy + p1->dy) * 0.5f;
-                p1->dmy = (-p0->dx + -p1->dx) * 0.5f;
-                auto const dmr2 = p1->dmx * p1->dmx + p1->dmy * p1->dmy;
-                if (dmr2 > 0.000001f) {
-                    auto const scale = std::min(1.0f / dmr2, 600.0f);
-                    p1->dmx *= scale;
-                    p1->dmy *= scale;
-                }
-
-                p1->flags = 0;
-
-                auto const cross = p1->dx * p0->dy - p0->dx * p1->dy;
-                if (cross > 0.0f) {
-                    numLeft++;
-                    p1->flags |= Point::Left;
-                }
-
-                // How far the direction vector has swung, a spiral isn't convex
-                if (findConvex && numLeft == i + 1)
-                    turning += std::atan2(cross, p0->dx * p1->dx + p0->dy * p1->dy);
-
-                // Bevel or miter for the inner join
-                auto const limit = std::max(1.01f, std::min(p0->length, p1->length) * inverseWidth);
-                if (dmr2 * limit * limit < 1.0f)
-                    p1->flags |= Point::InnerBevel;
-
-                if (joint != juce::PathStrokeType::mitered || dmr2 * miterLimit * miterLimit < 1.0f)
-                    p1->flags |= Point::Bevel;
-
-                if (p1->flags & (Point::Bevel | Point::InnerBevel))
-                    subpath.numBevels++;
-
-                p0 = p1++;
-            }
-
-            subpath.convex = findConvex && numLeft == subpath.numPoints && std::abs(turning) <= 3.0f * pi;
-        }
-    }
-
-    // Needs the joins. A line can't cross itself if every part of it goes towards its end, or if it's a convex shape
-    bool canCrossItself(float const width)
+    // Whether a part of the line can be on top of another part. `width` includes the antialiasing. It can't if every part of it goes
+    // towards its end, or if it's a convex shape
+    bool canCrossItself(float const width) const
     {
         if (subpaths.size() != 1 || subpaths[0].numPoints < 2)
             return true;
 
         auto const closed = subpaths[0].closed;
-        auto const line = getPoints(subpaths[0]);
-        auto const directionX = line.back().x - line.front().x, directionY = line.back().y - line.front().y;
-        float minCross = 0.0f, maxCross = 0.0f;
+        auto const corners = getPoints(subpaths[0]);
+        auto const direction = corners.back() - corners.front();
+        Point last;
+        float lastLength = 0.0f, minCross = 0.0f, maxCross = 0.0f;
         int numReversals = 0;
+        if (closed) {
+            last = corners.front() - corners.back();
+            lastLength = last.getDistanceFromOrigin();
+            last /= lastLength;
+        }
 
-        for (size_t i = 0; i < line.size() - (closed ? 0 : 1); i++) {
-            auto const &p0 = i > 0 ? line[i - 1] : line.back(), &p1 = line[i];
-            if (!closed && p1.dx * directionX + p1.dy * directionY <= 0.0f)
+        for (size_t i = 0; i < corners.size() - (closed ? 0 : 1); i++) {
+            auto next = corners[(i + 1) % corners.size()] - corners[i];
+            auto const length = next.getDistanceFromOrigin();
+            next /= length;
+            if (!closed && next.getDotProduct(direction) <= 0.0f)
                 return true;
-            if (!closed && i == 0)
-                continue;
 
-            // In a sharp corner, both sides overlap for a while
-            auto const cross = p1.dx * p0.dy - p0.dx * p1.dy, dot = p0.dx * p1.dx + p0.dy * p1.dy;
-            if ((p1.flags & Point::InnerBevel) || std::abs(cross) * width * 2.0f >= (1.0f + dot) * std::min(p0.length, p1.length))
-                return true;
+            if (closed || i > 0) {
+                // In a sharp corner, both sides overlap for a while
+                auto const cross = next.x * last.y - last.x * next.y, dot = last.getDotProduct(next);
+                if (std::abs(cross) * width * 2.0f >= (1.0f + dot) * std::min(lastLength, length))
+                    return true;
 
-            minCross = std::min(minCross, cross);
-            maxCross = std::max(maxCross, cross);
-            numReversals += (p0.dx < 0.0f) != (p1.dx < 0.0f);
+                minCross = std::min(minCross, cross);
+                maxCross = std::max(maxCross, cross);
+                numReversals += (last.x < 0.0f) != (next.x < 0.0f);
+            }
+            last = next;
+            lastLength = length;
         }
         return closed && (numReversals > 2 || std::min(-minCross, maxCross) > 0.001f);
     }
 
-    VZVertex* reserveVertices(int const numVertices)
-    {
-        if (static_cast<size_t>(numVertices) > vertices.size())
-            vertices.resize(numVertices);
-        return vertices.data();
-    }
-
-    std::span<Point> getPoints(VZSubpath const& subpath)
+    std::span<Point const> getPoints(Subpath const& subpath) const
     {
         return std::span(points).subspan(subpath.first, subpath.numPoints);
     }
 
-    static float getArea(std::span<Point const> const polygon)
+    bool isSamePoint(Point const a, Point const b) const
     {
-        float area = 0;
-        for (size_t i = 2; i < polygon.size(); i++) {
-            auto const &a = polygon[0], &b = polygon[i - 1], &c = polygon[i];
-            auto const abx = b.x - a.x, aby = b.y - a.y;
-            auto const acx = c.x - a.x, acy = c.y - a.y;
-            area += acx * aby - abx * acy;
-        }
-        return area * 0.5f;
-    }
-
-    static float normalise(float& x, float& y)
-    {
-        auto const d = std::sqrt(x * x + y * y);
-        if (d > 1e-6f) {
-            auto const id = 1.0f / d;
-            x *= id;
-            y *= id;
-        }
-        return d;
-    }
-
-    bool isSamePoint(Point const& a, Point const& b) const
-    {
-        auto const dx = b.x - a.x, dy = b.y - a.y;
-        return dx * dx + dy * dy < distanceTolerance * distanceTolerance;
+        return a.getDistanceSquaredFrom(b) < tolerance * tolerance * 0.0016f;
     }
 
     std::vector<Point> points;
-    std::vector<VZSubpath> subpaths;
-    std::vector<VZBounds> subpathBounds; // only to find holes
-    std::vector<VZVertex> vertices;
+    std::vector<Subpath> subpaths;
+    std::vector<VZPoint> line;
     VZBounds bounds;
     float lineLength = 0.0f;
     bool crossesItself = false;
-
-    float tessellationTolerance = 0.25f;
-    float distanceTolerance = 0.01f;
-    float fringeWidth = 1.0f;
+    float const tolerance;
 };
 
-// Turns paths into triangles, and keeps the triangles of paths that get drawn more than once
+// Unlike AffineTransform::getScaleFactor(), this also works if it's rotated
+static float getAverageScale(juce::AffineTransform const& t)
+{
+    return (std::hypot(t.mat00, t.mat01) + std::hypot(t.mat10, t.mat11)) * 0.5f;
+}
+
+// Whether the scale isn't the same in every direction
+static bool isStretched(juce::AffineTransform const& t)
+{
+    auto const x = t.mat00 * t.mat00 + t.mat10 * t.mat10, y = t.mat01 * t.mat01 + t.mat11 * t.mat11;
+    return std::max(std::abs(x - y), std::abs(t.mat00 * t.mat01 + t.mat10 * t.mat11)) > 0.02f * std::max(x, y);
+}
+
+// Everything with the same last bits in its hash shares four places, so nothing has to be cleaned up
+template<typename T>
+static std::span<T> getSet(std::vector<T>& entries, uint64_t const hash)
+{
+    constexpr size_t setSize = 4;
+    return std::span(entries).subspan((hash & (entries.size() / setSize - 1)) * setSize, setSize);
+}
+
+// Keeps paths in the memory of the GPU. A path stays the same when it moves, rotates or changes a bit in size, only the shaders know where
+// it is. For every size, it gets scaled to the closest power of two
 class VZPathCache {
 public:
-    // Valid until you get the next ones
-    struct Triangles {
-        std::span<VZSubpath const> subpaths;
-        VZBounds bounds;
-        float lineLength;
+    explicit VZPathCache(VZBackend& vzBackend)
+        : backend(vzBackend)
+    {
+    }
+
+    // Valid until you get the next one
+    struct Shape {
+        VZGeometry const& geometry;
         juce::AffineTransform transform; // to where the path is now
+        float lineLength = 0.0f; // after the transform, only for wide lines
         bool crossesItself = false;
     };
 
-    void beginFrame(float const pixelRatio)
+    void beginFrame()
     {
-        if (1.0f / pixelRatio != tessellator.getFringeWidth()) {
-            tessellator.setPixelRatio(pixelRatio);
-            entries.clear();
-            numVertices = 0;
-        }
-
-        if (numVertices > maxVertices || entries.size() > maxEntries)
-            removeUnused();
         frame++;
-        blurry = false;
     }
 
-    float getFringeWidth() const { return tessellator.getFringeWidth(); }
-
-    // If this frame had paths that were zooming, with the triangles for another size
-    bool isBlurry() const { return blurry; }
-
-    Triangles getFill(juce::Path const& path, juce::AffineTransform const& transform)
+    // All transforms in here go from the path to the view
+    Shape getFill(juce::Path const& path, uint64_t const pathHash, juce::AffineTransform const& transform, float const pixelRatio)
     {
-        return get(path.isUsingNonZeroWinding() ? 0 : 1, path, transform, [&] {
-            tessellator.flatten(path, transform, true);
-            tessellator.expandFill();
+        // How many pixels one unit has in the path
+        auto const determinant = std::abs(transform.getDeterminant()) * pixelRatio;
+        auto const scaleX = getPowerOfTwo(determinant / std::hypot(transform.mat11, transform.mat01) * 1.01f);
+        auto const scaleY = getPowerOfTwo(determinant / std::hypot(transform.mat10, transform.mat00) * 1.01f);
+
+        auto const& entry = findEntry(getHash(pathHash, std::array { 1.0f, scaleX, scaleY }), [&](Entry& e) {
+            encoder.encode(path, juce::AffineTransform::scale(scaleX, scaleY));
+            auto const curves = encoder.getCurves(), cells = encoder.getCells();
+            e.geometry = { .kind = VZGeometry::Kind::Cells, .numParts = static_cast<int>(cells.size() / 2), .numCurvePoints = static_cast<int>(curves.size()), .numInnerParts = encoder.getNumInnerCells(), .innerArea = encoder.getInnerArea(), .bounds = encoder.getBounds() };
+            backend.store(e.geometry, curves, cells);
         });
+        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(transform) };
     }
 
-    Triangles getStroke(juce::Path const& path, juce::AffineTransform const& transform, juce::PathStrokeType const& type, float const scaledWidth, bool const isTransparent)
+    // `width` is after the transform, which can't be stretched here. Corners would have another angle
+    Shape getLine(juce::Path const& path, juce::AffineTransform const& transform, float const pixelRatio, float const width, juce::PathStrokeType const& type, bool const isTransparent)
     {
-        uint64_t hash = isTransparent ? 4 : 2;
-        addToHash(hash, type.getStrokeThickness());
-        addToHash(hash, type.getJointStyle());
-        addToHash(hash, type.getEndStyle());
-        addToHash(hash, getMiterLimit(type));
-        return get(hash, path, transform, [&] {
-            tessellator.flatten(path, transform, false);
-            tessellator.expandStroke(scaledWidth * 0.5f, type, isTransparent);
+        auto const size = getAverageScale(transform), scale = getPowerOfTwo(size * pixelRatio * 1.98f);
+
+        // The width only has to be about right, this is one of 8 steps between two powers of two
+        auto const halfWidth = std::exp2(std::ceil(std::log2(width * 0.5f * scale / size) * 8.0f - 0.1f) * 0.125f);
+        auto const joint = static_cast<float>(type.getJointStyle()), cap = static_cast<float>(type.getEndStyle());
+        auto const& entry = findEntry(getHash(getPathHash(path), std::array { isTransparent ? 3.0f : 2.0f, scale, halfWidth, joint, cap }), [&](Entry& e) {
+            lineEncoder.flatten(path, juce::AffineTransform::scale(scale));
+            lineEncoder.makeLine(halfWidth, type, isTransparent);
+            saveLine(e);
         });
+        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .crossesItself = entry.crossesItself };
     }
 
-    // This is faster than finding it in the cache
-    Triangles getLine(juce::Line<float> const& line, juce::AffineTransform const& transform, float const scaledWidth)
+    Shape getWideLine(juce::Path const& path, juce::AffineTransform const& transform, float const pixelRatio)
     {
-        tessellator.setLine(line, transform);
-        tessellator.expandStroke(scaledWidth * 0.5f, juce::PathStrokeType(scaledWidth), false);
-        return { tessellator.getSubpaths(), tessellator.getBounds(), tessellator.getLineLength(), {} };
-    }
-
-    Triangles getWideStroke(juce::Path const& path, juce::AffineTransform const& transform, float const width, float const scaledWidth)
-    {
-        uint64_t hash = 3;
-        addToHash(hash, width);
-        return get(hash, path, transform, [&] {
-            tessellator.flatten(path, transform, false);
-            tessellator.expandWide(scaledWidth * 0.5f);
+        auto const size = getAverageScale(transform), scale = getPowerOfTwo(size * pixelRatio * 1.98f);
+        auto const& entry = findEntry(getHash(getPathHash(path), std::array { 4.0f, scale }), [&](Entry& e) {
+            lineEncoder.flatten(path, juce::AffineTransform::scale(scale));
+            lineEncoder.makeWideLine();
+            saveLine(e);
         });
+        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .lineLength = entry.lineLength / scale * size };
     }
 
-private:
-    static constexpr size_t maxVertices = 1 << 20; // 16 MB
-    static constexpr size_t maxEntries = 1 << 13;
-    static constexpr uint64_t hashMultiplier = 0x9e3779b97f4a7c15; // from the golden ratio, which spreads the bits well
-
-    struct Entry {
-        std::vector<VZSubpath> subpaths;
-        std::vector<VZVertex> vertices;
-        juce::AffineTransform transform;
-        VZBounds bounds;
-        float lineLength = 0.0f;
-        bool crossesItself = false;
-
-        // About the last time it was drawn
-        uint64_t frame = 0; // 0 if it's new
-        juce::AffineTransform lastTransform;
-        bool scaleChanged = false;
-
-        // For example a large glyph with two font sizes, then every scale has an entry of its own
-        bool hasMultipleScales = false;
-    };
-
-    Triangles get(uint64_t hash, juce::Path const& path, juce::AffineTransform const& transform, auto&& tessellate)
+    static uint64_t getPathHash(juce::Path const& path)
     {
-        auto const getUncached = [&]() -> Triangles {
-            tessellate();
-            return { tessellator.getSubpaths(), tessellator.getBounds(), tessellator.getLineLength(), {}, tessellator.doesCrossItself() };
-        };
+        static constexpr int numPoints[] = { 1, 1, 2, 3, 0 }; // of each type of path element
 
-        // This takes as long as finding them in the cache
-        if (isSimple(path))
-            return getUncached();
-
-        addToHash(hash, path);
-        auto& entry = findEntry(hash, transform);
-        auto const isNew = entry.frame == 0;
-        auto const scaleChanged = !isNew && !hasSimilarSize(entry.lastTransform.inverted().followedBy(transform), 1.001f);
-        auto const isZooming = scaleChanged && entry.scaleChanged; // it also changed the time before
-        entry.frame = frame;
-        entry.scaleChanged = scaleChanged;
-        entry.lastTransform = transform;
-
-        // Only save the triangles when a path comes back, many are only drawn once
-        if (isNew)
-            return getUncached();
-
-        // The width of the antialiasing depends on the scale, but you can't see that while zooming. VZSurface draws it again afterwards
-        auto offset = entry.transform.inverted().followedBy(transform);
-        if (entry.vertices.empty() || !hasSimilarSize(offset, isZooming ? 2.0f : 1.01f)) {
-            tessellate();
-            save(entry, transform);
-        }
-
-        // Don't let rounding errors move it
-        auto const& saved = entry.transform;
-        if (hasSameScale(saved, transform))
-            offset = juce::AffineTransform::translation(transform.mat02 - saved.mat02, transform.mat12 - saved.mat12);
-        else if (!hasSimilarSize(offset, 1.01f)) // it stays sharp if it only rotates
-            blurry = true;
-        return { entry.subpaths, entry.bounds, entry.lineLength, offset, entry.crossesItself };
-    }
-
-    Entry& findEntry(uint64_t hash, juce::AffineTransform const& transform)
-    {
-        // If the same frame has it at two scales, they would keep replacing each other
-        auto& entry = entries[hash];
-        if (entry.frame == frame && !hasSameScale(entry.lastTransform, transform))
-            entry.hasMultipleScales = true;
-        if (!entry.hasMultipleScales)
-            return entry;
-
-        entry.frame = frame;
-        float const scale[] = { transform.mat00, transform.mat01, transform.mat10, transform.mat11 };
-        addToHash(hash, scale);
-        return entries[hash];
-    }
-
-    void save(Entry& entry, juce::AffineTransform const& transform)
-    {
-        numVertices -= entry.vertices.size();
-        entry.vertices.clear();
-        entry.subpaths.assign(tessellator.getSubpaths().begin(), tessellator.getSubpaths().end());
-        for (auto const& subpath : entry.subpaths) {
-            entry.vertices.insert(entry.vertices.end(), subpath.fill.begin(), subpath.fill.end());
-            entry.vertices.insert(entry.vertices.end(), subpath.stroke.begin(), subpath.stroke.end());
-        }
-        numVertices += entry.vertices.size();
-
-        // Make the subpaths use our copy of the vertices
-        auto const* start = entry.vertices.data();
-        for (auto& subpath : entry.subpaths) {
-            for (auto* part : { &subpath.fill, &subpath.stroke }) {
-                *part = { start, part->size() };
-                start += part->size();
-            }
-        }
-
-        entry.transform = transform;
-        entry.bounds = tessellator.getBounds();
-        entry.lineLength = tessellator.getLineLength();
-        entry.crossesItself = tessellator.doesCrossItself();
-    }
-
-    // Only keeps what was drawn in the last frame, or nothing if that is too much already
-    void removeUnused()
-    {
-        std::erase_if(entries, [this](auto const& item) { return item.second.frame != frame; });
-        numVertices = 0;
-        for (auto const& [hash, entry] : entries)
-            numVertices += entry.vertices.size();
-
-        if (numVertices > maxVertices || entries.size() > maxEntries) {
-            entries.clear();
-            numVertices = 0;
-        }
-    }
-
-    static constexpr int numPoints[] = { 1, 1, 2, 3, 0 }; // of each type of path element
-
-    static bool isSimple(juce::Path const& path)
-    {
-        int total = 0;
-        for (juce::Path::Iterator i(path); total < 4 && i.next();)
-            total += numPoints[i.elementType];
-        return total < 4;
-    }
-
-    static void addToHash(uint64_t& hash, juce::Path const& path)
-    {
+        uint64_t hash = 0;
         for (juce::Path::Iterator i(path); i.next();) {
             auto const n = numPoints[i.elementType];
             hash ^= (static_cast<uint64_t>(i.elementType) + 1) * hashMultiplier;
@@ -878,37 +429,89 @@ private:
             if (n > 2)
                 addToHash(hash, juce::Point(i.x3, i.y3));
         }
+        return hash;
+    }
+
+    static uint64_t getHash(uint64_t hash, auto const& values)
+    {
+        for (auto const& value : values)
+            addToHash(hash, value);
+        return hash;
+    }
+
+    static uint64_t getHash(uint64_t const hash, juce::AffineTransform const& t)
+    {
+        return getHash(hash, std::array { juce::Point(t.mat00, t.mat01), juce::Point(t.mat02, t.mat10), juce::Point(t.mat11, t.mat12) });
+    }
+
+private:
+    static constexpr size_t maxEntries = 1 << 16;
+    static constexpr uint64_t hashMultiplier = 0x9e3779b97f4a7c15; // from the golden ratio, which spreads the bits well
+
+    struct Entry {
+        uint64_t hash = 0;
+        uint64_t lastFrame = 0; // that used it
+        VZGeometry geometry;
+        float lineLength = 0.0f;
+        bool crossesItself = false;
+    };
+
+    Entry& findEntry(uint64_t const hash, auto const& create)
+    {
+        auto const set = getSet(entries, hash);
+        auto entry = std::ranges::find(set, hash, &Entry::hash);
+        if (entry != set.end() && backend.keep(entry->geometry)) {
+            entry->lastFrame = frame;
+            return *entry;
+        }
+
+        if (entry == set.end()) {
+            entry = std::ranges::min_element(set, {}, &Entry::lastFrame);
+            if (entry->lastFrame + 1 >= frame && entries.size() < maxEntries) { // something still needs all of these
+                std::vector<Entry> old(entries.size() * 2);
+                old.swap(entries);
+                for (auto const& e : old)
+                    if (e.lastFrame + 1 >= frame)
+                        *std::ranges::min_element(getSet(entries, e.hash), {}, &Entry::lastFrame) = e;
+                return findEntry(hash, create);
+            }
+        }
+
+        *entry = { .hash = hash, .lastFrame = frame };
+        create(*entry);
+        return *entry;
+    }
+
+    void saveLine(Entry& entry)
+    {
+        auto const line = lineEncoder.getLine();
+        entry.geometry = { .kind = VZGeometry::Kind::Line, .numParts = static_cast<int>(line.size()), .bounds = lineEncoder.getBounds() };
+        entry.lineLength = lineEncoder.getLineLength();
+        entry.crossesItself = lineEncoder.doesCrossItself();
+        backend.store(entry.geometry, line);
+    }
+
+    // The largest one that isn't larger than this
+    static float getPowerOfTwo(float const x)
+    {
+        return x > 1.0e-9f && x < 1.0e9f ? std::ldexp(1.0f, std::ilogb(x)) : 1.0f;
     }
 
     template<typename T>
     static void addToHash(uint64_t& hash, T const& value)
     {
-        uint64_t blocks[(sizeof(T) + 7) / 8] = {};
-        std::memcpy(blocks, &value, sizeof(T));
-        for (auto const block : blocks) {
-            hash = (hash ^ block) * hashMultiplier;
-            hash ^= hash >> 32;
-        }
+        uint64_t block = 0;
+        static_assert(sizeof(T) <= sizeof(block));
+        std::memcpy(&block, &value, sizeof(T));
+        hash = (hash ^ block) * hashMultiplier;
+        hash ^= hash >> 29; // not 32, because then the signs of x and y can cancel out those of the previous point
     }
 
-    static bool hasSameScale(juce::AffineTransform const& a, juce::AffineTransform const& b)
-    {
-        return a.mat00 == b.mat00 && a.mat01 == b.mat01 && a.mat10 == b.mat10 && a.mat11 == b.mat11;
-    }
-
-    // Whether this makes nothing larger or smaller by more than the limit, and doesn't mirror it
-    static bool hasSimilarSize(juce::AffineTransform const& t, float const limit)
-    {
-        // The sum and difference of the largest and smallest scale, the smallest one is negative if it's mirrored
-        auto const sum = std::hypot(t.mat00 + t.mat11, t.mat10 - t.mat01), difference = std::hypot(t.mat00 - t.mat11, t.mat10 + t.mat01);
-        return sum + difference < 2.0f * limit && (sum - difference) * limit > 2.0f;
-    }
-
-    VZTessellator tessellator;
-    std::unordered_map<uint64_t, Entry> entries;
-    size_t numVertices = 0;
-    uint64_t frame = 0;
-    bool blurry = false;
+    VZBackend& backend;
+    VZLineEncoder lineEncoder;
+    VZPathEncoder encoder;
+    std::vector<Entry> entries = std::vector<Entry>(1024);
+    uint64_t frame = 2; // so that new entries weren't used in the last frame
 };
 
 // Keeps gradients that aren't just two colours from start to end in the rows of an image
@@ -973,22 +576,22 @@ public:
     struct Glyph {
         int image = 0;
         float x = 0.0f, y = 0.0f, width = 0.0f, height = 0.0f; // in ems
-        int16_t u1 = 0, v1 = 0, u2 = 0, v2 = 0;
+        VZPoint coordinates {}; // in the image
         float pixelsPerEm = 0.0f;
         juce::Path outline; // in ems
+        uint64_t outlineHash = 0;
         bool hasColours = false; // then the image is only for this glyph
 
-        // The distance field becomes inaccurate if it's enlarged too much
-        bool needsOutline(float const newPixelsPerEm) const
+        // The distance field becomes inaccurate if it's enlarged too much. Above this size, it needs the outline
+        float getMaxPixelsPerEm() const
         {
-            return !outline.isEmpty() && (image == 0 || newPixelsPerEm > pixelsPerEm * 1.5f);
+            return outline.isEmpty() ? std::numeric_limits<float>::max() : image == 0 ? 0.0f : pixelsPerEm * 1.5f;
         }
     };
 
     explicit VZGlyphAtlas(VZBackend& vzBackend)
         : backend(vzBackend)
     {
-        tessellator.setPixelRatio(2.0f);
     }
 
     Glyph const& operator[](int const index) const { return glyphs[static_cast<size_t>(index)]; }
@@ -1017,13 +620,14 @@ public:
             return index;
         }
 
-        tessellator.flatten(outline, juce::AffineTransform::scale(pixelsPerEm, pixelsPerEm), false);
-        auto const& bounds = tessellator.getBounds();
-        if (tessellator.getSubpaths().empty() || bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1)
+        lineEncoder.flatten(outline, juce::AffineTransform::scale(pixelsPerEm, pixelsPerEm));
+        auto const& bounds = lineEncoder.getBounds();
+        if (bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1)
             return index;
 
         glyph.pixelsPerEm = pixelsPerEm;
         glyph.outline = std::move(outline);
+        glyph.outlineHash = VZPathCache::getPathHash(glyph.outline);
 
         auto const left = bounds.x1 - padding, top = bounds.y1 - padding;
         auto const width = (static_cast<int>(std::ceil(bounds.x2 - bounds.x1 + 2 * padding)) + 3) & ~3; // a multiple of 4
@@ -1037,7 +641,7 @@ public:
         std::vector<float> distances(numPixels, range * range); // squared
         std::vector<int> crossings(numPixels); // by segments between this pixel and the next one
 
-        tessellator.forEachSegment([&](float const x1, float const y1, float const x2, float const y2) {
+        lineEncoder.forEachSegment([&](float const x1, float const y1, float const x2, float const y2) {
             auto const startX = x1 - left - 0.5f, startY = y1 - top - 0.5f;
             auto const endX = x2 - left - 0.5f, endY = y2 - top - 0.5f;
             auto const dx = endX - startX, dy = endY - startY;
@@ -1086,8 +690,7 @@ public:
 private:
     struct Page {
         int image = 0;
-        int nextX = 0, nextY = 0;
-        int rowHeight = 0;
+        VZBackend::Rows rows;
     };
 
     void addTile(Glyph& glyph, int const width, int const height, std::vector<uint8_t> const& pixels)
@@ -1095,15 +698,11 @@ private:
         constexpr int gutter = 4; // empty space around the tile
         auto const fullWidth = width + 2 * gutter, fullHeight = height + 2 * gutter;
 
-        if (page.nextX + fullWidth > pageSize) {
-            page.nextX = 0;
-            page.nextY += page.rowHeight;
-            page.rowHeight = 0;
-        }
-
-        if (page.image == 0 || page.nextY + fullHeight > pageSize) {
-            page = { backend.reserveImage() };
+        auto position = page.rows.add(fullWidth, fullHeight, pageSize, page.image != 0 ? pageSize : 0);
+        if (!position) {
+            page = { .image = backend.reserveImage(), .rows = {} };
             backend.createImage(page.image, juce::Image::SingleChannel, pageSize, pageSize, 0, nullptr);
+            position = page.rows.add(fullWidth, fullHeight, pageSize, pageSize);
         }
 
         // Metal wants the rows aligned to 256 bytes if it has to copy them with the GPU
@@ -1111,23 +710,15 @@ private:
         std::vector<uint8_t> tile(static_cast<size_t>(bytesPerRow) * fullHeight);
         for (int row = 0; row < height; row++)
             std::memcpy(tile.data() + static_cast<size_t>(row + gutter) * bytesPerRow + gutter, pixels.data() + static_cast<size_t>(row) * width, width);
-        backend.updateImage(page.image, page.nextX, page.nextY, fullWidth, fullHeight, bytesPerRow, tile.data());
+        backend.updateImage(page.image, position->x, position->y, fullWidth, fullHeight, bytesPerRow, tile.data());
 
-        auto const getCoordinate = [](int const texel) {
-            return static_cast<int16_t>(static_cast<float>(texel) / pageSize * (1 << 14));
-        };
         glyph.image = page.image;
-        glyph.u1 = getCoordinate(page.nextX + gutter);
-        glyph.v1 = getCoordinate(page.nextY + gutter);
-        glyph.u2 = getCoordinate(page.nextX + gutter + width);
-        glyph.v2 = getCoordinate(page.nextY + gutter + height);
-
-        page.nextX += fullWidth;
-        page.rowHeight = std::max(page.rowHeight, fullHeight);
+        auto const x = static_cast<float>(position->x + gutter), y = static_cast<float>(position->y + gutter);
+        glyph.coordinates = { x / pageSize, y / pageSize, (x + static_cast<float>(width)) / pageSize, (y + static_cast<float>(height)) / pageSize };
     }
 
     VZBackend& backend;
-    VZTessellator tessellator;
+    VZLineEncoder lineEncoder { 0.125f };
     std::vector<Glyph> glyphs;
     std::unordered_map<uint64_t, int> indices;
     Page page;
@@ -1135,9 +726,24 @@ private:
     static constexpr int pageSize = 2048;
 };
 
+// What this keeps to draw text more than once
+struct VZGraphics::GlyphCache {
+    struct Run {
+        int image;
+        size_t firstGlyph;
+        bool hasColours; // then this is one glyph, with an image of its own
+        VZGeometry geometry {};
+    };
+
+    std::vector<Glyph> glyphs;
+    std::vector<Run> runs;
+    float maxPixelsPerEm = std::numeric_limits<float>::max(); // anything larger needs outlines
+};
+
 struct VZRenderer::Impl final {
     explicit Impl(std::unique_ptr<VZBackend> vzBackend)
         : backend(std::move(vzBackend))
+        , paths(*backend)
         , glyphAtlas(*backend)
         , colourRamps(*backend)
     {
@@ -1171,24 +777,11 @@ struct VZRenderer::Impl final {
         return states.back();
     }
 
-    // Unlike AffineTransform::getScaleFactor(), this also works if it's rotated
-    static float getAverageScale(juce::AffineTransform const& t)
-    {
-        return (std::hypot(t.mat00, t.mat01) + std::hypot(t.mat10, t.mat11)) * 0.5f;
-    }
-
     // By anything other than a quarter turn, or skewed
     static bool isRotated(juce::AffineTransform const& t)
     {
         auto const [smallest, largest] = std::minmax({ std::max(std::abs(t.mat00), std::abs(t.mat11)), std::max(std::abs(t.mat01), std::abs(t.mat10)) });
         return smallest > 0.001f * largest;
-    }
-
-    // Whether the scale isn't the same in every direction
-    static bool isStretched(juce::AffineTransform const& t)
-    {
-        auto const x = t.mat00 * t.mat00 + t.mat10 * t.mat10, y = t.mat01 * t.mat01 + t.mat11 * t.mat11;
-        return std::max(std::abs(x - y), std::abs(t.mat00 * t.mat01 + t.mat10 * t.mat11)) > 0.02f * std::max(x, y);
     }
 
     static void applyAlpha(VZPaint& paint, float const alpha)
@@ -1215,7 +808,7 @@ struct VZRenderer::Impl final {
     {
         // Just like in JUCE, the blend mode is only for images. Those can also be inside of a clip region that needs a texture, then all of it gets the blend mode
         auto const isImage = paint.type == VZPaintType::Image || paint.type == VZPaintType::AlphaImage || paint.type == VZPaintType::PixelImage || paint.type == VZPaintType::Layer;
-        return { paint, state().scissor, isImage ? state().blendMode : juce::BlendMode::sourceOver, paths.getFringeWidth() };
+        return { paint, state().scissor, isImage ? state().blendMode : juce::BlendMode::sourceOver };
     }
 
     void save()
@@ -1518,11 +1111,24 @@ struct VZRenderer::Impl final {
 
     void fillPath(juce::Path const& path, juce::AffineTransform const& transform)
     {
-        auto const triangles = paths.getFill(path, transform.followedBy(state().transform));
-        auto const paint = getPaint(state().paint);
+        fillPathWith(getPaint(state().paint), path, VZPathCache::getPathHash(path), transform.followedBy(state().transform));
+    }
+
+    void fillPathWith(VZPaint const& paint, juce::Path const& path, uint64_t const hash, juce::AffineTransform const& toView)
+    {
+        // The shader thinks that pixels are upright rectangles in the coordinates of the path. Those can't be rotated and stretched at once
+        if (isStretched(toView) && isRotated(toView)) {
+            auto transformed = path;
+            transformed.applyTransform(toView.withAbsoluteTranslation(0.0f, 0.0f));
+            fillPathWith(paint, transformed, VZPathCache::getPathHash(transformed), juce::AffineTransform::translation(toView.getTranslationX(), toView.getTranslationY()));
+            return;
+        }
+
         auto style = getStyle(paint);
         style.evenOdd = !path.isUsingNonZeroWinding();
-        backend->drawFill(style, triangles.subpaths, triangles.bounds, triangles.transform);
+        style.opaque = isOpaque(paint) && isOnWholePixels(state().scissor.getBounds(), {});
+        auto const shape = paths.getFill(path, hash, toView, pixelRatio);
+        backend->draw(style, shape.geometry, shape.transform);
     }
 
     struct VisibleWidth {
@@ -1532,67 +1138,93 @@ struct VZRenderer::Impl final {
     // Lines that are thinner than a pixel become transparent instead
     VisibleWidth getVisibleWidth(float const width) const
     {
-        auto const fringe = paths.getFringeWidth();
+        auto const fringe = 1.0f / pixelRatio;
         auto const scaledWidth = std::clamp(width * getAverageScale(state().transform), 0.0f, 1000.0f);
         auto const alpha = std::min(scaledWidth / fringe, 1.0f);
         return { std::max(scaledWidth, fringe), alpha };
     }
 
-    // If a line isn't equally wide everywhere, only a fill can have its shape. But a fill can't be thinner than a pixel, so thin lines stay a stroke
-    bool needsOutline(float const thickness) const
-    {
-        auto const& t = state().transform;
-        return isStretched(t) && thickness * std::max(std::hypot(t.mat00, t.mat10), std::hypot(t.mat01, t.mat11)) >= 2.0f * paths.getFringeWidth();
-    }
-
+    // A line is a row of separate shapes. Where those overlap, a transparent line would be less transparent, because the GPU blends the
+    // same pixel twice. So there are a few ways to draw one:
+    // - Stretched more in one direction: fills its outline, because the width isn't the same everywhere
+    // - Opaque, or it can't cross itself: draws the parts directly. If it's transparent, the corners also don't overlap with the rest
+    // - Transparent and may cross itself: keeps the strongest colour of every pixel in a texture, and then draws that
     void strokePath(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform)
     {
-        if (needsOutline(type.getStrokeThickness())) {
+        if (isStretched(state().transform)) { // then it isn't equally wide everywhere, and only a fill can have its shape
             juce::Path outline;
             type.createStrokedPath(outline, path, transform, getAverageScale(state().transform) * pixelRatio);
             fillPath(outline, {});
             return;
         }
 
+        if (isStretched(transform)) {
+            auto transformed = path;
+            transformed.applyTransform(transform);
+            strokePath(transformed, type, {});
+            return;
+        }
+
         auto paint = getPaint(state().paint);
-        auto const isTransparent = VEZEL_ACCURATE_STROKES && !(paint.innerColour.isOpaque() && (paint.type == VZPaintType::Colour || (paint.type == VZPaintType::Gradient && paint.outerColour.isOpaque())));
+        auto const isTransparent = VEZEL_ACCURATE_STROKES && !isOpaquePaint(paint);
         auto const [width, alpha] = getVisibleWidth(type.getStrokeThickness());
         applyAlpha(paint, alpha);
-        auto const triangles = paths.getStroke(path, transform.followedBy(state().transform), type, width, isTransparent);
-        if (!triangles.crossesItself) {
-            backend->drawStroke(getStyle(paint), triangles.subpaths, width, triangles.lineLength, triangles.transform);
+        auto const shape = paths.getLine(path, transform.followedBy(state().transform), pixelRatio, width, type, isTransparent);
+        if (!shape.crossesItself) {
+            drawLineShape(paint, shape.geometry, shape.transform, width, type, isTransparent);
             return;
         }
 
         // Every part of the line that goes over a pixel draws it again, but only the strongest one should count. That needs a texture,
         // so that it doesn't include what is behind the line
-        auto const [x1, y1, x2, y2] = triangles.bounds;
-        auto const area = juce::Rectangle<float>::leftTopRightBottom(x1, y1, x2, y2).transformedBy(triangles.transform) * pixelRatio;
+        auto const [x1, y1, x2, y2] = shape.geometry.bounds;
+        auto const extra = width * 0.5f * std::max(1.5f, type.getJointStyle() == juce::PathStrokeType::mitered ? getMiterLimit(type) : 0.0f) + 1.0f / pixelRatio;
+        auto const area = juce::Rectangle<float>::leftTopRightBottom(x1, y1, x2, y2).transformedBy(shape.transform).expanded(extra) * pixelRatio;
         save();
         state().alpha = 1.0f; // the paint has it already
         state().blendMode = juce::BlendMode::sourceOver; // that's only for images
-        if (beginTexture(nullptr, nullptr, area.getSmallestIntegerContainer())) {
-            auto style = getStyle(paint);
-            style.blendMode = maximumBlendMode;
-            backend->drawStroke(style, triangles.subpaths, width, triangles.lineLength, triangles.transform);
-        }
+        if (beginTexture(nullptr, nullptr, area.getSmallestIntegerContainer()))
+            drawLineShape(paint, shape.geometry, shape.transform, width, type, false, maximumBlendMode);
         restore();
+    }
+
+    void drawLineShape(VZPaint const& paint, VZGeometry const& geometry, juce::AffineTransform const& transform, float const width, juce::PathStrokeType const& type, bool const isSeparate, std::optional<juce::BlendMode> const blendMode = {})
+    {
+        auto const joint = type.getJointStyle();
+        auto const cap = type.getEndStyle();
+        auto style = getStyle(paint);
+        style.lineWidth = width;
+        style.miterLimit = joint == juce::PathStrokeType::mitered ? getMiterLimit(type) : 0.0f;
+        style.lineStyle = (joint == juce::PathStrokeType::mitered ? VZLineStyle::Mitered : 0) | (joint == juce::PathStrokeType::curved ? VZLineStyle::RoundJoint : 0)
+            | (cap == juce::PathStrokeType::square ? VZLineStyle::SquareCap : 0) | (cap == juce::PathStrokeType::rounded ? VZLineStyle::RoundCap : 0) | (isSeparate ? VZLineStyle::Separate : 0);
+        if (blendMode)
+            style.blendMode = *blendMode;
+        backend->draw(style, geometry, transform);
     }
 
     void drawLine(juce::Line<float> const line, float const thickness)
     {
-        if (needsOutline(thickness)) {
+        if (isStretched(state().transform)) {
             juce::Path outline;
             outline.addLineSegment(line, thickness);
             fillPath(outline, {});
             return;
         }
 
+        auto const [x1, y1, x2, y2] = std::array { line.getStartX(), line.getStartY(), line.getEndX(), line.getEndY() };
+        if (x1 == x2 && y1 == y2)
+            return;
+
+        // One straight part and two caps
+        constexpr auto cap = VZLineFlags::Part + VZLineFlags::PartCount;
+        VZPoint const points[] = { { x1, y1, 0.0f, VZLineFlags::Start + VZLineFlags::End }, { x2, y2, 0.0f, VZLineFlags::Hidden }, { 2.0f, 0.0f, 0.0f, VZLineFlags::Start + cap }, { 2.0f, 0.0f, 0.0f, VZLineFlags::End + cap } };
+        VZGeometry geometry { .kind = VZGeometry::Kind::Line, .numParts = 4, .bounds = { std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2) } };
+        backend->store(geometry, points);
+
         auto paint = getPaint(state().paint);
         auto const [width, alpha] = getVisibleWidth(thickness);
         applyAlpha(paint, alpha);
-        auto const triangles = paths.getLine(line, state().transform, width);
-        backend->drawStroke(getStyle(paint), triangles.subpaths, width, triangles.lineLength, triangles.transform);
+        drawLineShape(paint, geometry, state().transform, width, juce::PathStrokeType(thickness), true);
     }
 
     void drawDashedLine(juce::Line<float> const line, float const thickness, float const dashLength)
@@ -1643,54 +1275,36 @@ struct VZRenderer::Impl final {
         VZPaint const paint { .type = getPaintType(shader), .transform = state().transform };
         auto style = getStyle(paint);
         style.parameters = &visible;
-        auto const triangles = paths.getWideStroke(*path, state().transform, thickness, width);
-        backend->drawStroke(style, triangles.subpaths, width, triangles.lineLength, triangles.transform);
+        style.lineWidth = width;
+        style.miterLimit = 4.0f;
+        auto const shape = paths.getWideLine(*path, state().transform, pixelRatio);
+        style.lineLength = shape.lineLength / (width * 0.5f);
+        backend->draw(style, shape.geometry, shape.transform);
     }
-
-    // The shaders read these texture coordinates as the coverage of the edge, not as a position in an image
-    static constexpr int16_t coverageU = 1 << 13, coverageV = 1 << 14;
 
     static bool isUpright(juce::AffineTransform const& transform)
     {
         return transform.mat01 == 0.0f && transform.mat10 == 0.0f;
     }
 
-    static bool isMirrored(juce::AffineTransform const& transform)
+    static constexpr VZPoint plainQuad { 0.5f, 1.0f, 0.5f, 1.0f }; // the middle of a line, so that it doesn't have soft edges
+
+    void addQuad(VZGeometry& geometry, VZBounds const& area, VZPoint const& coordinates)
     {
-        return transform.getDeterminant() < 0.0f;
+        points.push_back({ area.x1, area.y1, area.x2, area.y2 });
+        points.push_back(coordinates);
+        geometry.bounds.include(area);
+        geometry.numParts++;
     }
 
-    static void addQuad(VZVertex* vertices, juce::AffineTransform const& transform, bool const mirrored, VZBounds const& area, int16_t const u1 = coverageU, int16_t const v1 = coverageV, int16_t const u2 = coverageU, int16_t const v2 = coverageV)
+    void drawRects(std::initializer_list<VZBounds> const areas, VZBackend::Style const& style, juce::AffineTransform const& transform)
     {
-        auto const getVertex = [&transform](float x, float y, int16_t const u, int16_t const v) -> VZVertex {
-            transform.transformPoint(x, y);
-            return { x, y, u, v, 0, 0 };
-        };
-
-        vertices[0] = getVertex(area.x2, area.y1, u2, v1);
-        vertices[1] = getVertex(area.x1, area.y1, u1, v1);
-        vertices[2] = getVertex(area.x2, area.y2, u2, v2);
-        vertices[3] = getVertex(area.x1, area.y2, u1, v2);
-
-        // The GPU doesn't draw the back of triangles
-        if (mirrored)
-            std::swap(vertices[0], vertices[3]);
-    }
-
-    // At most four, with the same paint
-    void drawRects(std::initializer_list<VZBounds> const areas, VZPaint const& paint, VZShader::Parameters const* parameters = nullptr)
-    {
-        std::array<VZVertex, 16> vertices;
-        size_t numVertices = 0;
-        for (auto const& area : areas) {
-            addQuad(&vertices[numVertices], state().transform, isMirrored(state().transform), area);
-            numVertices += 4;
-        }
-
-        auto const finalPaint = getPaint(paint);
-        auto style = getStyle(finalPaint);
-        style.parameters = parameters;
-        backend->drawQuads(style, { vertices.data(), numVertices });
+        points.clear();
+        VZGeometry geometry;
+        for (auto const& area : areas)
+            addQuad(geometry, area, plainQuad);
+        backend->store(geometry, points);
+        backend->draw(style, geometry, transform);
     }
 
     // Leaves out the hole if there is one, so the GPU doesn't need to shade it
@@ -1698,37 +1312,47 @@ struct VZRenderer::Impl final {
     {
         auto const x1 = area.getX(), y1 = area.getY(), x2 = area.getRight(), y2 = area.getBottom();
         auto const left = hole.getX(), top = hole.getY(), right = hole.getRight(), bottom = hole.getBottom();
+        auto const finalPaint = getPaint(paint);
+        auto style = getStyle(finalPaint);
+        style.parameters = parameters;
         if (hole.isEmpty())
-            drawRects({ { x1, y1, x2, y2 } }, paint, parameters);
-        else
-            drawRects({ { x1, y1, x2, top }, { x1, top, left, bottom }, { right, top, x2, bottom }, { x1, bottom, x2, y2 } }, paint, parameters);
+            drawRects({ { x1, y1, x2, y2 } }, style, state().transform);
+        else // they share all corners, otherwise there can be gaps if it's rotated
+            drawRects({ { x1, y1, left, top }, { left, y1, right, top }, { right, y1, x2, top }, { x1, top, left, bottom }, { right, top, x2, bottom }, { x1, bottom, left, y2 }, { left, bottom, right, y2 }, { right, bottom, x2, y2 } }, style, state().transform);
     }
 
     // Fills the visible part of a rectangle if it hides everything behind it, returns false if it doesn't
     bool fillOpaque(juce::Rectangle<float> const& area, VZPaint const& paint)
     {
-        auto const& scissor = state().scissor;
         auto const& t = state().transform;
-        auto const colour = paint.type == VZPaintType::DotGrid ? paint.backgroundColour : paint.innerColour;
-        if (!colour.isOpaque() || state().alpha < 1.0f)
+        if (state().alpha < 1.0f || !isOpaque(paint) || !isUpright(t))
             return false;
 
-        // Then the edges need antialiasing
-        if (scissor.radius > 0.0f || !isUpright(t) || !isUpright(scissor.transform))
+        auto const visible = area.transformedBy(t).getIntersection(state().scissor.getBounds());
+        if (!isOnWholePixels(visible, {})) // otherwise the edges need antialiasing
             return false;
 
-        auto const clip = juce::Rectangle<float>().expanded(scissor.extent[0], scissor.extent[1]).transformedBy(scissor.transform);
-        auto const visible = area.transformedBy(t).getIntersection(clip);
-        if (!isOnWholePixels(visible, {}))
-            return false;
-
-        std::array<VZVertex, 4> vertices;
-        addQuad(vertices.data(), {}, false, { visible.getX(), visible.getY(), visible.getRight(), visible.getBottom() });
         auto const finalPaint = getPaint(paint);
-        auto style = getStyle(finalPaint);
-        style.opaque = true;
-        backend->drawQuads(style, vertices);
+        // It already ends at the scissor, whose antialiasing would make the corners transparent
+        VZScissor const cut { .cut = state().scissor.cut, .parts = state().scissor.parts };
+        drawRects({ { visible.getX(), visible.getY(), visible.getRight(), visible.getBottom() } }, { .paint = finalPaint, .scissor = cut, .blendMode = juce::BlendMode::sourceOver, .opaque = true }, {});
         return true;
+    }
+
+    static bool isOpaquePaint(VZPaint const& paint)
+    {
+        switch (paint.type) {
+        case VZPaintType::Colour: return paint.innerColour.isOpaque();
+        case VZPaintType::Gradient: return paint.innerColour.isOpaque() && paint.outerColour.isOpaque();
+        case VZPaintType::DotGrid: return paint.backgroundColour.isOpaque();
+        default: return false;
+        }
+    }
+
+    // Whether the paint and the clip region have no transparent pixels, except for the edges of that region
+    bool isOpaque(VZPaint const& paint) const
+    {
+        return isOpaquePaint(paint) && state().scissor.radius <= 0.0f && isUpright(state().scissor.transform);
     }
 
     bool isOnWholePixels(juce::Rectangle<float> const& area, juce::AffineTransform const& t) const
@@ -1752,25 +1376,44 @@ struct VZRenderer::Impl final {
 
     void fillRect(juce::Rectangle<float> const area)
     {
-        if (state().paint.type == VZPaintType::Colour && fillOpaque(area, state().paint))
+        if (fillOpaque(area, state().paint))
             return;
 
-        // Only needs antialiasing if it's in between pixels
-        if (isOnWholePixels(area, state().transform)) {
+        // Only needs antialiasing if it's in between pixels. An image that replaces what is behind it can't have transparent edges
+        auto const mode = getStyle(state().paint).blendMode;
+        if (isOnWholePixels(area, state().transform) || mode == juce::BlendMode::source || mode == juce::BlendMode::destinationIn) {
             drawRect(area, state().paint);
             return;
         }
 
-        // The shader measures in pixels here, and needs half a pixel of extra space for the antialiasing
+        // Needs half a pixel of extra space for the antialiasing
+        auto const& t = state().transform;
+        auto const scaleX = std::hypot(t.mat00, t.mat10) * pixelRatio, scaleY = std::hypot(t.mat01, t.mat11) * pixelRatio;
+        auto const larger = area.expanded(0.5f / scaleX, 0.5f / scaleY);
         if (state().paint.type == VZPaintType::Colour) {
-            auto const& t = state().transform;
-            auto const scaleX = std::hypot(t.mat00, t.mat10) * pixelRatio, scaleY = std::hypot(t.mat01, t.mat11) * pixelRatio;
+            // The shader measures in pixels here
             auto paint = getPaintForRect(area, VZPaintType::Rect, 0.0f);
             paint.transform = juce::AffineTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(paint.transform);
             paint.extent[0] *= scaleX;
             paint.extent[1] *= scaleY;
             paint.innerColour = state().paint.innerColour;
-            drawRect(area.expanded(0.5f / scaleX, 0.5f / scaleY), paint);
+            drawRect(larger, paint);
+            return;
+        }
+
+        // The sides fade out like those of a line, and both halves have one of the ends
+        auto const width = area.getWidth() * scaleX, height = area.getHeight() * scaleY;
+        if (std::min(width, height) >= 1.0f) {
+            auto const paint = getPaint(state().paint);
+            auto style = getStyle(paint);
+            style.lineWidth = width / pixelRatio;
+            auto const middle = larger.getCentreY(), depth = (height + 1.0f) * 0.5f;
+            points.clear();
+            VZGeometry geometry;
+            addQuad(geometry, { larger.getX(), larger.getY(), larger.getRight(), middle }, { 0.0f, 0.0f, 1.0f, depth });
+            addQuad(geometry, { larger.getX(), middle, larger.getRight(), larger.getBottom() }, { 0.0f, depth, 1.0f, 0.0f });
+            backend->store(geometry, points);
+            backend->draw(style, geometry, t);
             return;
         }
 
@@ -1785,9 +1428,14 @@ struct VZRenderer::Impl final {
         paint.innerColour = fill;
         paint.outlineColour = outline;
 
-        // The middle of a large shape is a plain rectangle, which is a lot cheaper to fill. It ends on whole pixels, so it exactly fits in the edge
+        // The shader makes shapes 0.04 bigger, and antialiasing needs less than a pixel. An arc leaves out 1 - sqrt(0.5) of its radius in the corners
         auto const& t = state().transform;
-        auto const inside = area.reduced(std::max(radius, border));
+        auto const pixel = 1.0f / (pixelRatio * std::abs(t.getDeterminant()));
+        auto const marginX = 0.04f * border + pixel * std::sqrt(t.mat01 * t.mat01 + t.mat11 * t.mat11), marginY = 0.04f * border + pixel * std::sqrt(t.mat00 * t.mat00 + t.mat10 * t.mat10);
+        auto const margin = std::max(marginX, marginY);
+        auto const inside = area.reduced(border + margin + std::max(0.0f, radius - border - margin) * 0.3f);
+
+        // The middle of a large shape is a plain rectangle, which is a lot cheaper to fill. It ends on whole pixels, so it exactly fits in the edge
         if (!fill.isTransparent() && inside.getWidth() * inside.getHeight() * std::abs(t.getDeterminant()) > VZBackend::singleFillArea) {
             auto const toPixels = t.scaled(pixelRatio);
             auto const middle = inside.transformedBy(toPixels).getLargestIntegerWithin().reduced(1).toFloat().transformedBy(toPixels.inverted());
@@ -1795,13 +1443,13 @@ struct VZRenderer::Impl final {
                 auto const colour = VZPaint::colour(fill);
                 if (!fillOpaque(middle, colour))
                     drawRect(middle, colour);
-                drawRect(area.expanded(1.5f), paint, middle);
+                drawRect(area.expanded(marginX, marginY), paint, middle);
                 return;
             }
         }
 
-        // The extra space is for the antialiasing. An outline without a fill has nothing to draw in the middle
-        drawRect(area.expanded(1.5f), paint, fill.isTransparent() ? area.reduced(std::max(radius, border) + 1.5f) : juce::Rectangle<float>());
+        // An outline without a fill has nothing to draw in the middle
+        drawRect(area.expanded(marginX, marginY), paint, fill.isTransparent() ? inside : juce::Rectangle<float>());
     }
 
     void drawRoundedRect(juce::Rectangle<float> const area, float const radius, juce::Colour const fill, juce::Colour const outline)
@@ -1891,103 +1539,111 @@ struct VZRenderer::Impl final {
             drawRect(area, paint);
     }
 
-    // The glyphs only need to be looked up the first time
     template<typename Text>
-    static std::span<VZGraphics::Glyph const> getGlyphs(Text const& text, VZGlyphAtlas& atlas)
+    VZGraphics::GlyphCache& getGlyphs(Text const& text)
     {
-        if (!text.glyphs)
-            text.glyphs = text.layout([&atlas](juce::Typeface const& typeface, uint32_t const fontId, int const glyph) { return atlas.getIndex(typeface, fontId, glyph); });
-        return *text.glyphs;
+        // The glyphs only need to be looked up the first time
+        if (!text.cache) {
+            text.cache = std::make_shared<VZGraphics::GlyphCache>();
+            auto& cache = *text.cache;
+            cache.glyphs = text.layout([this](juce::Typeface const& typeface, uint32_t const fontId, int const glyph) { return glyphAtlas.getIndex(typeface, fontId, glyph); });
+            for (auto const& glyph : cache.glyphs)
+                cache.maxPixelsPerEm = std::min(cache.maxPixelsPerEm, glyphAtlas[glyph.index].getMaxPixelsPerEm());
+        }
+        return *text.cache;
     }
 
     void drawString(VZGraphics::Text const& text)
     {
-        drawGlyphs(getGlyphs(text, glyphAtlas), {});
+        drawGlyphs(getGlyphs(text), {});
     }
 
     void drawGlyphRun(VZGraphics::GlyphRun const& run, juce::AffineTransform const& transform)
     {
-        drawGlyphs(getGlyphs(run, glyphAtlas), transform);
+        drawGlyphs(getGlyphs(run), transform);
     }
 
-    void drawGlyphs(std::span<VZGraphics::Glyph const> const glyphs, juce::AffineTransform const& transform)
+    // Puts all glyphs on the GPU, with one run for every image that they use
+    void storeGlyphs(VZGraphics::GlyphCache& cache)
     {
-        if (glyphs.empty())
-            return;
-
-        auto const t = transform.followedBy(state().transform);
-
-        // Large text uses outlines. Draw all glyphs in the same way, they are the same size anyway
-        auto const pixelsPerEm = getAverageScale(juce::AffineTransform::scale(glyphs[0].scaleX, glyphs[0].scaleY).followedBy(t)) * pixelRatio;
-        auto const useOutlines = std::ranges::any_of(glyphs, [&](VZGraphics::Glyph const& glyph) { return glyphAtlas[glyph.index].needsOutline(pixelsPerEm); });
-
-        auto paint = getPaint(state().paint);
-
-        auto const drawImage = [&](VZGraphics::Glyph const& glyph) {
-            auto const& info = glyphAtlas[glyph.index];
-            juce::Rectangle<float> const area(glyph.x + info.x * glyph.scaleX, glyph.y + info.y * glyph.scaleY, info.width * glyph.scaleX, info.height * glyph.scaleY);
-            VZPaint imagePaint { .type = VZPaintType::Image, .transform = juce::AffineTransform::translation(area.getPosition()), .innerColour = juce::Colours::white.withAlpha(state().paint.innerColour.getFloatAlpha()), .image = info.image };
-            imagePaint.imageSize[0] = area.getWidth();
-            imagePaint.imageSize[1] = area.getHeight();
-            states.push_back(state());
-            addTransform(transform);
-            drawRect(area, imagePaint);
-            states.pop_back();
-        };
-
-        // The atlas only works with paints that don't have an image
-        if (useOutlines || (paint.type != VZPaintType::Colour && paint.type != VZPaintType::Gradient)) {
-            for (auto const& glyph : glyphs) {
-                if (glyphAtlas[glyph.index].hasColours)
-                    drawImage(glyph);
-
-                auto const& [index, x, y, scaleX, scaleY] = glyph;
-                auto const& outline = glyphAtlas[index].outline;
-                if (outline.isEmpty())
-                    continue;
-
-                auto const triangles = paths.getFill(outline, juce::AffineTransform::scale(scaleX, scaleY).translated(x, y).followedBy(t));
-                backend->drawFill(getStyle(paint), triangles.subpaths, triangles.bounds, triangles.transform);
+        cache.runs.clear();
+        points.clear();
+        VZGeometry geometry;
+        auto const finishRun = [&] {
+            if (geometry.numParts > 0) {
+                backend->store(geometry, points);
+                cache.runs.back().geometry = geometry;
             }
-            return;
-        }
-
-        paint.type = paint.type == VZPaintType::Gradient ? VZPaintType::GradientText : VZPaintType::Text;
-
-        if (glyphVertices.size() < glyphs.size() * 4)
-            glyphVertices.resize(glyphs.size() * 4);
-
-        size_t numVertices = 0;
-        auto const drawVertices = [&] {
-            if (numVertices > 0)
-                backend->drawQuads(getStyle(paint), { glyphVertices.data(), numVertices });
-            numVertices = 0;
+            geometry = {};
+            points.clear();
         };
 
-        auto const mirrored = isMirrored(t);
-        for (auto const& glyph : glyphs) {
-            auto const& [index, x, y, scaleX, scaleY] = glyph;
+        for (size_t i = 0; i < cache.glyphs.size(); i++) {
+            auto const& [index, x, y, scaleX, scaleY] = cache.glyphs[i];
             auto const& info = glyphAtlas[index];
             if (info.image == 0)
                 continue;
 
-            if (info.hasColours) {
-                drawVertices();
-                drawImage(glyph);
-                continue;
+            if (cache.runs.empty() || info.hasColours || info.image != cache.runs.back().image) {
+                finishRun();
+                cache.runs.push_back({ .image = info.image, .firstGlyph = i, .hasColours = info.hasColours });
             }
 
-            // This glyph is on another page of the atlas
-            if (info.image != paint.image)
-                drawVertices();
-            paint.image = info.image;
-
             auto const x1 = x + info.x * scaleX, y1 = y + info.y * scaleY;
-            auto const x2 = x1 + info.width * scaleX, y2 = y1 + info.height * scaleY;
-            addQuad(&glyphVertices[numVertices], t, mirrored, { x1, y1, x2, y2 }, info.u1, info.v1, info.u2, info.v2);
-            numVertices += 4;
+            addQuad(geometry, { x1, y1, x1 + info.width * scaleX, y1 + info.height * scaleY }, info.coordinates);
         }
-        drawVertices();
+        finishRun();
+    }
+
+    void drawGlyphs(VZGraphics::GlyphCache& cache, juce::AffineTransform const& transform)
+    {
+        auto const& glyphs = cache.glyphs;
+        if (glyphs.empty())
+            return;
+
+        auto const t = transform.followedBy(state().transform);
+        auto paint = getPaint(state().paint);
+
+        // Large text uses outlines. Draw all glyphs in the same way, they are the same size anyway. The atlas only works with paints that
+        // don't have an image
+        auto const pixelsPerEm = getAverageScale(juce::AffineTransform::scale(glyphs[0].scaleX, glyphs[0].scaleY).followedBy(t)) * pixelRatio;
+        if (pixelsPerEm > cache.maxPixelsPerEm || (paint.type != VZPaintType::Colour && paint.type != VZPaintType::Gradient)) {
+            for (auto const& glyph : glyphs) {
+                auto const& [index, x, y, scaleX, scaleY] = glyph;
+                auto const& info = glyphAtlas[index];
+                if (info.hasColours)
+                    drawGlyphImage(glyph, transform);
+                else if (!info.outline.isEmpty())
+                    fillPathWith(paint, info.outline, info.outlineHash, juce::AffineTransform::scale(scaleX, scaleY).translated(x, y).followedBy(t));
+            }
+            return;
+        }
+
+        if (cache.runs.empty() || !std::ranges::all_of(cache.runs, [this](auto& run) { return backend->keep(run.geometry); }))
+            storeGlyphs(cache);
+
+        paint.type = paint.type == VZPaintType::Gradient ? VZPaintType::GradientText : VZPaintType::Text;
+        for (auto const& run : cache.runs) {
+            if (run.hasColours) {
+                drawGlyphImage(glyphs[run.firstGlyph], transform);
+                continue;
+            }
+            paint.image = run.image;
+            backend->draw(getStyle(paint), run.geometry, t);
+        }
+    }
+
+    void drawGlyphImage(VZGraphics::Glyph const& glyph, juce::AffineTransform const& transform)
+    {
+        auto const& info = glyphAtlas[glyph.index];
+        juce::Rectangle<float> const area(glyph.x + info.x * glyph.scaleX, glyph.y + info.y * glyph.scaleY, info.width * glyph.scaleX, info.height * glyph.scaleY);
+        VZPaint paint { .type = VZPaintType::Image, .transform = juce::AffineTransform::translation(area.getPosition()), .innerColour = juce::Colours::white.withAlpha(state().paint.innerColour.getFloatAlpha()), .image = info.image };
+        paint.imageSize[0] = area.getWidth();
+        paint.imageSize[1] = area.getHeight();
+        states.push_back(state());
+        addTransform(transform);
+        drawRect(area, paint);
+        states.pop_back();
     }
 
     std::unique_ptr<VZBackend> const backend;
@@ -2003,7 +1659,7 @@ struct VZRenderer::Impl final {
     VZPathCache paths;
     VZGlyphAtlas glyphAtlas;
     VZColourRamps colourRamps;
-    std::vector<VZVertex> glyphVertices;
+    std::vector<VZPoint> points; // of the geometry that we're making
 };
 
 VZRenderer::VZRenderer(std::unique_ptr<VZBackend> backend)
@@ -2040,7 +1696,7 @@ void VZRenderer::beginFrame(float const width, float const height, float const p
     impl->states.assign(1, {});
     impl->damage = std::move(areas);
     impl->pixelRatio = pixelRatio;
-    impl->paths.beginFrame(pixelRatio);
+    impl->paths.beginFrame();
     impl->backend->beginFrame(width, height, clear);
 }
 
@@ -2049,11 +1705,6 @@ void VZRenderer::endFrame()
     while (!impl->layers.empty())
         impl->endTexture();
     impl->backend->endFrame(impl->damage);
-}
-
-bool VZRenderer::isBlurry() const
-{
-    return impl->paths.isBlurry();
 }
 
 void VZRenderer::draw(VZGraphics const& graphics)

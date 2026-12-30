@@ -420,6 +420,8 @@ public:
         }
     }
 
+    struct GlyphCache;
+
     // Returns the index of a glyph
     using FindGlyph = std::function<int(juce::Typeface const& typeface, uint32_t fontId, int glyph)>;
 
@@ -431,7 +433,7 @@ public:
         juce::Rectangle<float> area;
         juce::Justification justification;
         bool useEllipsis;
-        mutable std::optional<std::vector<Glyph>> glyphs; // for renderers that draw this more than once
+        mutable std::shared_ptr<GlyphCache> cache; // for renderers that draw this more than once
     };
 
     struct GlyphRun {
@@ -440,7 +442,7 @@ public:
         juce::Font font;
         std::span<uint16_t const> numbers;
         std::span<juce::Point<float> const> positions;
-        mutable std::optional<std::vector<Glyph>> glyphs;
+        mutable std::shared_ptr<GlyphCache> cache;
     };
 
 private:
