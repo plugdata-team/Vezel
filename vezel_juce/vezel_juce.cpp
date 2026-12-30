@@ -1,3 +1,4 @@
+#define JUCE_GRAPHICS_INCLUDE_RENDERING_HELPERS 1 // for the threaded renderer
 #include "vezel_juce.h"
 
 #if VEZEL_GL

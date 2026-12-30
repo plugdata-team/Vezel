@@ -917,7 +917,7 @@ char const* VZSurface::getRendererName(RendererType const type)
     switch (type) {
     case RendererType::VezelMetal: return "Vezel (Metal)";
     case RendererType::VezelGL: return "Vezel (GL)";
-    case RendererType::JUCESoftwareThreaded: return "JUCE (Software, threaded)";
+    case RendererType::JUCESoftwareThreaded: return "JUCE (threaded)";
     case RendererType::JUCECoreGraphics: return "JUCE (CoreGraphics)";
     case RendererType::JUCEDirect2D: return "JUCE (D2D)";
     case RendererType::JUCESoftware: return "JUCE (Software)";

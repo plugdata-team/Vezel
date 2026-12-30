@@ -154,6 +154,69 @@ void testTextAcrossTiles()
     expect(hasOverhang && same, "A tile clipped part of a label");
 }
 
+void testThreadedText()
+{
+    VZTextOutlines cache;
+    VZGraphics::Text const label { Font(FontOptions(24.0f)), "Wave", { 4.3f, 4.0f, 88.0f, 40.0f }, Justification::centred, false, {} };
+    RectangleList<int> clipRegion(Rectangle<int>(0, 0, 96, 48));
+    clipRegion.subtract({ 40, 20, 4, 6 });
+
+    auto moved = label;
+    moved.area += Point<float>(3.3f, 40.0f);
+    expect(&cache.get(moved) == &cache.get(label), "The outline of a label depends on its position");
+
+    auto const draw = [&](Rectangle<int> const& area, Point<float> const position, FillType const& fill) {
+        Image image(Image::ARGB, area.getWidth(), area.getHeight(), true, SoftwareImageType());
+        VZSoftwareContext context(image, -area.getPosition(), image.getBounds());
+        Graphics graphics(context);
+        graphics.fillAll(Colours::darkblue);
+        graphics.addTransform(AffineTransform::scale(2.0f));
+        VZFallbackRenderer renderer(graphics, &cache);
+        renderer.addTransform(AffineTransform::translation(position));
+        renderer.clipToRectangles(clipRegion);
+        renderer.excludeClip({ 55.0f, 10.0f, 9.0f, 30.0f }, {});
+        if (fill.isGradient())
+            renderer.setGradient(*fill.gradient, {}, 1.0f);
+        else
+            renderer.setColour(fill.colour);
+        renderer.drawString(label);
+        return image;
+    };
+
+    struct Frame {
+        Point<float> position;
+        FillType fill;
+    };
+    std::array const frames {
+        Frame { {}, Colours::white },
+        Frame { {}, Colours::orange.withAlpha(0.6f) },
+        Frame { {}, ColourGradient(Colours::red, 0.0f, 0.0f, Colours::lime, 96.0f, 0.0f, false) },
+        Frame { { 5.2f, 1.5f }, Colours::white },
+    };
+    for (auto const& frame : frames) {
+        cache.beginFrame();
+        // The label crosses the edges of all four tiles
+        std::array const tiles { Rectangle<int>(0, 0, 100, 50), Rectangle<int>(100, 0, 100, 50), Rectangle<int>(0, 50, 100, 50), Rectangle<int>(100, 50, 100, 50) };
+        std::array<Image, 4> images;
+        std::vector<std::thread> threads;
+        for (size_t i = tiles.size(); i-- > 0;)
+            threads.emplace_back([&, i] { images[i] = draw(tiles[i], frame.position, frame.fill); });
+        for (auto& thread : threads)
+            thread.join();
+
+        auto const whole = draw({ 200, 100 }, frame.position, frame.fill);
+        int numDifferent = 0;
+        for (size_t i = 0; i < tiles.size(); ++i)
+            for (int y = 0; y < 50; ++y)
+                for (int x = 0; x < 100; ++x) {
+                    auto const expected = whole.getPixelAt(tiles[i].getX() + x, tiles[i].getY() + y), actual = images[i].getPixelAt(x, y);
+                    numDifferent += std::max({ std::abs(expected.getRed() - actual.getRed()), std::abs(expected.getGreen() - actual.getGreen()), std::abs(expected.getBlue() - actual.getBlue()) }) > 4;
+                }
+        // JUCE itself can round a few pixels differently when an outline moves
+        expect(numDifferent < 5, "Text in tiles doesn't look the same as in one image");
+    }
+}
+
 void testImageClips()
 {
     auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
@@ -172,6 +235,45 @@ void testImageClips()
         expect(!graphics.reduceClipRegion(mask, AffineTransform::translation(50.0f, 50.0f)), "An offscreen mask must empty the clip");
     }
     expect(!graphics.isClipEmpty(), "Restoring graphics state lost the original clip");
+}
+
+void testSmallShapes()
+{
+    // VZSoftwareContext only looks at the lines of a shape, that shouldn't change any pixels
+    Path shape;
+    shape.addStar({ 30.0f, 30.0f }, 5, 6.0f, 14.0f, 0.3f);
+    shape.addEllipse(24.5f, 38.2f, 20.0f, 9.0f);
+    auto const draw = [&](bool const isVezel, AffineTransform const& transform, bool const clips) {
+        Image image(Image::ARGB, 100, 100, true, SoftwareImageType());
+        std::unique_ptr<LowLevelGraphicsContext> context;
+        if (isVezel)
+            context = std::make_unique<VZSoftwareContext>(image, Point<int>(-7, -5), Rectangle<int>(4, 6, 80, 70));
+        else
+            context = std::make_unique<LowLevelGraphicsSoftwareRenderer>(image, Point<int>(-7, -5), Rectangle<int>(4, 6, 80, 70));
+        Graphics g(*context);
+        g.addTransform(AffineTransform::scale(1.5f));
+        g.setGradientFill({ Colours::red, 0.0f, 0.0f, Colours::blue.withAlpha(0.5f), 60.0f, 60.0f, false });
+        if (clips) {
+            Graphics::ScopedSaveState const state(g);
+            g.reduceClipRegion(shape, transform);
+            g.reduceClipRegion(shape, transform.translated(3.0f, 2.0f));
+            g.fillAll();
+        } else {
+            g.fillPath(shape, transform);
+        }
+        g.fillRect(50, 2, 5, 5); // the clip region has to be the same again
+        return image;
+    };
+    for (auto const& transform : { AffineTransform(), AffineTransform::rotation(0.4f), AffineTransform::translation(-25.0f, -30.0f), AffineTransform::translation(20.3f, 12.7f), AffineTransform::translation(500.0f, 0.0f) }) {
+        for (auto const clips : { false, true }) {
+            auto const image = draw(true, transform, clips), expected = draw(false, transform, clips);
+            bool same = true;
+            for (int y = 0; y < image.getHeight(); ++y)
+                for (int x = 0; x < image.getWidth(); ++x)
+                    same = same && image.getPixelAt(x, y) == expected.getPixelAt(x, y);
+            expect(same, "A small shape looks different than in JUCE");
+        }
+    }
 }
 
 void testLayers()
@@ -512,6 +614,8 @@ int main()
     testImageClips();
     testParallelText();
     testTextAcrossTiles();
+    testThreadedText();
+    testSmallShapes();
     testLayers();
     testClips();
     testUnevenStrokes();

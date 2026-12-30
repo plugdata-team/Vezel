@@ -26,7 +26,7 @@ public:
         std::vector<std::pair<VZGraphics::GlyphShape const*, AffineTransform>> images; // of emoji
     };
 
-    // Accepts both VZGraphics::Text and GlyphRun. The outline stays valid until the next frame
+    // Accepts both VZGraphics::Text and GlyphRun. The outline stays valid until the next frame, and starts at the position of the text
     Outline const& get(auto const& text)
     {
         Key key { getContents(text), text.font, text.font.getTypefacePtr() };
@@ -35,13 +35,16 @@ public:
         // Tiles can lay out different labels in parallel. Only tiles sharing this label need to wait.
         std::call_once(entry.ready, [&] {
             auto& outline = entry.outline;
+            Point<float> origin;
+            if constexpr (std::is_same_v<std::decay_t<decltype(text)>, VZGraphics::Text>)
+                origin = text.area.getPosition();
             std::vector<VZGraphics::GlyphShape const*> glyphOutlines;
             auto const layout = text.layout([&](Font const& font, uint32_t const fontId, int const number) {
                 glyphOutlines.push_back(&getGlyph(font, fontId, number));
                 return static_cast<int>(glyphOutlines.size() - 1);
             });
             for (auto const& [index, x, y, scaleX, scaleY] : layout) {
-                AffineTransform const transform(scaleX, 0.0f, x, 0.0f, scaleY, y);
+                AffineTransform const transform(scaleX, 0.0f, x - origin.x, 0.0f, scaleY, y - origin.y);
                 auto const& shape = *glyphOutlines[index];
                 outline.path.addPath(shape.outline, transform);
                 if (shape.image.isValid())
@@ -56,6 +59,11 @@ public:
     {
         if (texts.size() > maxTexts)
             std::erase_if(texts, [this](auto const& text) { return text.second.lastFrame != frame; });
+        if (glyphSize > maxGlyphSize) {
+            texts.clear();
+            glyphs.clear();
+            glyphSize = 0;
+        }
         frame++;
     }
 
@@ -99,7 +107,7 @@ private:
     static std::string getContents(VZGraphics::Text const& text)
     {
         auto const& area = text.area;
-        return getBytes(std::array { area.getX(), area.getY(), area.getWidth(), area.getHeight(), static_cast<float>(text.justification.getFlags()), text.useEllipsis ? 1.0f : 0.0f }) + text.text.toStdString();
+        return getBytes(std::array { area.getWidth(), area.getHeight(), static_cast<float>(text.justification.getFlags()), text.useEllipsis ? 1.0f : 0.0f }) + text.text.toStdString();
     }
 
     static std::string getContents(VZGraphics::GlyphRun const& run)
@@ -111,17 +119,75 @@ private:
     {
         std::scoped_lock const sl(lock);
         auto const [it, isNew] = glyphs.try_emplace(static_cast<uint64_t>(fontId) << 32 | static_cast<uint32_t>(number));
-        if (isNew)
+        if (isNew) {
             it->second = VZGraphics::getGlyphShape(font, number);
+            glyphSize += 4096 + static_cast<size_t>(it->second.image.getWidth()) * static_cast<size_t>(it->second.image.getHeight()) * 4; // outlines need about 4 KB
+        }
         return it->second;
     }
 
     static constexpr size_t maxTexts = 2048;
+    static constexpr size_t maxGlyphSize = 128 * 1024 * 1024; // in bytes
 
     std::mutex lock;
     std::unordered_map<uint64_t, VZGraphics::GlyphShape> glyphs;
     std::unordered_map<Key, Entry, KeyHash> texts;
     uint64_t frame = 0;
+    size_t glyphSize = 0;
+};
+
+// JUCE's software renderer makes a table of every line of the clip region, also for tiny shapes. That's slow, and threads wait for each other to get the memory. This only uses the lines of the shape
+class VZSoftwareContext final : public RenderingHelpers::StackBasedLowLevelGraphicsContext<RenderingHelpers::SoftwareRendererSavedState> {
+public:
+    VZSoftwareContext(Image const& image, Point<int> const origin, RectangleList<int> const& clip)
+#if JUCE_VERSION >= 0x8000d
+        : StackBasedLowLevelGraphicsContext(std::make_unique<SavedState>(image, clip, origin))
+#else
+        : StackBasedLowLevelGraphicsContext(new SavedState(image, clip, origin))
+#endif
+    {
+    }
+
+    std::unique_ptr<ImageType> getPreferredImageTypeForTemporaryImages() const override
+    {
+        return std::make_unique<SoftwareImageType>();
+    }
+
+    void fillPath(Path const& path, AffineTransform const& transform) override
+    {
+        auto const area = getVisibleArea(path, transform);
+        if (area.isEmpty())
+            return;
+
+        auto* const shape = new SavedState::EdgeTableRegionType(area, path, stack->transform.getTransformWith(transform));
+#if JUCE_MAJOR_VERSION >= 9
+        stack->fillShape(*shape);
+#else
+        stack->fillShape(*shape, false);
+#endif
+    }
+
+    void clipToPath(Path const& path, AffineTransform const& transform) override
+    {
+        if (stack->clip) {
+            auto const area = getVisibleArea(path, transform);
+            stack->cloneClipIfMultiplyReferenced();
+            stack->clip = stack->clip->clipToRectangle(area);
+        }
+        stack->clipToPath(path, transform);
+    }
+
+private:
+    using SavedState = RenderingHelpers::SoftwareRendererSavedState;
+
+    // The part of the clip region with the path, in physical pixels
+    Rectangle<int> getVisibleArea(Path const& path, AffineTransform const& transform) const
+    {
+        if (!stack->clip)
+            return {};
+        auto const bounds = path.getBoundsTransformed(stack->transform.getTransformWith(transform)).expanded(1.0f); // for rounding errors
+        return bounds.getSmallestIntegerContainer().getIntersection(stack->clip->getClipBounds());
+    }
 };
 
 // Keeps shadows as images that don't have to be scaled, because copying pixels is what JUCE does fastest
@@ -275,7 +341,7 @@ public:
 
     void setColour(Colour const colour)
     {
-        graphics.setColour(colour);
+        setFill(colour);
     }
 
     void setGradient(ColourGradient const& gradient, AffineTransform const& transform, float const opacity)
@@ -295,7 +361,7 @@ public:
 
     void strokePath(Path const& path, VZStroke const& stroke, AffineTransform const& transform)
     {
-        if (graphics.isClipEmpty())
+        if (!canSeeOutline(path.getBoundsTransformed(transform), stroke.getExtent()))
             return;
 
         PathStrokeType type(stroke.thickness, static_cast<PathStrokeType::JointStyle>(stroke.joint), static_cast<PathStrokeType::EndCapStyle>(stroke.cap));
@@ -332,7 +398,7 @@ public:
 
     void strokeRoundedRect(Rectangle<float> const area, float const radius, float const thickness)
     {
-        if (canSeeOutline(area, thickness))
+        if (canSeeOutline(area, thickness * 4.0f))
             graphics.drawRoundedRectangle(area, radius, thickness);
     }
 
@@ -343,7 +409,7 @@ public:
 
     void strokeEllipse(Rectangle<float> const area, float const thickness)
     {
-        if (canSeeOutline(area, thickness))
+        if (canSeeOutline(area, thickness * 4.0f))
             graphics.drawEllipse(area, thickness);
     }
 
@@ -418,7 +484,7 @@ public:
             // leaving room for glyphs that extend past the text area.
             auto const margin = text.font.getHeight();
             if (graphics.clipRegionIntersects(text.area.expanded(margin * text.font.getHorizontalScale(), margin).getSmallestIntegerContainer()))
-                drawOutline(text, {});
+                drawOutline(text, AffineTransform::translation(text.area.getPosition()));
             return;
         }
 
@@ -450,6 +516,9 @@ public:
 
     void strokeDashes(Path const& path, float const width, float const dashLength, float const gapLength)
     {
+        if (!canSeeOutline(path.getBounds(), width))
+            return;
+
         float const lengths[] = { 0.0f, gapLength * 0.5f, dashLength, gapLength * 0.5f };
         Path dashes;
         PathStrokeType(width, PathStrokeType::curved, PathStrokeType::rounded).createDashedStroke(dashes, path, lengths, 4, {}, getPixelScale());
@@ -463,10 +532,10 @@ private:
         return graphics.reduceClipRegion(area.getSmallestIntegerContainer());
     }
 
-    // JUCE calculates the whole outline before it looks at the clip region. Sharp corners can stick out by about 3 times the thickness
-    bool canSeeOutline(Rectangle<float> const area, float const thickness) const
+    // JUCE calculates the whole outline before it looks at the clip region
+    bool canSeeOutline(Rectangle<float> const area, float const extent) const
     {
-        return graphics.clipRegionIntersects(area.expanded(thickness * 4.0f).getSmallestIntegerContainer());
+        return graphics.clipRegionIntersects(area.expanded(extent).getSmallestIntegerContainer());
     }
 
     void drawShadowPieces(Rectangle<float> const area, float const cornerSize, Path const& path, std::span<VZGraphics::ShadowLayer const> const layers, Colour const colour, AffineTransform const& transform)
@@ -511,9 +580,10 @@ private:
             return;
 
         auto const& [outline, images] = textOutlines->get(text);
-        Graphics::ScopedSaveState const state(graphics);
         for (auto const& [shape, position] : images)
             graphics.drawImageTransformed(shape->image, RectanglePlacement(RectanglePlacement::stretchToFit).getTransformToFit(shape->image.getBounds().toFloat(), shape->imageArea).followedBy(position).followedBy(transform));
+
+        Graphics::ScopedSaveState const state(graphics);
         if (clipToShape(outline.getBoundsTransformed(transform)))
             graphics.fillPath(outline, transform);
     }
@@ -522,7 +592,7 @@ private:
     {
         fill.transform = transform;
         fill.setOpacity(opacity);
-        graphics.setFillType(fill);
+        setFill(fill);
     }
 
     static Path getRoundedRectangle(Rectangle<float> const area, float const radius)
@@ -628,7 +698,7 @@ private:
 
         auto const origin = -tile.bounds.getPosition();
         tile.damage.offsetAll(origin);
-        LowLevelGraphicsSoftwareRenderer context(tile.image, origin, tile.damage);
+        VZSoftwareContext context(tile.image, origin, tile.damage);
         Graphics g(context);
         g.addTransform(AffineTransform::scale(scale));
         VZFallbackRenderer(g, &textOutlines).draw(graphics);
