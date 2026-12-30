@@ -98,10 +98,22 @@ private:
         g.drawText("Custom shaders", { 20.0f, 260.0f, 300.0f, 25.0f }, Justification::centredLeft);
 
         g.drawDotGrid({ 20.0f, 165.0f, 180.0f, 75.0f }, 12.0f, 4, 1.0f, Colour(0xff2a2a2a), Colours::grey, Colours::white);
-        g.drawShadow({ 230.0f, 170.0f, 100.0f, 60.0f }, 8.0f, 12.0f, Colours::black);
-        g.fillRoundedRectangle({ 230.0f, 165.0f, 100.0f, 60.0f }, 8.0f, Colour(0xff404040), Colours::orange);
+
+        // Shadows on top of each other, around a rectangle and around a path
+        VZGraphics::ShadowLayer const layers[] = { { .radius = 5.0f, .opacity = 0.35f, .offset = { 0.0f, 1.0f } }, { .radius = 16.0f, .opacity = 0.35f, .offset = { 0.0f, 6.0f }, .spread = -1.0f } };
+        g.drawShadow({ 230.0f, 170.0f, 80.0f, 60.0f }, 8.0f, layers);
+        g.fillRoundedRectangle({ 230.0f, 170.0f, 80.0f, 60.0f }, 8.0f, Colour(0xff505050), Colour(0xff707070));
+        Path hexagon;
+        hexagon.addPolygon({ 380.0f, 200.0f }, 6, 34.0f);
+        g.drawShadow(hexagon, layers);
+        g.setColour(Colour(0xff505050));
+        g.fillPath(hexagon);
+
+        // A glow is a shadow with another colour
+        g.drawShadow({ 450.0f, 170.0f, 80.0f, 60.0f }, 8.0f, 8.0f, Colours::orange);
+        g.fillRoundedRectangle({ 450.0f, 170.0f, 80.0f, 60.0f }, 8.0f, Colour(0xff404040), Colours::orange);
         g.setColour(Colours::lightgreen);
-        g.drawDashedLine({ 360.0f, 170.0f, 640.0f, 225.0f }, 2.0f, 8.0f);
+        g.drawDashedLine({ 570.0f, 170.0f, 670.0f, 225.0f }, 2.0f, 8.0f);
 
         // The first one is made in this file, the other ones are from PlugdataShaders.h
         g.fillWithShader(progressRing, { 20.0f, 300.0f, 80.0f, 80.0f }, { { Colours::orange, Colour(0xff404040) }, { progress } });
@@ -116,14 +128,13 @@ private:
         PlugdataShaders::drawObjectWithFlag(g, { 240.0f, 328.0f, 70.0f, 24.0f }, 3.0f, fill, outline, Colours::orange, PlugdataShaders::FlagTop, true);
         PlugdataShaders::drawObjectWithFlag(g, { 240.0f, 356.0f, 70.0f, 24.0f }, 3.0f, fill, outline, Colours::orange, PlugdataShaders::FlagMessage, false);
         PlugdataShaders::drawCornerHandles(g, { 340.0f, 300.0f, 100.0f, 80.0f }, 3.0f, Colours::orange);
-        PlugdataShaders::drawGlow(g, { 470.0f, 300.0f, 100.0f, 80.0f }, 3.0f, 1.1f, Colours::orange);
 
         // Transforms, clipping and opacity also work for shaders
         VZGraphics::ScopedSaveState const state(g);
-        g.addTransform(AffineTransform::rotation(angle, 640.0f, 340.0f));
-        g.reduceClipRegion(Rectangle<float>(610.0f, 300.0f, 60.0f, 80.0f), 12.0f);
+        g.addTransform(AffineTransform::rotation(angle, 510.0f, 340.0f));
+        g.reduceClipRegion(Rectangle<float>(480.0f, 300.0f, 60.0f, 80.0f), 12.0f);
         g.beginTransparencyLayer(0.6f);
-        g.fillWithShader(progressRing, { 600.0f, 300.0f, 80.0f, 80.0f }, { { Colours::lightblue, Colours::darkblue }, { progress } });
+        g.fillWithShader(progressRing, { 470.0f, 300.0f, 80.0f, 80.0f }, { { Colours::lightblue, Colours::darkblue }, { progress } });
         g.endTransparencyLayer();
     };
 };

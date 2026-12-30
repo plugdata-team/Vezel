@@ -66,7 +66,8 @@ precision highp int;
 #define COLOUR_RAMP 10
 #define PIXEL_IMAGE 11
 #define LAYER 12
-#define CUSTOM 13 // and everything after it
+#define SHADOW 13
+#define CUSTOM 14 // and everything after it
 
 // Mirrors VZTransform, with padding
 struct Transform {
@@ -407,7 +408,7 @@ float pathCoverage;
 #        endif
 #    endif
 
-// fringeCoord  x is the coverage from 0 to 1 and back to 0 across a line, y the coverage at its ends. Text uses it as texture coordinates
+// fringeCoord  x is the coverage from 0 to 1 and back to 0 across a line, y the coverage at its ends. Text and shadows use it as texture coordinates
 // scissorPos   the position relative to the scissor
 // paintPos     the position relative to the paint
 // cell         its first curve, the number of curves, the winding on its left side and flags, which are 0 if this isn't a path
@@ -593,6 +594,8 @@ vec4 getRareColour(int type, vec4 innerColour)
 #    endif
         return texelFetch(tex, pos, 0) * innerColour.a * strokeMask();
     }
+    case SHADOW:
+        return innerColour * textureLod(tex, fringeCoord, 0.0f).r;
     }
     return vec4(0.0f);
 }

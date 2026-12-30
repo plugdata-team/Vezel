@@ -214,12 +214,26 @@ public:
         }
     }
 
-    void drawShadow(VZRectangle<float> const area, float const radius, float const blur, VZColour const colour)
+    void drawShadow(VZRectangle<float> const area, float const cornerSize, std::span<VZGraphics::ShadowLayer const> const layers, VZColour const colour)
     {
-        // This deviation gives the edge about the same slope as on the GPU, where it fades out over the length of the blur
-        auto const id = getId("blur");
-        add("<filter" + attribute("id", id) + getArea(area.expanded(blur)) + " filterUnits=\"userSpaceOnUse\"><feGaussianBlur" + attribute("stdDeviation", number(blur * 0.29f)) + "/></filter>");
-        add("<rect" + getRoundedArea(area, radius) + getColour("fill", colour) + attribute("filter", "url(#" + id + ")") + "/>");
+        for (auto const& layer : layers) {
+            // Like in VZShadowMask, the edges are as dark as they are next to the corners
+            auto const corners = std::max(0.0f, cornerSize + layer.spread);
+            auto const missing = layer.radius > 0.0f ? std::max(0.0f, 1.0f - corners / (layer.radius + 0.5f)) : 0.0f;
+            addShadow("<rect" + getRoundedArea(area.expanded(layer.spread) + layer.offset, corners), area, layer, colour.withMultipliedAlpha(1.0f - missing * missing * 0.5f));
+        }
+    }
+
+    void drawPathShadow(VZPath const& path, std::span<VZGraphics::ShadowLayer const> const layers, VZColour const colour, VZTransform const& transform)
+    {
+        save();
+        addTransform(transform);
+        auto const area = path.getBounds();
+        for (auto const& layer : layers) {
+            auto const target = area.expanded(layer.spread) + layer.offset;
+            addShadow("<path" + getPathData(path, area.isEmpty() ? VZTransform() : getTransformToFit(area, target)) + (path.isUsingNonZeroWinding() ? "" : " fill-rule=\"evenodd\""), area, layer, colour);
+        }
+        restore();
     }
 
     void drawDotGrid(VZRectangle<float> const area, float const spacing, float const majorInterval, float const radius, VZColour const background, VZColour const dots, VZColour const majorDots)
@@ -296,6 +310,15 @@ private:
     std::string getId(char const* type)
     {
         return type + std::to_string(++lastId);
+    }
+
+    void addShadow(std::string const& shape, VZRectangle<float> const area, VZGraphics::ShadowLayer const& layer, VZColour const colour)
+    {
+        // This deviation blurs as much as the weights in VZShadowMask, at two pixels per point
+        auto const id = getId("blur");
+        auto const deviation = std::sqrt(layer.radius * (layer.radius + 1.0f) / 6.0f);
+        add("<filter" + attribute("id", id) + getArea((area.expanded(layer.spread + layer.radius * 1.5f + 1.0f)) + layer.offset) + " filterUnits=\"userSpaceOnUse\" color-interpolation-filters=\"sRGB\"><feGaussianBlur" + attribute("stdDeviation", number(deviation)) + "/></filter>");
+        add(shape + getColour("fill", colour.withMultipliedAlpha(layer.opacity)) + attribute("filter", "url(#" + id + ")") + "/>");
     }
 
     static VZImage getColoured(VZImage const& alphaImage, VZColour const colour)

@@ -413,6 +413,16 @@ void testHiddenShapes()
     expect(getNumDrawn([&] { drawShapes(blue.withAlpha(0.5f), { 0, 0, 160, 160 }); }) > rectangle, "A shape behind something transparent wasn't drawn");
     expect(getNumDrawn([&] { drawShapes(blue, { 30, 0, 160, 160 }); }) > rectangle, "A shape that is only partly hidden wasn't drawn");
 
+    getNumDrawn([&] {
+        VZPath path;
+        path.addEllipse({ 20.0f, 20.0f, 160.0f, 160.0f });
+        VZGraphics::ShadowLayer const layers[] = { { .radius = 5.0f } };
+        g.drawShadow(path, layers);
+        g.setColour(blue);
+        g.fillRect(VZRectangle<int>(0, 60, 200, 80));
+    });
+    expect(backend.drawn[1].x == 0.0f && backend.drawn[1].z == 1.0f, "A shadow that is partly hidden has the wrong part of its image");
+
     // Two panels, the second one hides the middle of the left side of the first one. Their edges aren't exact numbers
     backend.createFramebuffer(1250, 750);
     context.beginFrame(g, 1.25f);

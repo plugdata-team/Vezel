@@ -124,6 +124,72 @@ private:
     uint64_t frame = 0;
 };
 
+// Keeps shadows as images that don't have to be scaled, because copying pixels is what JUCE does fastest
+class VZShadowImages final {
+public:
+    struct Shadow {
+        VZShadowMask mask;
+        Colour colour;
+        int imageType;
+        Image pieces[3][3]; // rows of a rectangle, without the one in the middle. A path only has the first one
+    };
+
+    static constexpr int stretchedSize = 128; // of the pieces that repeat
+
+    std::shared_ptr<Shadow const> get(std::span<VZGraphics::ShadowLayer const> const layers, float const cornerSize, Path const& path, float const scale, Colour const colour, ImageType const& type)
+    {
+        std::scoped_lock const sl(lock);
+        auto const existing = std::ranges::find_if(shadows, [&](auto const& s) { return s->colour == colour && s->imageType == type.getTypeID() && s->mask.isFor(layers, cornerSize, path, scale); });
+        if (existing != shadows.end())
+            return *existing;
+
+        auto const shadow = std::make_shared<Shadow>(Shadow { { layers, cornerSize, path, scale, false }, colour, type.getTypeID(), {} });
+        auto& mask = shadow->mask;
+        auto const columns = mask.getColumns(0.0f, static_cast<float>(mask.getWidth())), rows = mask.getRows(0.0f, static_cast<float>(mask.getHeight())); // large enough for all of it
+        for (size_t row = 0; row < rows.size(); row++)
+            for (size_t column = 0; column < columns.size(); column++)
+                if (row != 1 || column != 1)
+                    shadow->pieces[row][column] = createPiece(mask, columns[column], rows[row], colour, type);
+        mask.clearPixels();
+
+        auto const oldPixels = numPixels;
+        for (auto const& row : shadow->pieces)
+            for (auto const& piece : row)
+                numPixels += static_cast<size_t>(piece.getWidth()) * piece.getHeight() + 2048; // for the image itself
+        if (numPixels > maxPixels) {
+            shadows.clear();
+            numPixels -= oldPixels;
+        }
+        shadows.push_back(shadow);
+        return shadow;
+    }
+
+private:
+    static constexpr size_t maxPixels = 1 << 22; // 16 MB
+
+    static Image createPiece(VZShadowMask const& mask, VZShadowMask::Part const& x, VZShadowMask::Part const& y, Colour const colour, ImageType const& type)
+    {
+        auto const getSize = [](VZShadowMask::Part const& part) { return part.maskStart != part.maskEnd ? static_cast<int>(part.maskEnd - part.maskStart) : part.start == part.end ? 0 : stretchedSize; };
+        auto const getPixel = [](VZShadowMask::Part const& part, int const i) { return static_cast<int>(part.maskStart) + (part.maskStart == part.maskEnd ? 0 : i); };
+        auto const width = getSize(x), height = getSize(y);
+        if (width == 0 || height == 0)
+            return {};
+
+        Image image(Image::ARGB, width, height, false, type);
+        Image::BitmapData const pixels(image, Image::BitmapData::writeOnly);
+        for (int row = 0; row < height; row++) {
+            auto const* source = mask.getPixels().data() + static_cast<size_t>(getPixel(y, row)) * mask.getWidth();
+            for (int column = 0; column < width; column++)
+                reinterpret_cast<PixelARGB*>(pixels.getPixelPointer(column, row))->set(colour.withAlpha(source[getPixel(x, column)]).getPixelARGB());
+        }
+        return image;
+    }
+
+    std::mutex lock;
+    std::vector<std::shared_ptr<Shadow const>> shadows;
+    size_t numPixels = 0;
+};
+
 // Draws with juce::Graphics. Shapes that need a shader on the GPU are made of paths here, their sizes and shapes come from the fragment shader
 class VZFallbackRenderer final {
 public:
@@ -298,23 +364,14 @@ public:
         }
     }
 
-    void drawShadow(Rectangle<float> const area, float const radius, float const blur, Colour const colour)
+    void drawShadow(Rectangle<float> const area, float const cornerSize, std::span<VZGraphics::ShadowLayer const> const layers, Colour const colour)
     {
-        // Layers rectangles on top of each other to blur the edge
-        Graphics::ScopedSaveState const state(graphics);
-        auto const feather = jmax(1.0f, blur);
-        auto const numSteps = jlimit(4, 16, roundToInt(feather * getPixelScale()));
+        drawShadowPieces(area, cornerSize, {}, layers, colour, {});
+    }
 
-        auto currentAlpha = 0.0f;
-        for (int i = numSteps - 1; i >= 0; i--) {
-            auto const alpha = colour.getFloatAlpha() * (1.0f - (i + 0.5f) / numSteps);
-            auto const distance = feather * ((i + 1.0f) / numSteps - 0.5f);
-
-            // The layers behind this one already have some opacity, so only add what's missing
-            graphics.setColour(colour.withAlpha(jlimit(0.0f, 1.0f, (alpha - currentAlpha) / (1.0f - currentAlpha))));
-            graphics.fillPath(getRoundedRectangle(area.expanded(distance), radius + distance));
-            currentAlpha = alpha;
-        }
+    void drawPathShadow(Path const& path, std::span<VZGraphics::ShadowLayer const> const layers, Colour const colour, AffineTransform const& transform)
+    {
+        drawShadowPieces(path.getBounds(), 0.0f, path, layers, colour, transform);
     }
 
     void drawDotGrid(Rectangle<float> const area, float const spacing, float const majorInterval, float const radius, Colour const background, Colour const dots, Colour const majorDots)
@@ -412,6 +469,42 @@ private:
         return graphics.clipRegionIntersects(area.expanded(thickness * 4.0f).getSmallestIntegerContainer());
     }
 
+    void drawShadowPieces(Rectangle<float> const area, float const cornerSize, Path const& path, std::span<VZGraphics::ShadowLayer const> const layers, Colour const colour, AffineTransform const& transform)
+    {
+        if (!graphics.clipRegionIntersects(VZGraphics::getShadowBounds(area, layers).transformedBy(transform).getSmallestIntegerContainer()))
+            return;
+
+        Graphics::ScopedSaveState const state(graphics);
+        graphics.addTransform(transform);
+        auto const shadow = shadowImages->get(layers, cornerSize, path, getPixelScale(), colour.withAlpha(1.0f), *graphics.getInternalContext().getPreferredImageTypeForTemporaryImages());
+        auto const& mask = shadow->mask;
+
+        // After this, everything is in pixels of the shadow
+        graphics.addTransform(AffineTransform::scale(1.0f / mask.getScale()));
+        graphics.setImageResamplingQuality(Graphics::lowResamplingQuality);
+        graphics.setOpacity(colour.getFloatAlpha());
+        auto const pixels = (area * mask.getScale()).toNearestIntEdges().toFloat();
+        auto const columns = mask.getColumns(pixels.getX(), pixels.getRight()), rows = mask.getRows(pixels.getY(), pixels.getBottom());
+        for (size_t row = 0; row < rows.size(); row++) {
+            for (size_t column = 0; column < columns.size(); column++) {
+                auto const target = Rectangle<float>::leftTopRightBottom(columns[column].start, rows[row].start, columns[column].end, rows[row].end).toNearestIntEdges();
+                auto const& piece = shadow->pieces[row][column];
+                if (piece.isNull() || target.isEmpty() || !graphics.clipRegionIntersects(target))
+                    continue;
+
+                // If the last ones don't fit completely, their other side does
+                auto const x = column == 2 ? target.getRight() - piece.getWidth() : target.getX();
+                auto const y = row == 2 ? target.getBottom() - piece.getHeight() : target.getY();
+                for (int offsetY = y; offsetY < target.getBottom(); offsetY += piece.getHeight()) {
+                    for (int offsetX = x; offsetX < target.getRight(); offsetX += piece.getWidth()) {
+                        auto const visible = target.getIntersection(piece.getBounds() + Point<int>(offsetX, offsetY));
+                        graphics.drawImageAt(piece.getClippedImage(visible - Point<int>(offsetX, offsetY)), visible.getX(), visible.getY());
+                    }
+                }
+            }
+        }
+    }
+
     void drawOutline(auto const& text, AffineTransform const& transform)
     {
         if (graphics.isClipEmpty())
@@ -444,6 +537,7 @@ private:
 
     Graphics& graphics;
     VZTextOutlines* const textOutlines;
+    SharedResourcePointer<VZShadowImages> const shadowImages;
 };
 
 // Draws with JUCE's software renderer on a few threads, in tiles that the message thread shows when all of them are finished

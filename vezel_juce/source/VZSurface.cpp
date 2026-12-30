@@ -874,6 +874,7 @@ private:
     std::atomic<uint32_t> backgroundColour { 0xff000000 };
 
     FrameTimeOverlay frameTimeOverlay { surface };
+    SharedResourcePointer<VZShadowImages> const shadowImages; // keeps them for the next time that JUCE paints
     Rectangle<int> repaintedArea; // without the overlay, if JUCE paints
 };
 

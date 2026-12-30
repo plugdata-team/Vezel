@@ -1134,6 +1134,80 @@ private:
     uint64_t numUses = 0;
 };
 
+// Keeps the masks of shadows in textures
+class VZShadowTextures {
+public:
+    struct Shadow {
+        VZShadowMask mask;
+        int image;
+        float opacity; // where the image is white
+        uint64_t frame; // the last one that drew it
+    };
+
+    explicit VZShadowTextures(VZBackend& vzBackend)
+        : backend(vzBackend)
+    {
+    }
+
+    void beginFrame()
+    {
+        if (numPixels > maxPixels) {
+            std::erase_if(shadows, [this](Shadow const& shadow) {
+                if (shadow.frame == frame)
+                    return false;
+                backend.deleteImage(shadow.image);
+                numPixels -= getSize(shadow.mask);
+                return true;
+            });
+        }
+        frame++;
+    }
+
+    // Valid until you get the next one
+    Shadow const& get(std::span<VZGraphics::ShadowLayer const> const layers, float const cornerSize, VZPath const& path, float const scale)
+    {
+        auto shadow = std::ranges::find_if(shadows, [&](Shadow const& s) { return s.mask.isFor(layers, cornerSize, path, scale); });
+        if (shadow == shadows.end()) {
+            shadows.push_back(create({ layers, cornerSize, path, scale, true }));
+            shadow = shadows.end() - 1;
+        }
+        shadow->frame = frame;
+        return *shadow;
+    }
+
+private:
+    static constexpr size_t maxPixels = 1 << 22; // 4 MB
+
+    static size_t getSize(VZShadowMask const& mask)
+    {
+        return static_cast<size_t>(mask.getWidth()) * mask.getHeight();
+    }
+
+    Shadow create(VZShadowMask mask)
+    {
+        // Most shadows are very transparent, so use the whole range of the image. Colours only have 256 levels, so this is one of those
+        auto const width = mask.getWidth(), height = mask.getHeight();
+        auto const& alpha = mask.getPixels();
+        auto const opacity = std::ceil(std::ranges::max(alpha) * 255.0f - 0.001f) / 255.0f;
+        auto const bytesPerRow = VZBackend::getBytesPerRow(VZPixelFormat::SingleChannel, width);
+        std::vector<uint8_t> pixels(static_cast<size_t>(bytesPerRow) * height);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width && opacity > 0.0f; x++)
+                pixels[static_cast<size_t>(y) * bytesPerRow + x] = static_cast<uint8_t>(std::min(255.0f, alpha[static_cast<size_t>(y) * width + x] / opacity * 255.0f + 0.5f));
+
+        auto const image = backend.reserveImage();
+        backend.createImage(image, VZPixelFormat::SingleChannel, width, height, 0, pixels.data());
+        mask.clearPixels();
+        numPixels += getSize(mask);
+        return { std::move(mask), image, opacity, frame };
+    }
+
+    VZBackend& backend;
+    std::vector<Shadow> shadows;
+    size_t numPixels = 0;
+    uint64_t frame = 0;
+};
+
 // Keeps signed distance fields of glyphs in a texture, so the same glyph can be drawn at different sizes
 class VZGlyphAtlas {
 public:
@@ -1347,6 +1421,7 @@ struct VZRenderer::Impl final {
         , paths(*backend)
         , glyphAtlas(*backend)
         , colourRamps(*backend)
+        , shadows(*backend)
     {
     }
 
@@ -2250,12 +2325,35 @@ struct VZRenderer::Impl final {
         drawShape(area.expanded(grow), radius > 0.0f ? radius + grow : 0.0f, {}, state().paint.innerColour, thickness);
     }
 
-    void drawShadow(VZRectangle<float> const area, float const radius, float const blur, VZColour const colour)
+    void drawShadow(VZRectangle<float> const area, float const cornerSize, std::span<VZGraphics::ShadowLayer const> const layers, VZColour const colour)
     {
-        auto paint = getPaintForRect(area, VZPaintType::Gradient, radius);
-        paint.feather = std::max(1.0f, blur);
-        paint.innerColour = colour;
-        drawRect(area.expanded(blur), paint);
+        drawShadowMask(area, cornerSize, {}, layers, colour, state().transform);
+    }
+
+    void drawPathShadow(VZPath const& path, std::span<VZGraphics::ShadowLayer const> const layers, VZColour const colour, VZTransform const& transform)
+    {
+        drawShadowMask({}, 0.0f, path, layers, colour, transform.followedBy(state().transform));
+    }
+
+    void drawShadowMask(VZRectangle<float> const area, float const cornerSize, VZPath const& path, std::span<VZGraphics::ShadowLayer const> const layers, VZColour const colour, VZTransform const& transform)
+    {
+        auto const scale = getAverageScale(transform) * pixelRatio;
+        if (scale <= 0.0f)
+            return;
+
+        auto const& [mask, image, opacity, lastFrame] = shadows.get(layers, cornerSize, path, scale);
+        auto const pixels = area * mask.getScale();
+        auto const width = static_cast<float>(mask.getWidth()), height = static_cast<float>(mask.getHeight());
+        auto const columns = mask.getColumns(pixels.getX(), pixels.getRight()), rows = mask.getRows(pixels.getY(), pixels.getBottom());
+        points.clear();
+        VZGeometry geometry;
+        for (auto const& y : rows)
+            for (auto const& x : columns)
+                if (x.start < x.end && y.start < y.end && (&x != &columns[1] || &y != &rows[1])) // whatever is in the middle covers the shadow
+                    addQuad(geometry, { x.start, y.start, x.end, y.end }, { x.maskStart / width, y.maskStart / height, x.maskEnd / width, y.maskEnd / height });
+        backend->store(geometry, points);
+        auto const paint = getPaint({ .type = VZPaintType::Shadow, .innerColour = colour.withMultipliedAlpha(opacity), .image = image });
+        backend->draw(getStyle(paint), geometry, VZTransform::scale(1.0f / mask.getScale()).followedBy(transform));
     }
 
     void drawDotGrid(VZRectangle<float> const area, float const spacing, float const majorInterval, float const radius, VZColour const background, VZColour const dots, VZColour const majorDots)
@@ -2468,6 +2566,7 @@ struct VZRenderer::Impl final {
     VZPathCache paths;
     VZGlyphAtlas glyphAtlas;
     VZColourRamps colourRamps;
+    VZShadowTextures shadows;
     std::vector<VZPathPoint> points; // of the geometry that we're making
 
     struct TextEntry {
@@ -2516,6 +2615,7 @@ void VZRenderer::beginFrame(float const width, float const height, float const p
     impl->pixelRatio = pixelRatio;
     impl->frame++;
     impl->paths.beginFrame();
+    impl->shadows.beginFrame();
     if (impl->glyphAtlas.clearIfFull() || impl->numTextGlyphs > Impl::maxTextGlyphs) {
         impl->texts.assign(impl->texts.size(), {});
         impl->numTextGlyphs = 0;

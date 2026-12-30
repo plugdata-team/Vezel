@@ -35,11 +35,6 @@ struct PlugdataShaders {
         g.fillWithShader(cornerHandles, area.expanded(margin), { { colour }, { cornerSize } }, area.reduced(10.0f));
     }
 
-    static void drawGlow(VZGraphics& g, juce::Rectangle<float> const area, float const cornerSize, float const feather, juce::Colour const colour)
-    {
-        g.fillWithShader(smoothGlow, area, { { colour }, { cornerSize, feather } }, area.reduced(7.0f + cornerSize));
-    }
-
 private:
     static constexpr float margin = 1.5f; // space for the antialiasing, also in the shaders
 
@@ -106,18 +101,6 @@ vec4 cornerHandles()
     vec2 extent = getExtent() - 1.5f, pos = extent - abs(getPosition());
     float radius = min(getValue(0), min(extent.x, extent.y));
     return getColour(0) * getCoverage(max(sdRoundedRect(pos - 4.5f, vec2(4.5f), radius), -sdRoundedRect(getPosition(), extent - 3.0f, radius)));
-}
-)";
-
-    static constexpr auto glowSource = R"(
-vec4 smoothGlow()
-{
-    vec2 pos = getPosition(), extent = getExtent() - 1.5f;
-    float radius = min(getValue(0), min(extent.x, extent.y)), feather = getValue(1);
-    float blurRadius = clamp(radius, 2.0f, 20.0f) + feather;
-    float shadow = 1.0f / (1.0f + exp(-sdRoundedRect(pos, extent - vec2(blurRadius), blurRadius) / feather));
-    float outside = clamp(sdRoundedRect(pos, extent - vec2(5.5f), radius), 0.0f, 1.0f);
-    return getColour(0) * (1.0f - shadow) * outside;
 }
 )";
 
@@ -272,23 +255,7 @@ vec4 smoothGlow()
         }
     }
 
-    static void drawGlowFallback(VZGraphics& g, VZShader::Shape const& shape, VZShader::Parameters const& parameters)
-    {
-        // Rings around each other that become more transparent
-        constexpr auto width = 5.5f;
-        constexpr int numRings = 11;
-        auto const area = shape.area.reduced(1.5f);
-        auto const radius = parameters.values[0], feather = parameters.values[1];
-        auto const blurRadius = juce::jlimit(2.0f, 20.0f, radius) + feather;
-        for (int i = 0; i < numRings; i++) {
-            auto const inset = (static_cast<float>(i) + 0.5f) * width / numRings;
-            g.setColour(parameters.colours[0].withMultipliedAlpha(1.0f / (1.0f + std::exp((blurRadius - inset) / feather))));
-            g.drawRoundedRectangle(area.reduced(inset), radius + width - inset, width / numRings);
-        }
-    }
-
     static inline VZShader const connectionCord { "connectionCord", cordSource, cordSource, drawCordFallback };
     static inline VZShader const objectWithFlag { "objectWithFlag", flagSource, flagSource, drawFlagFallback };
     static inline VZShader const cornerHandles { "cornerHandles", handlesSource, handlesSource, drawHandlesFallback };
-    static inline VZShader const smoothGlow { "smoothGlow", glowSource, glowSource, drawGlowFallback };
 };

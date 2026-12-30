@@ -749,6 +749,16 @@ void VZGraphics::draw(Graphics& target, DrawFunction const& draw)
     VZFallbackRenderer(target).draw(g);
 }
 
+// For VZShadow.cpp
+static Image rasterize(Path const& path, AffineTransform const& transform, int const width, int const height)
+{
+    Image image(Image::SingleChannel, width, height, true, SoftwareImageType());
+    Graphics g(image);
+    g.setColour(Colours::white);
+    g.fillPath(path, transform);
+    return image;
+}
+
 // For VZSVGRenderer.cpp
 static std::string encodePNG(Image const& image)
 {

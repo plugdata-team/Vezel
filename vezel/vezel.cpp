@@ -26,6 +26,7 @@
 #include "source/VZBackend.cpp"
 #include "source/VZShaders.cpp"
 #include "source/VZShader.cpp"
+#include "source/VZShadow.cpp"
 #include "source/VZRenderer.cpp"
 #include "source/VZSVGRenderer.cpp"
 #include "source/VZGraphics.cpp"

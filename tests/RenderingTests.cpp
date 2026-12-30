@@ -449,6 +449,58 @@ void testRenderToImage()
     expect(image.getPixelAt(65, 25) == Colours::lime, "The image leaves out what VZGraphics draws");
     expect(surface.renderToImage({ 100, 0, 10, 10 }).isNull(), "There's an image of nothing");
 }
+
+void testShadows()
+{
+    VZGraphics::ShadowLayer const layers[] = { { .radius = 4.0f, .opacity = 0.5f, .offset = { 0.0f, 1.0f } }, { .radius = 9.0f, .opacity = 0.5f, .offset = { 2.0f, 3.0f }, .spread = 1.0f } };
+
+    // The software renderer repeats parts of the shadow and leaves out the middle, and that has to look like blurring all of it. The edges are only a bit lighter
+    auto const getDifference = [](Rectangle<float> const area, float const corners, std::span<VZGraphics::ShadowLayer const> const shadow, float const scale) {
+        auto const draw = [&](VZGraphics::DrawFunction const& function) {
+            Image image(Image::ARGB, roundToInt(360.0f * scale), roundToInt(110.0f * scale), true, SoftwareImageType());
+            Graphics graphics(image);
+            graphics.addTransform(AffineTransform::scale(scale));
+            VZGraphics::draw(graphics, function);
+            graphics.setColour(Colours::white);
+            graphics.fillRoundedRectangle(area, corners);
+            return image;
+        };
+        auto const parts = draw([&](VZGraphics& g) { g.drawShadow(area, corners, shadow); });
+        auto const whole = draw([&](VZGraphics& g) {
+            Path path;
+            path.addRoundedRectangle(area, corners);
+            g.drawShadow(path, shadow);
+        });
+        int difference = 0;
+        for (int y = 0; y < parts.getHeight(); ++y)
+            for (int x = 0; x < parts.getWidth(); ++x)
+                difference = std::max(difference, std::abs(parts.getPixelAt(x, y).getAlpha() - whole.getPixelAt(x, y).getAlpha()));
+        return difference;
+    };
+    VZGraphics::ShadowLayer const below[] = { { .radius = 8.0f, .opacity = 0.6f, .offset = { 0.0f, 6.0f } } }, sharp[] = { { .radius = 0.0f, .opacity = 0.5f, .offset = { 5.0f, 5.0f } } }, far[] = { { .radius = 4.0f, .opacity = 0.5f, .offset = { 14.0f, 14.0f } } };
+    expect(getDifference({ 30.0f, 30.0f, 300.0f, 45.0f }, 10.0f, layers, 1.0f) <= 5, "The shadow of a rectangle has seams");
+    expect(getDifference({ 32.0f, 32.0f, 280.0f, 48.0f }, 10.0f, layers, 1.25f) <= 5, "The shadow of a rectangle has seams if the scale isn't a whole number");
+    expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 20.0f, below, 1.0f) <= 5, "The shadow of a round shape with an offset has a step in the middle");
+    expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 0.0f, sharp, 1.0f) == 0, "A shadow without a blur isn't a rectangle");
+    expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 12.0f, far, 1.0f) <= 5, "A shadow with a large offset is missing next to a round corner");
+
+    VZGraphics::ShadowLayer const smaller[] = { { .radius = 10.0f, .opacity = 0.5f, .offset = { 0.0f, 20.0f }, .spread = -18.0f } };
+    expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 0.0f, smaller, 1.0f) <= 5, "A shadow that is much smaller than its rectangle is too dark");
+
+    drawFrame([&](VZGraphics& g) {
+        Path infinite;
+        infinite.addTriangle(10.0f, 10.0f, std::numeric_limits<float>::infinity(), 50.0f, 10.0f, 90.0f);
+        g.drawShadow(infinite, layers);
+    });
+
+    auto const inLayer = drawFrame([&](VZGraphics& g) {
+        g.beginTransparencyLayer(0.5f);
+        g.drawShadow({ 50.0f, 50.0f, 40.0f, 60.0f }, 10.0f, below);
+        g.fillRect(Rectangle<float>(50.0f, 50.0f, 40.0f, 60.0f));
+        g.endTransparencyLayer();
+    });
+    expect(getBackend(inLayer).layerPixels >= 56 * 83, "A transparency layer cuts off the shadow");
+}
 }
 
 int main()
@@ -466,5 +518,6 @@ int main()
     testFonts();
     testTextCache();
     testRenderToImage();
+    testShadows();
     return failures == 0 ? 0 : 1;
 }

@@ -158,6 +158,14 @@ public:
     static GlyphShape getGlyphShape(VZFont const& font, int glyph);
     static VZFont getDefaultFont();
 
+    // One of the shadows behind a shape, in most designs there are a few on top of each other
+    struct ShadowLayer {
+        float radius; // how far the edge fades out, to both sides
+        float opacity = 1.0f;
+        VZPoint<float> offset {};
+        float spread = 0.0f; // how much larger the shadow is than the shape, on every side
+    };
+
     explicit VZGraphics(VZGraphicsContext& context);
     VZGraphics(VZGraphics const&) = delete;
 
@@ -384,10 +392,20 @@ public:
         addDraw(area, DrawCall::DrawRoundedRect, area, cornerSize, fill, outline);
     }
 
-    void drawShadow(VZRectangle<float> const area, float const cornerSize, float const blur, VZColour const colour)
+    // A shadow or glow around a rounded rectangle. Draw something opaque on top, because it leaves out the middle
+    void drawShadow(VZRectangle<float> const area, float const cornerSize, float const radius, VZColour const colour)
     {
-        addDraw(area.expanded(blur), DrawCall::DrawShadow, area, cornerSize, blur, colour);
+        ShadowLayer const layer { radius };
+        drawShadow(area, cornerSize, { &layer, 1 }, colour);
     }
+
+    // All layers get drawn at once, so this is faster than one shadow for each of them
+    void drawShadow(VZRectangle<float> area, float cornerSize, std::span<ShadowLayer const> layers, VZColour colour = VZColours::black);
+
+    // The shadow gets kept until you change the path, so pass the transform if it only moves
+    void drawShadow(VZPath const& path, std::span<ShadowLayer const> layers, VZColour colour = VZColours::black, VZTransform const& transform = {});
+
+    static VZRectangle<float> getShadowBounds(VZRectangle<float> area, std::span<ShadowLayer const> layers);
 
     // The space in between the dashes has the same length
     void drawDashedLine(VZPoint<float> const start, VZPoint<float> const end, float const thickness, float const dashLength)
@@ -441,6 +459,7 @@ public:
         StrokeEllipse,
         DrawRoundedRect,
         DrawShadow,
+        DrawPathShadow,
         DrawDotGrid,
         FillWithShader,
         StrokeWithShader,
@@ -488,6 +507,7 @@ public:
                 case DrawCall::StrokeEllipse: call(&Renderer::strokeEllipse); break;
                 case DrawCall::DrawRoundedRect: call(&Renderer::drawRoundedRect); break;
                 case DrawCall::DrawShadow: call(&Renderer::drawShadow); break;
+                case DrawCall::DrawPathShadow: call(&Renderer::drawPathShadow); break;
                 case DrawCall::DrawDotGrid: call(&Renderer::drawDotGrid); break;
                 case DrawCall::FillWithShader: call(&Renderer::fillWithShader); break;
                 case DrawCall::StrokeWithShader: call(&Renderer::strokeWithShader); break;

@@ -85,6 +85,7 @@ enum class VZPaintType : uint8_t {
     ColourRamp, // any other gradient, `ramp` is the row of its image
     PixelImage, // without smoothing
     Layer, // everything is in pixels
+    Shadow, // the texture coordinates are a position in the image
 
     Custom // the first VZShader, the next one is Custom + 1
 };
@@ -475,7 +476,7 @@ public:
             addCover(style.cover.transformedBy(transform).getIntersection(unclipped), style.scissor.cut);
 
         auto const type = style.paint.type;
-        auto const hasCoordinates = type == VZPaintType::Text || type == VZPaintType::GradientText;
+        auto const hasCoordinates = type == VZPaintType::Text || type == VZPaintType::GradientText || type == VZPaintType::Shadow; // of its own
         auto const canSplit = isUpright && isSingle && !hasCoordinates && rest.kind == VZGeometry::Kind::Quads && rest.numParts == 1;
         addCall({ .geometry = rest, .bounds = bounds, .uniforms = uniformIndex, .layer = getCurrentLayer(), .canSplit = canSplit }, newBatch);
     }

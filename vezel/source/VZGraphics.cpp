@@ -210,6 +210,38 @@ void VZGraphics::strokePath(VZPath const& path, VZStroke const& stroke, VZTransf
     addDraw(path.getBoundsTransformed(transform).expanded(stroke.getExtent()), DrawCall::StrokePath, path, stroke, transform);
 }
 
+VZRectangle<float> VZGraphics::getShadowBounds(VZRectangle<float> const area, std::span<ShadowLayer const> const layers)
+{
+    VZRectangle<float> bounds;
+    for (auto const& layer : layers)
+        bounds = bounds.getUnion((area + layer.offset).expanded(layer.spread + layer.radius + 1.0f));
+    return bounds;
+}
+
+void VZGraphics::drawShadow(VZRectangle<float> const area, float const cornerSize, std::span<ShadowLayer const> const layers, VZColour const colour)
+{
+    if (area.isEmpty() || layers.empty() || colour.isTransparent())
+        return;
+
+    // Then both sides of the blur are on top of each other
+    auto const size = std::min(area.getWidth(), area.getHeight());
+    auto const corners = std::clamp(cornerSize, 0.0f, size * 0.5f);
+    if (std::ranges::any_of(layers, [size](ShadowLayer const& layer) { return size + 2.0f * std::min(0.0f, layer.spread) < layer.radius; })) {
+        VZPath path;
+        path.addRoundedRectangle(area.withZeroOrigin(), corners);
+        drawShadow(path, layers, colour, VZTransform::translation(area.getPosition()));
+        return;
+    }
+
+    addDraw(getShadowBounds(area, layers), DrawCall::DrawShadow, area, corners, copy(layers), colour);
+}
+
+void VZGraphics::drawShadow(VZPath const& path, std::span<ShadowLayer const> const layers, VZColour const colour, VZTransform const& transform)
+{
+    if (!path.isEmpty() && path.getBounds().isFinite() && !layers.empty() && !colour.isTransparent())
+        addDraw(getShadowBounds(path.getBounds(), layers).transformedBy(transform), DrawCall::DrawPathShadow, path, copy(layers), colour, transform);
+}
+
 void VZGraphics::fillWithShader(VZShader const& shader, VZRectangle<float> const area, VZShader::Parameters const& parameters, VZRectangle<float> const hole)
 {
     if (context.supports(shader.index))
