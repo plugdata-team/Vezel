@@ -198,6 +198,25 @@ void testImageClips()
     expect(static_cast<TestBackend&>(renderer->getBackend()).created == 0, "An invisible mask was uploaded");
     expect(!graphics.isClipEmpty(), "Restoring graphics state lost the original clip");
 }
+
+void testFonts()
+{
+    // JUCE often makes a new typeface for the same font
+    auto const getFontId = [](Font const& font) {
+        std::optional<uint32_t> result;
+        VZGraphics::Text const label { font, "a", { 0, 0, 100, 20 }, Justification::centredLeft, false, {} };
+        label.layout([&](Typeface const&, uint32_t const fontId, int) {
+            result = fontId;
+            return 0;
+        });
+        return result;
+    };
+    Font const regular(FontOptions(14.0f)), bold(FontOptions(14.0f, Font::bold));
+    Font const first(FontOptions(Font::getDefaultTypefaceForFont(regular))), second(FontOptions(Font::getDefaultTypefaceForFont(regular)));
+    expect(first.getTypefacePtr() != second.getTypefacePtr() && getFontId(first) == getFontId(second), "The same font has two ids");
+    if (bold.getTypefacePtr()->getStyle() != regular.getTypefacePtr()->getStyle())
+        expect(getFontId(bold) != getFontId(regular), "Two fonts share an id");
+}
 }
 
 int main()
@@ -208,5 +227,6 @@ int main()
     testImageClips();
     testParallelText();
     testTextAcrossTiles();
+    testFonts();
     return failures == 0 ? 0 : 1;
 }

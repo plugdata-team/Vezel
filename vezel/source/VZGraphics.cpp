@@ -8,20 +8,54 @@
 #include "VZGraphicsContext.h"
 #include "VZSoftwareRenderers.h"
 
-// The glyphs of a font are cached by its id. This also keeps the typeface alive, so that another one can't get the same address
+// What makes two typefaces the same font. JUCE often makes a new one, for example every time that you look up an embedded font by its name
+struct FontIdentity {
+    explicit FontIdentity(Typeface const& typeface)
+        : name(typeface.getName())
+        , style(typeface.getStyle())
+    {
+#if JUCE_MAJOR_VERSION >= 9
+        for (auto const& variable : typeface.getConfiguredVariables())
+            variables.emplace_back(variable.tag.getTag(), variable.value);
+#endif
+
+        // Two versions of a font can have the same name, but then they don't have the same glyphs at every index
+        for (size_t i = 0; i < glyphBounds.size(); i++) {
+            auto const glyph = 1 << i;
+#if JUCE_VERSION < 0x8000d
+            glyphBounds[i] = typeface.getGlyphBounds(TypefaceMetricsKind::portable, glyph);
+#else
+            glyphBounds[i] = typeface.getGlyphBounds(glyph);
+#endif
+        }
+    }
+
+    bool operator==(FontIdentity const&) const = default;
+
+    String name, style;
+    std::vector<std::pair<uint32_t, float>> variables;
+    std::array<Rectangle<float>, 12> glyphBounds;
+};
+
+// The glyphs of a font are cached by its id
 static uint32_t getFontId(Typeface::Ptr const& typeface)
 {
     static CriticalSection fontLock;
-    static std::vector<std::pair<Typeface::Ptr, uint32_t>> ids;
-    static uint32_t lastId = 0;
+    static std::vector<FontIdentity> fonts; // the id is the index in this list
+    static std::vector<std::pair<Typeface::Ptr, uint32_t>> ids; // keeps the typefaces alive, so that another one can't get the same address
 
     ScopedLock const lock(fontLock);
     auto const entry = std::ranges::find(ids, typeface, &std::pair<Typeface::Ptr, uint32_t>::first);
     if (entry != ids.end())
         return entry->second;
 
-    std::erase_if(ids, [](auto const& id) { return id.first->getReferenceCount() == 1; });
-    return ids.emplace_back(typeface, ++lastId).second;
+    FontIdentity const identity(*typeface);
+    auto const id = static_cast<uint32_t>(std::ranges::find(fonts, identity) - fonts.begin());
+    if (id == fonts.size())
+        fonts.push_back(identity);
+
+    std::erase_if(ids, [](auto const& item) { return item.first->getReferenceCount() == 1; });
+    return ids.emplace_back(typeface, id).second;
 }
 
 // Characters that the font doesn't have come from another font. Only plugdata's version of JUCE tells which one it used
