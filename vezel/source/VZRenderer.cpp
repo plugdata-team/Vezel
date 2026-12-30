@@ -78,14 +78,17 @@ public:
     {
         calculateJoins(fringeWidth, juce::PathStrokeType::mitered, 2.4f, true);
 
+        // Convex shapes only get the outer half of the fringe, so they can be drawn without a stencil
+        auto const convex = subpaths.size() == 1 && subpaths[0].convex;
+        auto const inset = 0.5f * fringeWidth;
+        if (convex) // the inside doesn't have inner bevels, so there would be holes between it and its fringe
+            for (auto& p : getPoints(subpaths[0]))
+                p.flags &= ~Point::InnerBevel;
+
         // Enough for the shape and its fringe, bevels need extra ones
         int maxVertices = 0;
         for (auto const& subpath : subpaths)
             maxVertices += subpath.numPoints + subpath.numBevels + 1 + (subpath.numPoints + subpath.numBevels * 5 + 1) * 2;
-
-        // Convex shapes only get the outer half of the fringe, so they can be drawn without a stencil
-        auto const convex = subpaths.size() == 1 && subpaths[0].convex;
-        auto const inset = 0.5f * fringeWidth;
 
         Strip strip {
             .end = reserveVertices(maxVertices),
@@ -94,9 +97,18 @@ public:
             .leftU = convex ? 0.5f : 0.0f
         };
 
+        // Where a shape crosses itself or is very thin, this would make it larger. It has to stay inside of the bounds, because only
+        // that part of the stencil gets cleared
+        auto const addInside = [&](float const x, float const y) {
+            strip.add(std::clamp(x, bounds.x1, bounds.x2), std::clamp(y, bounds.y1, bounds.y2), 0.5f);
+        };
+
         for (auto& subpath : subpaths) {
+            // There's nothing inside of a flat shape, but it would still get a fringe
             auto const loop = getPoints(subpath);
-            if (loop.empty())
+            VZBounds area;
+            area.include(loop);
+            if (area.x2 - area.x1 < distanceTolerance || area.y2 - area.y1 < distanceTolerance || loop.size() < 3)
                 continue;
 
             auto* start = strip.end;
@@ -104,10 +116,10 @@ public:
             // The shape itself, half a fringe smaller
             for (auto const* previous = &loop.back(); auto const& p : loop) {
                 if ((p.flags & Point::Bevel) && !(p.flags & Point::Left)) {
-                    strip.add(p.x + previous->dy * inset, p.y - previous->dx * inset, 0.5f);
-                    strip.add(p.x + p.dy * inset, p.y - p.dx * inset, 0.5f);
+                    addInside(p.x + previous->dy * inset, p.y - previous->dx * inset);
+                    addInside(p.x + p.dy * inset, p.y - p.dx * inset);
                 } else {
-                    strip.add(p.x + p.dmx * inset, p.y + p.dmy * inset, 0.5f);
+                    addInside(p.x + p.dmx * inset, p.y + p.dmy * inset);
                 }
                 previous = &p;
             }

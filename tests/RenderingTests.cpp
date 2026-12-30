@@ -30,6 +30,7 @@ void expect(bool condition, char const* message)
 struct TestBackend final : VZBackend {
     int created = 0, updated = 0, deleted = 0;
     Uniforms uniforms {};
+    std::vector<VZVertex> vertices;
 
     void createImage(int, Image::PixelFormat, int, int, int, void const*) override { ++created; }
     void updateImage(int, int, int, int, int, int, void const*) override { ++updated; }
@@ -44,7 +45,11 @@ struct TestBackend final : VZBackend {
     void endTimer() override { }
     std::optional<double> getTimerResult() override { return {}; }
 
-    uint32_t addVertices(std::span<VZVertex const>) override { return 0; }
+    uint32_t addVertices(std::span<VZVertex const> added) override
+    {
+        vertices.insert(vertices.end(), added.begin(), added.end());
+        return 0;
+    }
     std::pair<Uniforms&, int> addUniforms(Batch&) override { return { uniforms, 0 }; }
     void setScissor(Rectangle<int>) override { }
     void prepareToDraw(Batch const&) override { }
@@ -219,6 +224,41 @@ TestBackend const& getBackend(std::shared_ptr<VZRenderer> const& renderer)
     return static_cast<TestBackend const&>(renderer->getBackend());
 }
 
+void testPaths()
+{
+    // Only gets the rectangle that would fill the stencil
+    auto const flat = drawFrame([](VZGraphics& g) {
+        Path path;
+        path.addRectangle(10.0f, 10.0f, 100.0f, 0.0f);
+        path.addRoundedRectangle(10.0f, 1.11f, 100.0f, 0.0f, 4.0f); // its curves have rounding errors
+        g.fillPath(path);
+    });
+    expect(getBackend(flat).vertices.size() == 4, "A flat path is visible");
+
+    // The first ones are the shape itself, the edges go around it
+    auto const crossed = drawFrame([](VZGraphics& g) {
+        Path path;
+        path.startNewSubPath(100.0f, 50.0f);
+        path.lineTo(300.0f, 150.0f);
+        path.lineTo(300.0f, 50.0f);
+        path.lineTo(100.0f, 150.0f);
+        path.closeSubPath();
+        g.fillPath(path);
+    });
+    for (auto const& vertex : std::span(getBackend(crossed).vertices).first(4))
+        expect(vertex.x >= 100.0f && vertex.x <= 300.0f && vertex.y >= 50.0f && vertex.y <= 150.0f, "A shape that crosses itself leaves something in the stencil");
+
+    // The first four vertices are the inside, the fringe has to use the same ones. Otherwise there are holes in between
+    auto const narrow = drawFrame([](VZGraphics& g) {
+        Path path;
+        path.addLineSegment({ 10.0f, 10.0f, 100.0f, 50.0f }, 1.2f);
+        g.fillPath(path);
+    });
+    auto const vertices = std::span(getBackend(narrow).vertices);
+    for (auto const& inner : vertices.first(4))
+        expect(std::ranges::any_of(vertices.subspan(4), [&](auto const& vertex) { return approximatelyEqual(vertex.x, inner.x) && approximatelyEqual(vertex.y, inner.y); }), "A thin shape has holes");
+}
+
 void testGradients()
 {
 #if JUCE_MAJOR_VERSION >= 9
@@ -281,6 +321,7 @@ int main()
     testImageClips();
     testParallelText();
     testTextAcrossTiles();
+    testPaths();
     testGradients();
     testFonts();
     return failures == 0 ? 0 : 1;
