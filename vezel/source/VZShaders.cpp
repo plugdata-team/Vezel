@@ -426,8 +426,8 @@ void main()
                     } else if (around == count) {
                         offset = next;
                     } else if (isCap || (style & ROUND_JOINT) != 0) {
-                        float angle = (isCap ? 3.14159265f : atan(abs(getTurn(n, next)), dot(n, next)) * (turnsLeft ? -1.0f : 1.0f)) * around / count;
-                        offset = n * cos(angle) - getNormal(n) * sin(angle);
+                        float total = isCap ? 3.14159265f : atan(abs(getTurn(n, next)), dot(n, next)) * (turnsLeft ? -1.0f : 1.0f), angle = total * around / count, step = total * 0.5f / count;
+                        offset = (n * cos(angle) - getNormal(n) * sin(angle)) * (1.0f + step * step / 12.0f); // as much outside of the circle as inside of it
                     } else {
                         vec2 middle = (n + next) * 0.5f;
                         float middleSize = dot(middle, middle), miterLimit = getCall(index).values.z;
@@ -571,10 +571,16 @@ float sdSegment(vec2 p, vec2 a, vec2 b)
     return length(pa - ba * h);
 }
 
+// How much a distance changes over one pixel
+float getPixelDistance(float d)
+{
+    return max(length(vec2(dFdx(d), dFdy(d))), 2e-6f);
+}
+
 // Turns the distance to an edge into 1 inside and 0 outside, with some pixels of antialiasing in between
 float getCoverage(float d, float numPixels)
 {
-    return clamp(0.5f - d / max(fwidth(d) * numPixels, 2e-6f), 0.0f, 1.0f);
+    return clamp(0.5f - d / (getPixelDistance(d) * numPixels), 0.0f, 1.0f);
 }
 
 float getCoverage(float d)
@@ -773,8 +779,9 @@ vec4 getPaintColour()
     }
     case ROUNDED_RECT: {
         // The outline is 1 wide
-        float d = sdRoundedRect(paintPos, extent, radius) - 0.04f;
-        return mix(getColour(1), innerColour, getCoverage(d + 1.0f)) * getCoverage(d);
+        float d = sdRoundedRect(paintPos, extent, radius);
+        vec2 coverage = clamp(0.5f - vec2(d + 1.0f, d) / getPixelDistance(d), vec2(0.0f), vec2(1.0f));
+        return mix(getColour(1), innerColour, coverage.x) * coverage.y;
     }
     case DASHED_LINE:
         return innerColour * getDashes(paintPos, radius, 0.45f);
@@ -783,7 +790,7 @@ vec4 getPaintColour()
         float spacing = extent.x, majorInterval = feather;
         vec2 dotIndex = floor(paintPos / spacing + 0.5f);
         vec2 major = step(abs(dotIndex - floor(dotIndex / majorInterval + 0.5f) * majorInterval), vec2(0.5f));
-        float d = length(paintPos - dotIndex * spacing) - radius - 0.04f;
+        float d = length(paintPos - dotIndex * spacing) - radius;
         float coverage = clamp(0.5f - d / fwidth(paintPos.x), 0.0f, 1.0f) * max(major.x, major.y);
         vec4 dotColour = (major.x * major.y > 0.5f ? getColour(2) : innerColour) * coverage;
         return getColour(1) * (1.0f - dotColour.a) + dotColour;
@@ -960,9 +967,10 @@ float getScissorCoverage()
     if (uniforms.scissorRadius < 0.0f)
         return 1.0f; // everything is inside
     if (uniforms.scissorRadius > 0.0f)
-        return getCoverage(sdRoundedRect(scissorPos, uniforms.scissorExtent, uniforms.scissorRadius) - 0.04f);
+        return getCoverage(sdRoundedRect(scissorPos, uniforms.scissorExtent, uniforms.scissorRadius));
 
-    vec2 coverage = clamp((uniforms.scissorExtent - abs(scissorPos)) / max(fwidth(scissorPos), vec2(2e-6f)) + 0.5f, vec2(0.0f), vec2(1.0f));
+    vec2 x = dFdx(scissorPos), y = dFdy(scissorPos);
+    vec2 coverage = clamp((uniforms.scissorExtent - abs(scissorPos)) / max(sqrt(x * x + y * y), vec2(2e-6f)) + 0.5f, vec2(0.0f), vec2(1.0f));
     return coverage.x * coverage.y;
 }
 

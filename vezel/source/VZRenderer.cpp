@@ -299,9 +299,10 @@ private:
         auto const a = p4 - p3 * 3.0f + p2 * 3.0f - p1, b = (p3 - p2 * 2.0f + p1) * 3.0f, c = (p2 - p1) * 3.0f;
         auto const bend = std::max((p1 - p2 * 2.0f + p3).getDistanceFromOrigin(), (p2 - p3 * 2.0f + p4).getDistanceFromOrigin());
         auto const n = std::clamp(std::ceil(std::sqrt(1.5f * bend / tolerance)), 1.0f, 1024.0f);
+        auto const outward = 1.0f / (6.0f * n * n); // so the lines are as much outside of the curve as inside of it
         for (float i = 1.0f; i < n; i++) {
             auto const t = i / n;
-            addPoint(((a * t + b) * t + c) * t + p1);
+            addPoint(((a * t + b) * t + c) * t + p1 - (a * (3.0f * t) + b) * outward);
         }
         addPoint(p4);
     }
@@ -2461,8 +2462,8 @@ struct VZRenderer::Impl final {
         paint.innerColour = fill;
         paint.outerColour = outline;
 
-        // The shader makes shapes a bit larger, and the antialiasing goes up to 0.71 pixels further
-        auto const extra = 0.04f * border + 0.75f * getPixelSize();
+        // The antialiasing goes up to 0.71 pixels further
+        auto const extra = 0.75f * getPixelSize();
         auto const& t = state().transform;
         auto const inside = area.reduced(getInset(radius, border + extra));
 
@@ -2549,8 +2550,7 @@ struct VZRenderer::Impl final {
             return;
         }
 
-        // The shader makes shapes 0.04 bigger, which gets scaled as well
-        auto const grow = thickness * (0.5f - 0.04f);
+        auto const grow = thickness * 0.5f;
         drawShape(area.expanded(grow), radius > 0.0f ? radius + grow : 0.0f, {}, state().paint.innerColour, thickness);
     }
 
@@ -2611,7 +2611,7 @@ struct VZRenderer::Impl final {
 
         auto const damaged = std::accumulate(damage.begin(), damage.end(), VZRectangle<int>(), [](auto const& a, auto const& b) { return a.getUnion(b); });
         auto const visible = area.getIntersection((damaged.toFloat() / pixelRatio).transformedBy(t.inverted()));
-        auto const spacing = paint.dotSpacing, extent = paint.radius + 0.04f + 0.75f * getPixelSize();
+        auto const spacing = paint.dotSpacing, extent = paint.radius + 0.75f * getPixelSize();
         auto const left = std::ceil((visible.getX() - extent) / spacing), right = std::floor((visible.getRight() + extent) / spacing);
         auto const top = std::ceil((visible.getY() - extent) / spacing), bottom = std::floor((visible.getBottom() + extent) / spacing);
         if (extent * 4.0f > spacing || (right - left + 1.0f) * (bottom - top + 1.0f) > maxDots || !fillOpaque(area, VZPaint::colour(paint.outerColour)))
