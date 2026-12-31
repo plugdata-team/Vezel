@@ -423,7 +423,7 @@ public:
     void fillWithShader(VZShader const& shader, VZRectangle<float> area, VZShader::Parameters const& parameters, VZRectangle<float> hole = {});
 
     // Draws a line along a path with your own shader. The line sticks out by half of its thickness at both ends, so the shader can
-    // draw its own line ends. It shares the path instead of copying it, because there can be thousands of these
+    // draw its own line ends. It shares the path instead of copying it, because there can be thousands of these. The render thread can be the one that frees it
     void strokeWithShader(VZShader const& shader, std::shared_ptr<VZPath const> path, float thickness, VZShader::Parameters const& parameters);
 
     // Draws an image that only stays on the GPU, always at full opacity. The function loads it, if that didn't happen yet or if the texture is lost. Returns false if that fails

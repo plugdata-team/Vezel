@@ -662,7 +662,6 @@ private:
             currentRenderer->beginFrame(static_cast<float>(frame->bounds.getWidth()), static_cast<float>(frame->bounds.getHeight()), frame->scale, frame->isComplete(), frame->deviceDamage);
             currentRenderer->draw(frame->graphics);
             currentRenderer->endFrame();
-            recycle(std::move(frame));
             if (showFrameTimes) {
                 backend.endTimer();
                 frameTimeOverlay.addFrame(getMillisecondsSince(startTime));
@@ -672,6 +671,12 @@ private:
             return;
         }
         presentFramebuffer(viewWidth, viewHeight, scale);
+
+        // Freeing the commands here saves the message thread that time
+        if (frame) {
+            frame->graphics.clear();
+            recycle(std::move(frame));
+        }
     }
 
     void presentFramebuffer(int const viewWidth, int const viewHeight, float const scale)
@@ -1031,7 +1036,8 @@ bool VZComponentPainter::invalidate(Rectangle<int> const&)
 
 bool VZComponentPainter::invalidateAll()
 {
-    releaseResources();
+    // draw() replaces the recording, so that it doesn't get freed here
+    recordedScale = 0.0f;
     return true;
 }
 
@@ -1061,7 +1067,8 @@ void VZComponentPainter::draw(VZGraphics& g)
 
     // A repaint sets recordedScale to 0, so that makes the recording invalid as well
     auto const scale = g.getPhysicalPixelScaleFactor();
-    auto const isRecordingValid = recordedScale == scale && recordedRenderer.lock() == renderer;
+    // The same as recordedRenderer.lock() == renderer, without the atomic operations
+    auto const isRecordingValid = recordedScale == scale && !recordedRenderer.owner_before(renderer) && !renderer.owner_before(recordedRenderer);
     if (!isRecordingValid) {
         // Set these before recording, otherwise a repaint() while drawing gets lost
         recordedScale = scale;
@@ -1075,6 +1082,8 @@ void VZComponentPainter::draw(VZGraphics& g)
         drawUncached(*newRecording);
         newRecording->restoreState();
         newRecording->states = {}; // only needed while drawing
+        if (recording)
+            g.context.replacedRecordings.push_back(std::move(recording));
         recording = newRecording;
     }
 

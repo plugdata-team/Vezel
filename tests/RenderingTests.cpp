@@ -314,6 +314,18 @@ void testLayers()
 
 void testClips()
 {
+    // Only the part inside the clip region is visible, the top left corner isn't
+    Component component;
+    VZComponentPainter cached(component, VZComponentPainter::CacheUntilRepaint, [](VZGraphics& g) { g.fillRect(Rectangle<int>(40, 40)); });
+    for (auto const& [clip, origin] : { std::pair { Rectangle<int>(100, 100), Point<int>(-20, -20) }, std::pair { Rectangle<int>(20, 20, 30, 30), Point<int>() } }) {
+        auto const drawn = drawFrame([&](VZGraphics& g) {
+            g.reduceClipRegion(clip);
+            g.setOrigin(origin);
+            cached.draw(g);
+        });
+        expect(!getBackend(drawn).opaqueAreas.empty(), "A cached component that's partly outside the clip region disappears");
+    }
+
     auto const drawClipped = [](std::function<void(VZGraphics&)> const& clip) {
         return drawFrame([&](VZGraphics& g) {
             clip(g);

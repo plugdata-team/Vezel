@@ -27,6 +27,10 @@ public:
         target.visibleAreas = std::move(visibleAreas);
         if (!target.visibleAreas.empty())
             target.state().clip = target.getVisiblePart(target.state().clip);
+
+        for (auto& recording : replacedRecordings)
+            target.add(VZGraphics::DrawCall::Data, std::move(recording));
+        replacedRecordings.clear();
     }
 
     // Whether a custom shader works, otherwise it needs its fallback
@@ -43,6 +47,10 @@ public:
 private:
     friend class VZGraphics;
     friend class VZLowLevelGraphicsContext;
+    friend class VZComponentPainter;
+
+    // These go into the next frame, so they get freed together with it
+    std::vector<std::shared_ptr<VZGraphics const>> replacedRecordings;
 
     VZTexture::Ptr getTexture(VZImage const& image, int flags, bool alphaOnly);
 
