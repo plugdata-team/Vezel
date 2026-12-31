@@ -23,6 +23,24 @@ The programs end up in `build/VezelTests_artefacts/Release` and `build/VezelBenc
 sudo apt install build-essential cmake git pkg-config libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libxi-dev libgl1-mesa-dev
 ```
 
+## On an iPhone or iPad
+
+This needs a Mac with Xcode, and a device in developer mode that is paired with it. The device has to be unlocked when the tests start:
+
+```bash
+cmake -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_STYLE=Automatic -DCMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM=<your team ID> -DVEZEL_BUILD_TESTS=ON -DVEZEL_BUILD_BENCHMARKS=ON -DVEZEL_BUILD_EXAMPLE=OFF
+cmake --build build-ios --config Release
+ctest --test-dir build-ios -C Release --output-on-failure
+```
+
+`ctest` installs the apps with `run-ios.sh`, which also works for the benchmarks. Files that they save end up in the folder `results` next to the app:
+
+```bash
+tests/run-ios.sh "build-ios/VezelBenchmarks_artefacts/Release/Vezel Benchmarks.app" --report
+```
+
+Set `VEZEL_IOS_DEVICE` to the name or UDID of a device if there's more than one. If Xcode has no provisioning profile yet, build once with `-- -allowProvisioningUpdates` at the end.
+
 # Benchmarks
 
 These measure how long Vezel's renderers and JUCE take to draw the same things. `--help` shows all of the options, and `--list` shows the benchmarks and renderers.

@@ -512,14 +512,14 @@ private:
         glBindTexture(GL_TEXTURE_2D, texture.texture);
         setUnpackRowLength(4, 0);
 
-        auto const internalFormat = format == VZPixelFormat::SingleChannel ? GL_R8 : GL_RGBA8;
+        GLint const internalFormat = format == VZPixelFormat::SingleChannel ? GLint(GL_R8) : GLint(GL_RGBA8);
         glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, getFormat(format), GL_UNSIGNED_BYTE, data);
 
         bool const mipmapped = flags & VZImageFlags::GenerateMipmaps;
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mipmapped ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mipmapped ? GLint(GL_LINEAR_MIPMAP_LINEAR) : GLint(GL_LINEAR));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         for (auto const direction : { GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T })
-            glTexParameteri(GL_TEXTURE_2D, direction, flags & VZImageFlags::Repeat ? GLint(GL_REPEAT) : GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, direction, flags & VZImageFlags::Repeat ? GLint(GL_REPEAT) : GLint(GL_CLAMP_TO_EDGE));
         if (mipmapped)
             glGenerateMipmap(GL_TEXTURE_2D);
 
@@ -715,7 +715,7 @@ private:
             bound.blendMode = batch.blendMode;
             auto const [source, destination] = getBlendFactors(batch.blendMode);
             glBlendFunc(source, destination);
-            glBlendEquation(batch.blendMode == VZBlendMode::maximum ? GL_MAX : GL_FUNC_ADD);
+            glBlendEquation(batch.blendMode == VZBlendMode::maximum ? GLenum(GL_MAX) : GLenum(GL_FUNC_ADD));
 
             // Without blending, the GPU can skip what is behind it
             if (batch.blendMode == VZBlendMode::source)

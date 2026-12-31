@@ -3,6 +3,7 @@
 #include "OffscreenBackend.h"
 #include "TestBackend.h"
 #include "SharedTests.h"
+#include "TestMain.h"
 
 #include <thread>
 
@@ -870,9 +871,8 @@ void testShadows()
 }
 }
 
-int main()
+int runMain(ArgumentList const&)
 {
-    ScopedJuceInitialiser_GUI juce;
     runSharedTests();
     testRecordingReuse();
     testHiddenDraws();

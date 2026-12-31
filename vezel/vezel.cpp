@@ -13,6 +13,7 @@
 #    pragma GCC diagnostic ignored "-Wfloat-equal"
 #    pragma GCC diagnostic ignored "-Wshadow"
 #    pragma GCC diagnostic ignored "-Wswitch-enum"
+#    pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #endif
 #ifdef __clang__
 #    pragma clang diagnostic ignored "-Wimplicit-int-float-conversion"

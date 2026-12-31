@@ -5,6 +5,8 @@
 #if JUCE_MAC
 #    include <IOKit/ps/IOPowerSources.h>
 #    include <sys/sysctl.h>
+#elif JUCE_IOS
+#    include <sys/sysctl.h>
 #elif JUCE_LINUX
 #    include <sys/utsname.h>
 #endif
@@ -37,7 +39,7 @@ struct SystemInfo {
     std::vector<std::pair<String, String>> entries;
 };
 
-#if JUCE_MAC
+#if JUCE_MAC || JUCE_IOS
 String getSysctl(char const* name)
 {
     char text[256] {};
@@ -45,6 +47,14 @@ String getSysctl(char const* name)
     return sysctlbyname(name, text, &size, nullptr, 0) == 0 ? String::fromUTF8(text) : String();
 }
 
+char const* getTemperature()
+{
+    char const* const states[] = { "normal", "fair", "serious", "critical" };
+    return states[jlimit(0, 3, static_cast<int>([NSProcessInfo processInfo].thermalState))];
+}
+#endif
+
+#if JUCE_MAC
 void addPlatformInfo(SystemInfo& info)
 {
     int isTranslated = 0;
@@ -55,11 +65,10 @@ void addPlatformInfo(SystemInfo& info)
 
     auto const powerInfo = IOPSCopyPowerSourcesInfo();
     auto* const process = [NSProcessInfo processInfo];
-    char const* const thermalStates[] = { "normal", "fair", "serious", "critical" };
     auto isLowPower = false;
     if (@available(macOS 12.0, *))
         isLowPower = process.lowPowerModeEnabled;
-    info.add("Power", { powerInfo ? String::fromCFString(IOPSGetProvidingPowerSourceType(powerInfo)) : String(), isLowPower ? "low power mode" : "", String("temperature: ") + thermalStates[jlimit(0, 3, static_cast<int>(process.thermalState))] });
+    info.add("Power", { powerInfo ? String::fromCFString(IOPSGetProvidingPowerSourceType(powerInfo)) : String(), isLowPower ? "low power mode" : "", String("temperature: ") + getTemperature() });
     if (powerInfo)
         CFRelease(powerInfo);
 
@@ -75,6 +84,16 @@ void addPlatformInfo(SystemInfo& info)
         info.add("GPU", { String::fromUTF8(device.name.UTF8String), device.isLowPower ? "integrated" : "", device.isRemovable ? "external" : "", device.isHeadless ? "no display" : "", device.hasUnifiedMemory ? "shared memory" : "own memory", String(static_cast<int64>(device.recommendedMaxWorkingSetSize >> 20)) + " MB", "families " + families.joinIntoString(" ") });
     }
     [devices release];
+}
+#elif JUCE_IOS
+void addPlatformInfo(SystemInfo& info)
+{
+    auto* const device = [UIDevice currentDevice];
+    device.batteryMonitoringEnabled = YES;
+    info.add("Computer", { getSysctl("hw.machine") });
+    info.add("System", { "iOS " + String::fromUTF8(device.systemVersion.UTF8String), "build " + getSysctl("kern.osversion"), "Darwin " + getSysctl("kern.osrelease") });
+    info.add("Power", { device.batteryState == UIDeviceBatteryStateUnplugged ? "on battery" : "plugged in", [NSProcessInfo processInfo].lowPowerModeEnabled ? "low power mode" : "", String("temperature: ") + getTemperature() });
+    info.add("GPU", { String::fromUTF8(getMetalDevice().name.UTF8String) });
 }
 #elif JUCE_WINDOWS
 void addPlatformInfo(SystemInfo& info)
@@ -114,7 +133,7 @@ void addPlatformInfo(SystemInfo& info)
             name = line.fromFirstOccurrenceOf("=", false, false).unquoted();
     utsname kernel {};
     uname(&kernel);
-    info.add("System", { name, String(kernel.sysname) + " " + kernel.release, SystemStats::getEnvironmentVariable("XDG_CURRENT_DESKTOP", {}), SystemStats::getEnvironmentVariable("XDG_SESSION_TYPE", {}) });
+    info.add("System", { name, String(kernel.sysname) + " " + String(kernel.release), SystemStats::getEnvironmentVariable("XDG_CURRENT_DESKTOP", {}), SystemStats::getEnvironmentVariable("XDG_SESSION_TYPE", {}) });
 
     StringArray power;
     for (auto const& supply : File("/sys/class/power_supply").findChildFiles(File::findDirectories, false)) {

@@ -43,6 +43,14 @@ if(VEZEL_BUILD_EXAMPLE)
     add_subdirectory(example)
 endif()
 
+# iOS only runs apps, and ctest starts them on a device with this script
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(VEZEL_ADD_TEST_PROGRAM juce_add_gui_app)
+    set(CMAKE_CROSSCOMPILING_EMULATOR "${CMAKE_CURRENT_SOURCE_DIR}/tests/run-ios.sh")
+else()
+    set(VEZEL_ADD_TEST_PROGRAM juce_add_console_app)
+endif()
+
 option(VEZEL_BUILD_TESTS "Build the rendering tests. Some of them only work with JUCE" OFF)
 if(VEZEL_BUILD_TESTS AND NOT VEZEL_JUCE)
     enable_testing()
@@ -58,7 +66,7 @@ if(VEZEL_BUILD_TESTS AND NOT VEZEL_JUCE)
     add_test(NAME VezelTests COMMAND VezelTests)
 elseif(VEZEL_BUILD_TESTS)
     enable_testing()
-    juce_add_console_app(VezelTests PRODUCT_NAME "Vezel Tests")
+    cmake_language(CALL ${VEZEL_ADD_TEST_PROGRAM} VezelTests PRODUCT_NAME "Vezel Tests" BUNDLE_ID "com.vezel.tests")
     # This includes the module, to get to its internals. So it can't link to the module itself
     target_sources(VezelTests PRIVATE tests/RenderingTests.cpp)
     target_include_directories(VezelTests PRIVATE .)
@@ -84,7 +92,7 @@ if(VEZEL_BUILD_BENCHMARKS AND VEZEL_JUCE)
         execute_process(COMMAND git describe --always --dirty --exclude=* WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE VEZEL_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
     endif()
 
-    juce_add_console_app(VezelBenchmarks PRODUCT_NAME "Vezel Benchmarks")
+    cmake_language(CALL ${VEZEL_ADD_TEST_PROGRAM} VezelBenchmarks PRODUCT_NAME "Vezel Benchmarks" BUNDLE_ID "com.vezel.benchmarks")
     # Includes the module, just like the tests
     target_sources(VezelBenchmarks PRIVATE tests/Benchmarks.cpp)
     target_include_directories(VezelBenchmarks PRIVATE .)

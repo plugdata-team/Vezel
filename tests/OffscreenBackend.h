@@ -35,6 +35,9 @@ public:
         setVisible(true);
         context.attachTo(*this);
         isReady = created.wait(5000);
+#    if (JUCE_LINUX || JUCE_BSD) && JUCE_MAJOR_VERSION < 9
+        Thread::sleep(200); // GLX quits the program if the thread of JUCE is still using the context
+#    endif
         activate();
     }
 
@@ -107,18 +110,20 @@ OffscreenBackend createGLBackend(bool const canUseBufferTexture = true)
 }
 #endif
 
-#if JUCE_MAC
+#if JUCE_MAC || JUCE_IOS
 String gpuName; // a part of it, or the default one if it's empty
 
 id<MTLDevice> getMetalDevice()
 {
     static id<MTLDevice> const device = [] {
         id<MTLDevice> result = MTLCreateSystemDefaultDevice();
+#    if JUCE_MAC
         auto* const all = MTLCopyAllDevices();
         for (id<MTLDevice> other in all)
             if (gpuName.isNotEmpty() && String::fromUTF8(other.name.UTF8String).containsIgnoreCase(gpuName))
                 result = [other retain];
         [all release];
+#    endif
         return result;
     }();
     return device;
@@ -141,20 +146,21 @@ void withAutoreleasePool(std::function<void()> const& function)
 #if VEZEL_METAL
 // present() copies the frame to a texture that isn't on any screen, so that we can read it
 @interface CaptureLayer : CAMetalLayer
-@property(nonatomic, retain) id<CAMetalDrawable> lastDrawable;
+@property(nonatomic, retain) id<MTLTexture> lastTexture; // the drawable doesn't give it anymore after presenting
 @end
 
 @implementation CaptureLayer
 - (void)dealloc
 {
-    [_lastDrawable release];
+    [_lastTexture release];
     [super dealloc];
 }
 
 - (id<CAMetalDrawable>)nextDrawable
 {
-    self.lastDrawable = [super nextDrawable];
-    return self.lastDrawable;
+    id<CAMetalDrawable> const drawable = [super nextDrawable];
+    self.lastTexture = drawable.texture;
+    return drawable;
 }
 @end
 
@@ -206,7 +212,7 @@ OffscreenBackend createMetalBackend()
                 @autoreleasepool {
                     target->present(width, height, 0.0f, {});
                     target->waitUntilIdle(); // readTexture() has a queue of its own, which doesn't wait for this one
-                    return layer.lastDrawable ? readTexture(layer.lastDrawable.texture) : Image();
+                    return layer.lastTexture ? readTexture(layer.lastTexture) : Image();
                 }
             }
         };

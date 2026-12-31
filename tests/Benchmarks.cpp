@@ -19,6 +19,7 @@
 
 #include "OffscreenBackend.h"
 #include "SystemInfo.h"
+#include "TestMain.h"
 
 namespace {
 // Has the functions of VZGraphics, but calls JUCE directly without recording anything. If a benchmark uses something that is missing
@@ -1395,7 +1396,7 @@ double getMilliseconds()
 
 bool isPaced = false; // a normal app leaves the GPU alone between frames, and so does --fps
 
-#if JUCE_MAC
+#if JUCE_MAC || JUCE_IOS
 // The GPU lowers its clock if there's little to do, and then the same frame takes up to 3 times longer. This is enough work to keep it
 // at full speed. It's done before the frame starts, so it isn't measured
 void keepGPUBusy()
@@ -1684,8 +1685,8 @@ std::vector<RendererType> createRendererTypes()
     types.push_back({ "threaded", "Vezel with JUCE's software renderer on multiple threads", true, [](float s) { return std::make_unique<ThreadedRenderer>(false, s); } });
     types.push_back({ "threaded-juce", "The same, through juce::Graphics like a normal paint()", false, [](float s) { return std::make_unique<ThreadedRenderer>(true, s); } });
 
-#if JUCE_MAC || JUCE_WINDOWS
-#    if JUCE_MAC
+#if JUCE_MAC || JUCE_IOS || JUCE_WINDOWS
+#    if JUCE_MAC || JUCE_IOS
     String const native = "coregraphics", nativeName = "Core Graphics";
 #    else
     String const native = "direct2d", nativeName = "Direct2D";
@@ -2897,13 +2898,11 @@ int runBenchmarks(ArgumentList const& arguments)
 }
 }
 
-int main(int const argc, char** argv)
+int runMain(ArgumentList const& arguments)
 {
-    ScopedJuceInitialiser_GUI const juce;
 #if JUCE_MAC
     Process::setDockIconVisible(false);
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); // otherwise it can end up on a slow core
 #endif
-    ArgumentList const arguments(argc, argv);
     return ConsoleApplication::invokeCatchingFailures([&] { return runBenchmarks(arguments); });
 }
