@@ -389,6 +389,25 @@ void testGradients()
 #endif
 }
 
+void testOverlapsInGlyphs()
+{
+    using Segment = VZGlyphAtlas::Segment;
+    auto const addSquare = [](std::vector<Segment>& segments, float const start, float const end) {
+        segments.insert(segments.end(), { { start, start, end, start }, { end, start, end, end }, { end, end, start, end }, { start, end, start, start } });
+    };
+    std::vector<Segment> segments;
+    addSquare(segments, 0.0f, 10.0f);
+    addSquare(segments, 5.0f, 15.0f);
+    float length = 0.0f;
+    bool isOutside = true;
+    for (auto const& [x1, y1, x2, y2] : VZGlyphAtlas::getOuterSegments(segments)) {
+        length += std::hypot(x2 - x1, y2 - y1);
+        VZPoint<float> const middle((x1 + x2) * 0.5f, (y1 + y2) * 0.5f);
+        isOutside = isOutside && !VZRectangle<float>(0.1f, 0.1f, 9.8f, 9.8f).contains(middle) && !VZRectangle<float>(5.1f, 5.1f, 9.8f, 9.8f).contains(middle);
+    }
+    expect(isOutside && std::abs(length - 60.0f) < 0.01f, "Shapes that overlap in a glyph have edges inside of it");
+}
+
 void testHiddenShapes()
 {
     auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
@@ -556,6 +575,7 @@ void runSharedTests()
     testStrokes();
     testPathCache();
     testGradients();
+    testOverlapsInGlyphs();
     testHiddenShapes();
     testOpaqueAreas();
     testThinOutlines();

@@ -1353,15 +1353,32 @@ public:
         if (width > maxTileSize || height > maxTileSize)
             return index;
 
+        auto const numPixels = static_cast<size_t>(width) * height;
+        std::vector<Segment> segments; // relative to the centre of the first pixel
+        std::vector<int> windings(numPixels); // first only of the segments between this pixel and the next one
+        lineEncoder.forEachSegment([&](float const x1, float const y1, float const x2, float const y2) {
+            auto const& s = segments.emplace_back(Segment { x1 - left - 0.5f, y1 - top - 0.5f, x2 - left - 0.5f, y2 - top - 0.5f });
+            auto const [minY, maxY] = std::minmax(s.y1, s.y2);
+            for (int row = static_cast<int>(std::ceil(minY)); row < maxY; row++)
+                windings[static_cast<size_t>(row) * width + static_cast<size_t>(s.x1 + (row - s.y1) / (s.y2 - s.y1) * (s.x2 - s.x1))] += s.y2 > s.y1 ? 1 : -1;
+        });
+
+        // From right to left, because the segments on the right side of a pixel decide if it's inside the glyph
+        bool hasOverlaps = false;
+        for (int row = 0; row < height; row++) {
+            int winding = 0;
+            for (int column = width - 1; column >= 0; column--) {
+                winding = windings[static_cast<size_t>(row) * width + column] += winding;
+                hasOverlaps = hasOverlaps || std::abs(winding) > 1;
+            }
+        }
+        if (hasOverlaps)
+            segments = getOuterSegments(segments);
+
         // The distance field has a range of 4 pixels, so a segment only changes the pixels around it
         constexpr float range = 4.0f;
-        auto const numPixels = static_cast<size_t>(width) * height;
         std::vector<float> distances(numPixels, range * range); // squared
-        std::vector<int> crossings(numPixels); // by segments between this pixel and the next one
-
-        lineEncoder.forEachSegment([&](float const x1, float const y1, float const x2, float const y2) {
-            auto const startX = x1 - left - 0.5f, startY = y1 - top - 0.5f;
-            auto const endX = x2 - left - 0.5f, endY = y2 - top - 0.5f;
+        for (auto const& [startX, startY, endX, endY] : segments) {
             auto const dx = endX - startX, dy = endY - startY;
             auto const length = dx * dx + dy * dy;
             auto const [minX, maxX] = std::minmax(startX, endX);
@@ -1379,22 +1396,13 @@ public:
                     auto const ex = x - t * dx, ey = y - t * dy;
                     distances[offset + column] = std::min(distances[offset + column], ex * ex + ey * ey);
                 }
-
-                if ((startY <= row) != (endY <= row))
-                    crossings[offset + static_cast<size_t>(startX + y / dy * dx)] += dy > 0.0f ? 1 : -1;
             }
-        });
+        }
 
-        // From right to left, because the segments on the right side of a pixel decide if it's inside the glyph
         std::vector<uint8_t> pixels(numPixels);
-        for (int row = 0; row < height; row++) {
-            int winding = 0;
-            for (int column = width - 1; column >= 0; column--) {
-                auto const i = static_cast<size_t>(row) * width + column;
-                winding += crossings[i];
-                auto const distance = std::sqrt(distances[i]) * (winding != 0 ? 1.0f : -1.0f);
-                pixels[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(127.0f + distanceScale * distance + 0.5f), 0, 255));
-            }
+        for (size_t i = 0; i < numPixels; i++) {
+            auto const distance = std::sqrt(distances[i]) * (windings[i] != 0 ? 1.0f : -1.0f);
+            pixels[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(127.0f + distanceScale * distance + 0.5f), 0, 255));
         }
 
         auto const w = static_cast<float>(width), h = static_cast<float>(height);
@@ -1405,6 +1413,43 @@ public:
         glyph.height = static_cast<float>(height) / pixelsPerEm;
         addTile(glyph, width, height, pixels);
         return index;
+    }
+
+    struct Segment {
+        float x1, y1, x2, y2;
+    };
+
+    // Variable fonts have shapes that overlap. This leaves out the parts of their edges that are inside of the glyph
+    static std::vector<Segment> getOuterSegments(std::vector<Segment> const& segments)
+    {
+        auto const isInside = [&](float const x, float const y) {
+            int winding = 0;
+            for (auto const& [x1, y1, x2, y2] : segments)
+                if ((y1 <= y) != (y2 <= y) && x1 + (y - y1) / (y2 - y1) * (x2 - x1) > x)
+                    winding += y2 > y1 ? 1 : -1;
+            return winding != 0;
+        };
+
+        std::vector<Segment> result;
+        for (auto const& [x1, y1, x2, y2] : segments) {
+            auto const length = std::hypot(x2 - x1, y2 - y1);
+            auto const numParts = std::ceil(length * 4.0f);
+            auto const dx = (x2 - x1) / numParts, dy = (y2 - y1) / numParts;
+            auto const offsetX = 0.01f * (y2 - y1) / length, offsetY = -0.01f * (x2 - x1) / length;
+            bool wasVisible = false;
+            for (float i = 0.0f; i < numParts; i++) {
+                auto const x = x1 + (i + 0.5f) * dx, y = y1 + (i + 0.5f) * dy;
+                auto const isVisible = isInside(x + offsetX, y + offsetY) != isInside(x - offsetX, y - offsetY);
+                if (isVisible && !wasVisible)
+                    result.push_back({ x1 + i * dx, y1 + i * dy, 0.0f, 0.0f });
+                if (isVisible) {
+                    result.back().x2 = x1 + (i + 1.0f) * dx;
+                    result.back().y2 = y1 + (i + 1.0f) * dy;
+                }
+                wasVisible = isVisible;
+            }
+        }
+        return result;
     }
 
 private:
