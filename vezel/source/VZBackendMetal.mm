@@ -70,6 +70,10 @@ public:
         pathFragmentFunction = Function([library newFunctionWithName:@"pathFragmentShader"]);
         singleFragmentFunction = Function([library newFunctionWithName:@"singleFragmentShader"]);
         solidFragmentFunction = Function([library newFunctionWithName:@"solidFragmentShader"]);
+        opaqueVertexFunction = Function([library newFunctionWithName:@"opaqueVertexShader"]);
+        opaqueFragmentFunction = Function([library newFunctionWithName:@"opaqueFragmentShader"]);
+        testDepth = createDepthState(false);
+        writeDepth = createDepthState(true);
         auto const indices = getIndices();
         indexBuffer = Owned<id<MTLBuffer>>([device newBufferWithBytes:indices.data() length:indices.size() * sizeof(uint16_t) options:MTLResourceStorageModeShared]);
 
@@ -201,7 +205,7 @@ public:
 
         encodeUploads(commandBuffer);
 
-        arrange();
+        arrange(areas);
 
         drawLayers([&](Pass const& pass, bool const clear) {
             VZRectangle<int> const bounds(pass.width, pass.height);
@@ -246,7 +250,7 @@ private:
     using Pipeline = Owned<id<MTLRenderPipelineState>>;
 
     struct Pipelines {
-        Pipeline normal, path, single, solid;
+        Pipeline normal, path, single, solid, opaque;
     };
 
     // An array that the GPU can read. Not write-combined: that's a lot slower for all the small writes that make up a frame
@@ -413,6 +417,29 @@ private:
         }
     }
 
+    Owned<id<MTLDepthStencilState>> createDepthState(bool const writes) const
+    {
+        auto* descriptor = [[MTLDepthStencilDescriptor new] autorelease];
+        descriptor.depthCompareFunction = MTLCompareFunctionLessEqual;
+        descriptor.depthWriteEnabled = writes;
+        return Owned<id<MTLDepthStencilState>>([device newDepthStencilStateWithDescriptor:descriptor]);
+    }
+
+    // Can be larger than this
+    id<MTLTexture> getDepthTexture(NSUInteger const width, NSUInteger const height)
+    {
+        if ([depthTexture width] < width || [depthTexture height] < height) {
+            auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depthFormat width:std::max([depthTexture width], width) height:std::max([depthTexture height], height) mipmapped:NO];
+            descriptor.usage = MTLTextureUsageRenderTarget;
+            descriptor.storageMode = MTLStorageModePrivate;
+            if (@available(macOS 11.0, *))
+                if (!TARGET_OS_SIMULATOR && [device supportsFamily:MTLGPUFamilyApple1])
+                    descriptor.storageMode = MTLStorageModeMemoryless; // these GPUs only need it while they draw
+            depthTexture = Owned<id<MTLTexture>>([device newTextureWithDescriptor:descriptor]);
+        }
+        return depthTexture;
+    }
+
     Pipeline createPipeline(MTLRenderPipelineDescriptor* descriptor)
     {
         NSError* error = nil;
@@ -424,13 +451,14 @@ private:
 
     Pipelines const& getPipelines(VZBlendMode const mode)
     {
-        auto& result = pipelines[static_cast<size_t>(mode)];
+        auto& result = pipelines[usesDepth][static_cast<size_t>(mode)];
         if (result.normal)
             return result;
 
         auto const [source, destination] = getBlendFactors(mode);
         auto* descriptor = [[MTLRenderPipelineDescriptor new] autorelease];
         descriptor.vertexFunction = vertexFunction;
+        descriptor.depthAttachmentPixelFormat = usesDepth ? depthFormat : MTLPixelFormatInvalid;
 
         auto* colour = descriptor.colorAttachments[0];
         colour.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -450,6 +478,12 @@ private:
 
         descriptor.fragmentFunction = solidFragmentFunction;
         result.solid = createPipeline(descriptor);
+
+        if (mode == VZBlendMode::source) {
+            descriptor.vertexFunction = opaqueVertexFunction;
+            descriptor.fragmentFunction = opaqueFragmentFunction;
+            result.opaque = createPipeline(descriptor);
+        }
         return result;
     }
 
@@ -457,14 +491,22 @@ private:
     {
         auto* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
         descriptor.colorAttachments[0].texture = target;
-        descriptor.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+        auto const background = pass.background.value_or(VZColour());
+        descriptor.colorAttachments[0].loadAction = clear || pass.background ? MTLLoadActionClear : MTLLoadActionLoad;
         descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
-        descriptor.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        descriptor.colorAttachments[0].clearColor = MTLClearColorMake(background.getFloatRed(), background.getFloatGreen(), background.getFloatBlue(), background.getFloatAlpha());
+
+        usesDepth = pass.usesDepth;
+        if (usesDepth) {
+            descriptor.depthAttachment.texture = getDepthTexture(target.width, target.height);
+            descriptor.depthAttachment.loadAction = MTLLoadActionClear;
+            descriptor.depthAttachment.storeAction = MTLStoreActionDontCare;
+        }
 
         encoder = [commandBuffer renderCommandEncoderWithDescriptor:descriptor];
         [encoder setViewport:{ 0.0, 0.0, static_cast<double>(bounds.getWidth()), static_cast<double>(bounds.getHeight()), 0.0, 1.0 }];
 
-        if (!pass.batches.empty()) {
+        if (!pass.isEmpty()) {
             float const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
             float const view[] = { width * getPixelWidth(), height * getPixelHeight(), 1.0f / width, 1.0f / height };
             [encoder setVertexBytes:view length:sizeof(view) atIndex:View];
@@ -499,6 +541,17 @@ private:
     void setScissor(VZRectangle<int> const area) override
     {
         [encoder setScissorRect:{ static_cast<NSUInteger>(area.getX()), static_cast<NSUInteger>(area.getY()), static_cast<NSUInteger>(area.getWidth()), static_cast<NSUInteger>(area.getHeight()) }];
+    }
+
+    void drawOpaque(int const firstPoint, int const numAreas) override
+    {
+        [encoder setRenderPipelineState:getPipelines(VZBlendMode::source).opaque];
+        if (usesDepth)
+            [encoder setDepthStencilState:writeDepth];
+        [encoder setVertexBytes:&firstPoint length:sizeof(int) atIndex:FirstChunk];
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:static_cast<NSUInteger>(numAreas * 6) indexType:MTLIndexTypeUInt16 indexBuffer:indexBuffer indexBufferOffset:getFirstIndex({ .chunkSize = maxChunkSize }) * sizeof(uint16_t)];
+        if (usesDepth)
+            [encoder setDepthStencilState:testDepth];
     }
 
     void prepareToDraw(Batch const& batch) override
@@ -536,9 +589,12 @@ private:
     CAMetalLayer* const layer;
     Owned<id<MTLDevice>> const device;
     Owned<id<MTLCommandQueue>> const commandQueue;
-    Function vertexFunction, fragmentFunction, pathFragmentFunction, singleFragmentFunction, solidFragmentFunction;
+    Function vertexFunction, fragmentFunction, pathFragmentFunction, singleFragmentFunction, solidFragmentFunction, opaqueVertexFunction, opaqueFragmentFunction;
     Owned<id<MTLBuffer>> pointBuffer, indexBuffer;
-    Pipelines pipelines[static_cast<size_t>(VZBlendMode::maximum) + 1];
+    Pipelines pipelines[2][static_cast<size_t>(VZBlendMode::maximum) + 1]; // without and with a depth buffer
+    static constexpr auto depthFormat = MTLPixelFormatDepth32Float;
+    Owned<id<MTLDepthStencilState>> testDepth, writeDepth;
+    Owned<id<MTLTexture>> depthTexture;
 
     std::unordered_map<int, Texture> textures;
     std::vector<Upload> uploads;
@@ -558,5 +614,6 @@ private:
     bool measureNextFrame = false;
     id<MTLRenderCommandEncoder> encoder = nil;
     Pipelines const* activePipelines = nullptr;
+    bool usesDepth = false;
     int boundImage = -1;
 };

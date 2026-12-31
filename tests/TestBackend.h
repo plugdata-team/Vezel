@@ -26,7 +26,9 @@ struct TestBackend final : VZBackend {
     VZColour firstPixel; // of the last image, premultiplied
     std::map<int, VZColour> firstPixels; // of every image
     std::vector<VZRectangle<int>> scissors;
-
+    std::vector<VZRectangle<int>> opaqueAreas; // from the last frame, in pixels
+    std::optional<VZColour> background;
+    bool usesDepth = false; // for the framebuffer
     Uniforms uniforms {};
     int numUploaded = 0; // points, in the last frame
     std::vector<VZPathPoint> memory, drawn, chunks; // everything for the GPU, and the points and chunks of the shapes in the last frame
@@ -69,13 +71,16 @@ struct TestBackend final : VZBackend {
         viewSize[0] = width;
         viewSize[1] = height;
     }
-    void endFrame(std::span<VZRectangle<int> const>) override
+    void endFrame(std::span<VZRectangle<int> const> areas) override
     {
-        arrange();
+        arrange(areas);
         numUploaded = 0;
         uploadPoints([this](int, int n) { numUploaded += n; });
         drawn.clear();
         chunks.clear();
+        opaqueAreas.clear();
+        background = passes.front().background;
+        usesDepth = passes.front().usesDepth;
         for (auto const& batch : passes[tilePass].batches)
             newTiles += batch.numCalls;
         for (auto const& pass : passes) {
@@ -111,6 +116,15 @@ struct TestBackend final : VZBackend {
         scissors.push_back(area);
     }
 
+    void drawOpaque(int firstPoint, int numAreas) override
+    {
+        ++numDraws;
+        numVertices += numAreas * 4;
+        for (int i = 0; i < numAreas; i++) {
+            auto const& p = memory[static_cast<size_t>(firstPoint + i * 2)];
+            opaqueAreas.push_back(VZRectangle<float>::leftTopRightBottom(p.x, p.y, p.z, p.w).toNearestInt());
+        }
+    }
     void prepareToDraw(Batch const&) override { }
     void draw(Batch const& batch) override
     {

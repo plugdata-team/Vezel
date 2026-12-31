@@ -10,6 +10,7 @@
 // PATHS         if there are cells of paths, other shapes are faster without this
 // SINGLE_CALL   for drawing one call. The GPU can load its uniforms ahead of time, which is faster for big fills
 // SOLID_COLOUR  for filling with one opaque colour
+// OPAQUE_AREAS  for the rectangles from VZBackend::fillOpaque()
 // POINT_BUFFER  if the points are in a buffer instead of a normal texture
 // Metal compiles all of it at once, and has a function for each of the options
 // CUSTOM_FUNCTIONS and CUSTOM_CASES are where VZBackend::compileShaders() puts the source of every VZShader
@@ -100,10 +101,33 @@ vec2 getPixelSize(Transform t, vec4 view)
     return vec2(length(vec2(t.mat11, t.mat01) * size), length(vec2(t.mat10, t.mat00) * size)) / abs(t.mat00 * t.mat11 - t.mat01 * t.mat10);
 }
 
+// From a VZColour, with premultiplied alpha
+vec4 convertColour(int argb)
+{
+#ifdef __METAL_VERSION__
+    vec4 colour = unpack_unorm4x8_to_float(uint(argb)).bgra;
+#else
+    vec4 colour = vec4((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF, (argb >> 24) & 0xFF) / 255.0f;
+#endif
+    return vec4(colour.rgb * colour.a, colour.a);
+}
+
+// What gets drawn later is closer, all of these are exact with 24 bits. See VZBackend::fillOpaque()
+float getDepth(int order)
+{
+#ifdef __METAL_VERSION__
+    return 1.0f - float(order) / 16777216.0f;
+#else
+    return 1.0f - float(order) / 8388608.0f; // starts at -1 instead of 0
+#endif
+}
+
 #ifndef __METAL_VERSION__
+#ifndef OPAQUE_AREAS
 layout(std140) uniform Calls {
     Uniforms calls[CALLS_PER_BLOCK];
 };
+#endif
 
 // The size of the target in logical pixels, and 1 / its size in physical pixels
 uniform vec4 view;
@@ -129,7 +153,7 @@ vec4 getPoint(int index)
 #define OVERLAPS 8
 #define ROTATED 16
 
-#ifdef VERTEX_SHADER
+#if defined(VERTEX_SHADER) && !defined(OPAQUE_AREAS)
 #    ifdef __METAL_VERSION__
 struct VertexOutput {
     vec4 gl_Position [[position]];
@@ -371,7 +395,7 @@ void main()
     OUT(texCoords) = coords;
     OUT(localPos) = vec4(transformPoint(calls[index].scissorTransform, pos), transformPoint(calls[index].paintTransform, pos));
     pos += vec2(calls[index].transform.extra1, calls[index].transform.extra2);
-    OUT(gl_Position) = vec4(2.0f * pos.x / view.x - 1.0f, 1.0f - 2.0f * pos.y / view.y, 0.0f, 1.0f);
+    OUT(gl_Position) = vec4(2.0f * pos.x / view.x - 1.0f, 1.0f - 2.0f * pos.y / view.y, getDepth(calls[index].type >> 8), 1.0f);
     FINISH;
 }
 #endif // VERTEX_SHADER
@@ -393,7 +417,52 @@ void main()
 }
 #endif
 
-#if defined(FRAGMENT_SHADER) && !defined(SOLID_COLOUR)
+// Rectangles with an opaque colour. They have two points: the position of their sides in pixels, and then the colour and the order
+#ifdef __METAL_VERSION__
+struct OpaqueVertex {
+    vec4 gl_Position [[position]];
+    int colour [[flat]];
+};
+
+vertex OpaqueVertex opaqueVertexShader(uint gl_VertexID [[vertex_id]], constant vec4& view [[buffer(0)]], device const vec4* points [[buffer(2)]], constant int& firstArea [[buffer(3)]])
+{
+    OpaqueVertex result;
+#elif defined(VERTEX_SHADER) && defined(OPAQUE_AREAS)
+uniform int firstArea;
+flat out int colour;
+
+#    define OUT(name) name
+#    define FINISH return
+
+void main()
+{
+#endif
+#if defined(__METAL_VERSION__) || (defined(VERTEX_SHADER) && defined(OPAQUE_AREAS))
+    int id = int(gl_VertexID) % 4, first = firstArea + int(gl_VertexID) / 4 * 2;
+    vec4 area = getPoint(first), info = getPoint(first + 1);
+    vec2 pos = vec2(id % 2 == 0 ? area.z : area.x, id > 1 ? area.w : area.y) * view.zw;
+    OUT(colour) = int(info.x) | -0x1000000; // the fragment shader unpacks this, because four floats are slower
+    OUT(gl_Position) = vec4(2.0f * pos.x - 1.0f, 1.0f - 2.0f * pos.y, getDepth(int(info.y)), 1.0f);
+    FINISH;
+}
+#endif
+
+#ifdef __METAL_VERSION__
+fragment vec4 opaqueFragmentShader(OpaqueVertex in [[stage_in]])
+{
+    return convertColour(in.colour);
+}
+#elif defined(FRAGMENT_SHADER) && defined(OPAQUE_AREAS)
+flat in int colour;
+out vec4 outColour;
+
+void main()
+{
+    outColour = convertColour(colour);
+}
+#endif
+
+#if defined(FRAGMENT_SHADER) && !defined(SOLID_COLOUR) && !defined(OPAQUE_AREAS)
 #    ifdef __METAL_VERSION__
 // Inputs can't be global in Metal, so all functions are in a struct that has them
 struct FragmentShader {
@@ -432,16 +501,6 @@ float pathCoverage;
 #    define cellCurves (cell.y & 0xFFFF)
 #    define cellWinding (cell.y >> 16)
 #    define cellFlags (cell.x >> 24)
-
-vec4 convertColour(int argb)
-{
-#    ifdef __METAL_VERSION__
-    vec4 colour = unpack_unorm4x8_to_float(uint(argb)).bgra;
-#    else
-    vec4 colour = vec4((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF, (argb >> 24) & 0xFF) / 255.0f;
-#    endif
-    return vec4(colour.rgb * colour.a, colour.a);
-}
 
 // The distance to the edge of a shape, negative on the inside
 float sdRoundedRect(vec2 pt, vec2 ext, float rad)
@@ -622,7 +681,7 @@ vec4 getPaintColour()
     float radius = uniforms.values.x, feather = uniforms.values.y;
     vec4 innerColour = getColour(0);
 
-    switch (uniforms.type) {
+    switch (uniforms.type & 0xFF) {
     case COLOUR:
         return innerColour * strokeMask();
     case TEXT:
@@ -811,7 +870,7 @@ float getScissorCoverage()
 vec4 shade(bool hasPaths)
 {
     pathCoverage = hasPaths && cellFlags != 0 ? getPathCoverage() : 1.0f;
-    vec4 colour = hasPaths && uniforms.type == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
+    vec4 colour = hasPaths && (uniforms.type & 0xFF) == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
     return colour * getScissorCoverage();
 }
 

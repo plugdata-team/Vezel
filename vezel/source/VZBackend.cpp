@@ -230,7 +230,8 @@ struct VZGeometry {
 // 1. store() copies the points of new shapes to the memory of the GPU. Shapes that are still there from an earlier frame skip this
 // 2. draw() adds a call: which points to use, and the uniforms with the transform, paint and clip region. Calls that need the same
 //    settings on the GPU go in one batch, also if there's something in between that they don't overlap with
-// 3. arrange() leaves out what is hidden, and cuts every shape into chunks of up to 16 parts
+// 3. arrange() leaves out what is hidden, and cuts every shape into chunks of up to 16 parts. What is only partly hidden can stay: the
+//    areas from fillOpaque() get drawn first, and then a depth test skips the pixels behind them
 // 4. Every batch is one draw, or more if it has a lot of chunks. There are no vertex buffers: the vertex shader finds the chunk, and then
 //    reads the points to know where its corners are. It doesn't use instances, because mobile GPUs are slow with a lot of small ones
 // 5. Textures for tiles and layers get drawn before the framebuffer that uses them. present() copies what changed to the window
@@ -351,7 +352,7 @@ public:
             if (!position)
                 continue;
 
-            layers.push_back({ area, *position - area.getPosition(), calls.size(), index, ++numLayers });
+            layers.push_back({ area, *position - area.getPosition(), calls.size(), index, ++numLayers, numOpaque });
             return;
         }
     }
@@ -361,7 +362,7 @@ public:
     {
         auto const layer = layers.back();
         layers.pop_back();
-        if (layer.firstCall == calls.size())
+        if (layer.firstCall == calls.size() && layer.firstOpaque == numOpaque)
             return std::nullopt;
 
         return std::pair(getLayerPaint(layer.pass, layer.offset), (layer.area + layer.offset).toFloat());
@@ -378,7 +379,7 @@ public:
     {
         auto const position = passes[tilePass].rows.add(width, height, tilePassSize, passes[tilePass].height);
         if (position)
-            layers.push_back({ { width, height }, *position, calls.size(), tilePass, ++numLayers });
+            layers.push_back({ { width, height }, *position, calls.size(), tilePass, ++numLayers, numOpaque });
         else
             areTilesFull = true;
         return position;
@@ -433,6 +434,47 @@ public:
 
     // A shape that covers more than this many points gets its own draw, so the GPU can load its uniforms ahead of time
     static constexpr float singleFillArea = 150.0f * 150.0f;
+
+    // Fills the pixels in this area, without a soft edge at the scissor. These get drawn before everything else, and then the GPU skips what is
+    // behind them. If something else already draws exactly the same there, this is optional. Returns false if it's better to use draw()
+    bool fillOpaque(VZRectangle<float> const& area, VZColour const colour, VZScissor const& scissor, bool const isOptional = false)
+    {
+        constexpr int minOptionalPixels = 256; // a smaller one costs more than it saves
+        if (isOptional && area.getWidth() * area.getHeight() < minOptionalPixels * getPixelWidth() * getPixelHeight())
+            return true;
+
+        auto const getSize = [](VZRectangle<int> const& r) { return static_cast<float>(r.getWidth()) * static_cast<float>(r.getHeight()); };
+        auto visible = getPixels(area.getIntersection(getUnclippedArea(scissor))).getIntersection(scissor.cut);
+        if (!layers.empty())
+            visible = visible.getIntersection(layers.back().area);
+        if (area.isEmpty() || visible.isEmpty() || (isOptional && getSize(visible) < minOptionalPixels))
+            return true;
+
+        auto& pass = passes[getCurrentPass()];
+        auto const isFirst = calls.size() == (layers.empty() ? 0 : layers.back().firstCall);
+        if (!isFirst && !isOptional && !scissor.parts && area.getWidth() * area.getHeight() > singleFillArea)
+            return false; // hideCovered() already does this for large ones, without a depth buffer
+        numOpaque++;
+        auto const add = [&](VZRectangle<int> const part) {
+            if (part.isEmpty())
+                return;
+            pass.opaqueAreas.push_back({ part + (layers.empty() ? VZPoint<int>() : layers.back().offset), colour, numOpaque, isOptional });
+            pass.numOptionalPixels += isOptional ? getSize(part) : 0.0f;
+        };
+        if (scissor.parts) {
+            for (auto const& part : *scissor.parts)
+                add(visible.getIntersection(part));
+        } else {
+            if (isFirst && layers.empty() && visible.contains(framebufferBounds)) {
+                pass.opaqueAreas.clear();
+                pass.background = colour;
+            }
+            addCover(visible, static_cast<int>(calls.size()) - (isOptional ? 1 : 0)); // which still has to draw the rest
+            add(visible);
+        }
+        pass.usesDepth = pass.usesDepth || (!isFirst && !isOptional);
+        return true;
+    }
 
     struct Style {
         VZPaint const& paint;
@@ -499,7 +541,7 @@ public:
         }
 
         if (!style.cover.isEmpty() && isUpright && !style.scissor.parts)
-            addCover(style.cover.transformedBy(transform).getIntersection(unclipped), style.scissor.cut);
+            addCover(getPixels(style.cover.transformedBy(transform).getIntersection(unclipped)).getIntersection(style.scissor.cut), static_cast<int>(calls.size()));
 
         auto const type = style.paint.type;
         auto const hasCoordinates = type == VZPaintType::Text || type == VZPaintType::GradientText || type == VZPaintType::Shadow; // of its own
@@ -556,13 +598,31 @@ protected:
         }
     };
 
+    struct OpaqueArea {
+        VZRectangle<int> pixels;
+        VZColour colour;
+        int order; // starts at 1
+        bool isOptional;
+    };
+
     // The layers in a pass share a texture, and are inside of layers from earlier passes. The first pass draws to the framebuffer
     struct Pass {
         std::vector<Batch> batches;
+        std::vector<OpaqueArea> opaqueAreas;
+        uint64_t opaqueAddress = 0;
+        int numOpaque = 0;
+        float numOptionalPixels = 0.0f;
+        bool usesDepth = false; // for the areas that have something behind them
+        std::optional<VZColour> background; // it starts with this colour everywhere
         int image = 0;
         int width = 0, height = 0;
         Rows rows; // of the layers in it
         int numUnusedFrames = 0;
+
+        bool isEmpty() const
+        {
+            return batches.empty() && opaqueAreas.empty();
+        }
     };
 
     // One draw call has the vertices of this many chunks, with space for 16 parts each. The last 16-bit index would be 0xFFFF, which Metal skips
@@ -606,21 +666,24 @@ protected:
     virtual void prepareToDraw(Batch const& batch) = 0;
     virtual void draw(Batch const& batch) = 0;
 
-    bool hasBatches() const
+    // Draws opaque areas, with two points for each. Only this writes to the depth buffer
+    virtual void drawOpaque(int firstPoint, int numAreas) = 0;
+
+    bool isEmpty() const
     {
-        return !calls.empty();
+        return calls.empty() && numOpaque == 0;
     }
 
     // Calls the function for every pass that isn't empty, except for the first one, and whether to clear its texture. Starts with the
     // tiles and the deepest layers, because the others use them
     void drawLayers(auto const& drawPass)
     {
-        if (!passes[tilePass].batches.empty())
+        if (!passes[tilePass].isEmpty())
             drawPass(passes[tilePass], std::exchange(clearTiles, false));
 
         for (auto i = passes.size() - 1; i > tilePass; i--) {
             auto& pass = passes[i];
-            if (pass.batches.empty())
+            if (pass.isEmpty())
                 continue;
 
             auto const width = framebufferBounds.getWidth(), height = pass.rows.getHeight();
@@ -674,9 +737,13 @@ protected:
     }
 
     // Makes the chunks of every batch. Those are also points: the call, the first part, the kind with the number of parts, and the first curve
-    void arrange()
+    void arrange(std::span<VZRectangle<int> const> const areas)
     {
         hideCovered();
+        for (auto& pass : passes)
+            if (!pass.opaqueAreas.empty())
+                arrangeOpaque(pass, areas);
+
         size_t maxChunks = 0;
         for (auto& pass : passes) {
             for (auto& batch : pass.batches) {
@@ -718,6 +785,14 @@ protected:
     void drawBatches(Pass const& pass, VZRectangle<int> const visibleArea)
     {
         VZRectangle<int> current;
+        if (pass.numOpaque > 0 && !visibleArea.isEmpty()) {
+            constexpr int maxAreas = chunksPerDraw * maxChunkSize;
+            // Adding the chunks can grow the buffer and move the points of the opaque areas
+            auto const firstPoint = getIndex(pass.opaqueAddress);
+            setScissor(current = visibleArea);
+            for (int i = 0; i < pass.numOpaque; i += maxAreas)
+                drawOpaque(firstPoint + i * 2, std::min(pass.numOpaque - i, maxAreas));
+        }
         for (auto const& batch : pass.batches) {
             auto const area = visibleArea.getIntersection(batch.cut);
             if (area.isEmpty() || batch.numChunks == 0)
@@ -746,7 +821,6 @@ protected:
     {
         // A larger texture for the tiles or an empty one, but not all the time if there are too many
         auto& tiles = passes[tilePass];
-        tiles.batches.clear();
         auto const now = std::chrono::steady_clock::now();
         framesUntilTilesReset = now - lastTilesReset > std::chrono::seconds(1) ? 0 : std::max(framesUntilTilesReset - 1, 0);
         if (std::exchange(areTilesFull, false) && framesUntilTilesReset == 0) {
@@ -768,15 +842,23 @@ protected:
 
             auto& pass = passes[i];
             // Keeps the textures of layers for a while, because not every frame has to draw them
-            if (!pass.batches.empty()) {
+            if (!pass.isEmpty()) {
                 pass.numUnusedFrames = 0;
             } else if (pass.width > 0 && ++pass.numUnusedFrames == 120) {
                 deleteImage(pass.image);
                 pass.width = pass.height = 0;
             }
-            pass.batches.clear();
             pass.rows = {};
         }
+        for (auto& pass : passes) {
+            pass.batches.clear();
+            pass.opaqueAreas.clear();
+            pass.numOpaque = 0;
+            pass.numOptionalPixels = 0.0f;
+            pass.usesDepth = false;
+            pass.background.reset();
+        }
+        numOpaque = 0;
         calls.clear();
         covers.clear();
         numLayers = 0;
@@ -845,6 +927,7 @@ private:
         size_t firstCall;
         size_t pass;
         int id;
+        int firstOpaque;
     };
 
     static int getIndex(uint64_t const address, int const capacity)
@@ -906,19 +989,26 @@ private:
         return { t.mat02 - x, t.mat12 - y, x * 2.0f, y * 2.0f };
     }
 
-    void addCover(VZRectangle<float> const& area, VZRectangle<int> const& cut)
+    // The pixels that have their middle in this area
+    VZRectangle<int> getPixels(VZRectangle<float> const& area) const
+    {
+        auto const w = getPixelWidth(), h = getPixelHeight();
+        return VZRectangle<float>(area.getX() / w, area.getY() / h, area.getWidth() / w, area.getHeight() / h).expanded(0.5f).getLargestIntegerWithin();
+    }
+
+    // Hides every call before this one
+    void addCover(VZRectangle<int> const& pixels, int const call)
     {
         constexpr size_t maxCovers = 16; // more than this isn't worth the time
         auto const w = getPixelWidth(), h = getPixelHeight();
-        auto const pixels = VZRectangle<float>(area.getX() / w, area.getY() / h, area.getWidth() / w, area.getHeight() / h).expanded(0.5f).getLargestIntegerWithin();
-        auto const visible = pixels.getIntersection(cut).toFloat();
+        auto const visible = pixels.toFloat();
         auto const cover = VZRectangle<float>(visible.getX() * w, visible.getY() * h, visible.getWidth() * w, visible.getHeight() * h);
         if (cover.getWidth() * cover.getHeight() < singleFillArea)
             return;
 
         if (covers.size() == maxCovers)
             covers.erase(std::ranges::min_element(covers, {}, [](Cover const& c) { return c.area.getWidth() * c.area.getHeight(); }));
-        covers.push_back({ cover, getCurrentLayer(), static_cast<int>(calls.size()) });
+        covers.push_back({ cover, getCurrentLayer(), call });
     }
 
     // Leaves out everything that is behind an opaque shape. Large rectangles only lose the part that you can't see
@@ -989,6 +1079,46 @@ private:
         return isCut;
     }
 
+    // Writes the points of the opaque areas. The optional ones have to cover enough pixels, otherwise a depth buffer costs more than it saves
+    void arrangeOpaque(Pass& pass, std::span<VZRectangle<int> const> const areas)
+    {
+        auto numPixels = 0.0f;
+        if (&pass != &passes.front())
+            numPixels = static_cast<float>(framebufferBounds.getWidth()) * static_cast<float>(pass.rows.getHeight());
+        else
+            for (auto const& area : areas)
+                numPixels += static_cast<float>(area.getWidth()) * static_cast<float>(area.getHeight());
+
+        // Most GPUs have to clear all of it, also for a small repaint
+        auto const size = &pass == &passes.front() ? framebufferBounds : VZRectangle<int>(framebufferBounds.getWidth(), pass.rows.getHeight());
+        pass.usesDepth = pass.usesDepth || pass.numOptionalPixels > std::max(numPixels * 0.125f, static_cast<float>(size.getWidth()) * static_cast<float>(size.getHeight()) * 0.03f);
+        if (areas.size() != 1 || areas.front() != framebufferBounds)
+            pass.background.reset();
+        // A full repaint already clears to the first colour. Skip it without moving the other rectangles
+        auto const opaque = std::span(pass.opaqueAreas).subspan(pass.background ? 1 : 0);
+        if (opaque.size() > static_cast<size_t>(maxPointCapacity / 2)) {
+            jassertfalse; // two points per area have to fit in one contiguous range
+            return;
+        }
+
+        auto* point = addPoints(opaque.size() * 2, pass.opaqueAddress);
+        auto const write = [&](OpaqueArea const& area) {
+            auto const pixels = area.pixels.toFloat();
+            *point++ = { pixels.getX(), pixels.getY(), pixels.getRight(), pixels.getBottom() };
+            *point++ = { static_cast<float>(area.colour.getARGB() & 0xFFFFFF), static_cast<float>(area.order), 0.0f, 0.0f };
+            pass.numOpaque++;
+        };
+        if (pass.usesDepth) {
+            // The ones in front first, so they hide the others
+            for (auto it = opaque.rbegin(); it != opaque.rend(); ++it)
+                write(*it);
+        } else {
+            for (auto const& area : opaque)
+                if (!area.isOptional)
+                    write(area);
+        }
+    }
+
     void addCall(Call const& call, Batch newBatch)
     {
         auto const index = newBatch.firstCall = static_cast<int>(calls.size());
@@ -1021,7 +1151,7 @@ private:
         auto const fringe = getPixelWidth();
 
         uniforms = {};
-        uniforms.type = static_cast<int>(paint.type);
+        auto type = paint.type;
         std::memcpy(uniforms.extent, paint.extent, sizeof(paint.extent));
         uniforms.strokeMultiplier = (std::max(style.lineWidth, fringe) + fringe) * 0.5f / fringe; // the slope of the antialiasing
         uniforms.lineLength = style.evenOdd ? 1.0f : style.lineLength;
@@ -1043,10 +1173,12 @@ private:
             uniforms.values0[2] = style.miterLimit;
             uniforms.values0[3] = static_cast<float>(style.lineStyle);
             if (paint.type >= VZPaintType::GradientText) {
-                uniforms.type = static_cast<int>(VZPaintType::Image);
+                type = VZPaintType::Image;
                 uniforms.colours[3] = VZColour(static_cast<uint32_t>(paint.type));
             }
         }
+
+        uniforms.type = static_cast<int>(type) | numOpaque << 8; // the opaque areas until now are behind this
 
         // Most calls have the same scissor as the one before
         if (scissor.transform != lastScissorTransform) {
@@ -1095,7 +1227,7 @@ private:
     std::vector<Cover> covers; // in the order of their calls
     std::vector<VZBounds> visibleParts, remainingParts; // of a rectangle
     std::vector<VZPathPoint> splitQuads;
-    int numLayers = 0; // in this frame
+    int numLayers = 0, numOpaque = 0; // in this frame
     VZTransform lastScissorTransform, toLastScissor;
 
     // The GPU can still be reading the points of earlier frames while we write new ones, so those can't end up in the same place. Nothing

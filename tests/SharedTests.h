@@ -423,6 +423,7 @@ void testHiddenShapes()
     // Two panels, the second one hides the middle of the left side of the first one. Their edges aren't exact numbers
     backend.createFramebuffer(1250, 750);
     context.beginFrame(g, 1.25f);
+    g.fillEllipse({ 300.0f, 100.0f, 20.0f, 20.0f }); // completely hidden, but now the panels aren't the first thing that gets drawn
     for (auto const& area : { VZRectangle<int>(219, 17, 351, 340), VZRectangle<int>(160, 116, 322, 179) }) {
         VZGraphics::ScopedSaveState const state(g);
         g.reduceClipRegion(area);
@@ -449,6 +450,74 @@ void testHiddenShapes()
         g.endTransparencyLayer();
     };
     expect(getNumDrawn([&] { drawLayer(true); }) > getNumDrawn([&] { drawLayer(false); }), "A shape behind a transparent layer wasn't drawn");
+}
+
+void testOpaqueAreas()
+{
+    // What is behind a lot of small shapes gets skipped, but it's not worth it for a few of them
+    auto const drawPanels = [](int const numPanels, VZColour const colour, VZTransform const& transform = {}) {
+        return drawFrame([&](VZGraphics& g) {
+            g.addTransform(transform);
+            g.setColour(red.withAlpha(0.5f));
+            g.fillEllipse({ 20.0f, 20.0f, 300.0f, 300.0f });
+            g.setColour(colour);
+            for (int i = 0; i < numPanels; i++)
+                g.fillRoundedRectangle({ static_cast<float>(i % 5) * 60.0f, static_cast<float>(i / 5) * 60.0f, 50.0f, 50.0f }, 5.0f);
+        });
+    };
+    auto const panels = drawPanels(25, blue);
+    auto const& areas = getBackend(panels).opaqueAreas;
+    expect(getBackend(panels).usesDepth && areas.size() == 25 && areas.front().getX() > 240 && areas.back().getRight() < 50, "The GPU doesn't skip what is behind small shapes, or doesn't start with the ones in front");
+    expect(getBackend(panels).uniforms.type >> 8 == 24, "A shape has the wrong depth");
+    for (auto const& other : { drawPanels(3, blue), drawPanels(25, blue.withAlpha(0.5f)), drawPanels(25, blue, VZTransform::rotation(0.1f)) })
+        expect(!getBackend(other).usesDepth && getBackend(other).opaqueAreas.empty(), "A depth buffer gets used if it isn't worth it, or not possible");
+
+    // Only on the inside of a clip region
+    auto const clipped = drawFrame([](VZGraphics& g) {
+        g.setColour(blue);
+        g.reduceClipRegion(VZRectangle<float>(10.0f, 10.0f, 300.0f, 280.0f), 40.0f);
+        g.fillRoundedRectangle({ 0.0f, 0.0f, 145.0f, 145.0f }, 1.0f);
+        g.fillRoundedRectangle({ 150.0f, 150.0f, 145.0f, 145.0f }, 1.0f);
+    });
+    auto const& inside = getBackend(clipped).opaqueAreas;
+    auto const isInside = [](VZPoint<int> const p) { return !VZRectangle<int>(10, 10, 40, 40).contains(p) || p.getDistanceFrom({ 50, 50 }) < 40; };
+    expect(inside.size() == 2 && isInside(inside.back().getTopLeft()) && isInside(inside.front().getTopLeft()), "The middle of a shape sticks out of a round clip region");
+
+    // The GPU doesn't have to draw a background if everything gets repainted
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto& backend = static_cast<TestBackend&>(renderer->getBackend());
+    backend.createFramebuffer(200, 200);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    auto const drawBackground = [&](VZRectangle<int> const area) {
+        context.beginFrame(g, 1.0f);
+        for (auto const colour : { red, blue }) {
+            g.setColour(colour);
+            g.fillAll();
+        }
+        renderer->beginFrame(200, 200, 1.0f, true, { area });
+        renderer->draw(g);
+        renderer->endFrame();
+    };
+    drawBackground({ 0, 0, 200, 200 });
+    expect(backend.background == blue && backend.opaqueAreas.empty(), "The background gets drawn, or it has the wrong colour");
+    drawBackground({ 0, 0, 50, 50 });
+    expect(!backend.background && backend.opaqueAreas.size() == 1, "The background is wrong if only a part of it is repainted");
+
+    // Wrap the point buffer, then grow it while adding the chunks, after the opaque rectangle is already in it
+    VZRectangle<int> const marker(10, 20, 30, 40);
+    for (int frame = 0; frame < 13; ++frame) {
+        context.beginFrame(g, 1.0f);
+        g.setColour(red);
+        g.fillRect(marker);
+        g.setColour(blue.withAlpha(0.5f));
+        for (int i = 0; i < (frame < 12 ? 2000 : 3000); ++i)
+            g.fillRect(VZRectangle<int>(i % 50 * 3, i / 50 * 3, 2, 2));
+        renderer->beginFrame(200, 200, 1.0f, true, { { 200, 200 } });
+        renderer->draw(g);
+        renderer->endFrame();
+    }
+    expect(backend.opaqueAreas == std::vector { marker }, "An opaque rectangle moved when the point buffer grew");
 }
 
 void testThinOutlines()
@@ -483,6 +552,7 @@ void runSharedTests()
     testPathCache();
     testGradients();
     testHiddenShapes();
+    testOpaqueAreas();
     testThinOutlines();
     testClipsToPaths();
 }

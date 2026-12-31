@@ -307,9 +307,8 @@ void testLayers()
         g.addTransform(AffineTransform::translation(31.0f, 11.0f));
         panel.draw(g);
     }, 1.25f);
-    auto const& filled = getBackend(moved).drawn.at(0);
-    auto const& t = getBackend(moved).uniforms.transform;
-    expect(std::min(filled.x, filled.z) * t[0] + t[2] <= 38.01f / 1.25f && std::max(filled.x, filled.z) * t[0] + t[2] >= 76.99f / 1.25f, "Filling a component in a recording leaves out a part of its edge");
+    auto const& filled = getBackend(moved).opaqueAreas;
+    expect(filled.size() == 1 && filled[0].getX() == 38 && filled[0].getRight() == 77, "Filling a component in a recording leaves out a part of its edge");
 }
 
 void testClips()
@@ -326,13 +325,13 @@ void testClips()
     areas.add(left);
     areas.add(right);
     auto const separate = drawClipped([&](VZGraphics& g) { g.reduceClipRegion(areas); });
-    expect(getBackend(separate).scissors == std::vector { left, right }, "Clipping to two rectangles doesn't draw in each of them");
+    expect(getBackend(separate).opaqueAreas == std::vector { left, right }, "Clipping to two rectangles doesn't draw in each of them");
     auto const nested = drawClipped([&](VZGraphics& g) {
         g.reduceClipRegion(areas);
         g.excludeClipRegion({ 0, 0, 100, 30 });
         g.excludeClipRegion({ 0, 40, 100, 5 });
     });
-    expect(getBackend(nested).scissors.size() == 4, "Rectangles inside of each other aren't combined");
+    expect(getBackend(nested).opaqueAreas.size() == 4, "Rectangles inside of each other aren't combined");
 
     // Just like in JUCE, only the pixels that are completely covered by an excluded rectangle are left out
     auto const rounded = drawFrame([](VZGraphics& g) {
@@ -341,7 +340,7 @@ void testClips()
         g.excludeClipRegion({ 34, 76, 71, 31 });
         g.fillAll();
     }, 1.5f);
-    auto const isDrawn = [&](int x, int y) { return std::ranges::count_if(getBackend(rounded).scissors, [&](auto const& area) { return area.contains(x, y); }) == 1; };
+    auto const isDrawn = [&](int x, int y) { return std::ranges::count_if(getBackend(rounded).opaqueAreas, [&](auto const& area) { return area.contains(x, y); }) == 1; };
     expect(isDrawn(31, 31) && !isDrawn(32, 32) && !isDrawn(137, 77) && isDrawn(138, 77) && isDrawn(157, 159) && !isDrawn(156, 159), "An excluded rectangle isn't rounded like in JUCE");
 
     // The edges don't change if only one of the rectangles gets drawn again

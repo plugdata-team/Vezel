@@ -907,6 +907,18 @@ void addRegressionBenchmarks(Benchmarks& b)
         return [](auto& g, int const frame) { fillBackground(g, getHue(frame)); };
     });
 
+    b.add("regression/depth-clear", Benchmarks::Full, "An opaque rectangle moves between frames that need a depth buffer", [] {
+        return [](auto& g, int const frame) {
+            fillBackground(g);
+            if (frame % 2 != 0) {
+                g.setColour(Colours::red.withAlpha(0.6f));
+                g.fillRect(Rectangle<int>(20, 20, 400, 200));
+            }
+            g.setColour(Colours::blue);
+            g.fillRect(Rectangle<int>(frame % 4 < 2 ? 40 : 240, 40, 100, 100));
+        };
+    });
+
     // Redrawing a part of the window
 
     b.add("regression/partial-repaint", Benchmarks::Essential, "One small area changes in front of a lot of shapes", [] {
@@ -2280,7 +2292,7 @@ void printWork(std::vector<Benchmark> const& benchmarks)
             renderer->draw(g);
             renderer->endFrame();
         }
-        int numParts = 0;
+        auto numParts = static_cast<int>(backend.opaqueAreas.size());
         for (auto const& chunk : backend.chunks)
             numParts += static_cast<int>(chunk.z) / 4;
         std::cout << std::left << std::setw(40) << benchmark.name << std::right << std::fixed << std::setw(13) << backend.numDraws << std::setw(13) << numParts << std::setw(13) << backend.numVertices

@@ -2202,9 +2202,12 @@ struct VZRenderer::Impl final {
         if (!isOnWholePixels(visible, {})) // otherwise the edges need antialiasing
             return false;
 
-        auto const finalPaint = getPaint(paint);
         // It already ends at the scissor, whose antialiasing would make the corners transparent
         VZScissor const cut { .cut = state().scissor.cut, .parts = state().scissor.parts };
+        if (paint.type == VZPaintType::Colour && backend->fillOpaque(visible, paint.innerColour, cut))
+            return true;
+
+        auto const finalPaint = getPaint(paint);
         drawRects({ { visible.getX(), visible.getY(), visible.getRight(), visible.getBottom() } }, { .paint = finalPaint, .scissor = cut, .blendMode = VZBlendMode::sourceOver, .opaque = true, .cover = visible }, {});
         return true;
     }
@@ -2269,6 +2272,7 @@ struct VZRenderer::Impl final {
             paint.extent[1] *= scaleY;
             paint.innerColour = state().paint.innerColour;
             drawRect(larger, paint);
+            hideBehind(area.reduced(0.5f / scaleX, 0.5f / scaleY), paint.innerColour);
             return;
         }
 
@@ -2306,6 +2310,13 @@ struct VZRenderer::Impl final {
         return std::max(distance, radius - (radius - distance) * 0.7071f);
     }
 
+    // For a shape that was just drawn, and that has this colour everywhere in this area. Then the GPU doesn't have to draw what is behind it
+    void hideBehind(VZRectangle<float> const& inside, VZColour const colour)
+    {
+        if (colour.isOpaque() && state().alpha == 1.0f && isUpright(state().transform))
+            backend->fillOpaque(inside.transformedBy(state().transform), colour, state().scissor, true);
+    }
+
     void drawShape(VZRectangle<float> const& area, float const radius, VZColour const fill, VZColour const outline, float const border = 1.0f)
     {
         auto paint = getPaintForRect(area, VZPaintType::RoundedRect, radius, border);
@@ -2332,6 +2343,7 @@ struct VZRenderer::Impl final {
 
         // An outline without a fill has nothing to draw in the middle
         drawRect(area.expanded(extra), paint, fill.isTransparent() ? inside : VZRectangle<float>());
+        hideBehind(inside, fill);
     }
 
     void drawRoundedRect(VZRectangle<float> const area, float const radius, VZColour const fill, VZColour const outline)

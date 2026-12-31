@@ -124,6 +124,7 @@ public:
         pathShader = createShader(shaderSource, "#define PATHS\n", error);
         singleShader = createShader(shaderSource, "#define SINGLE_CALL\n", error);
         solidShader = createShader(shaderSource, "#define SOLID_COLOUR\n", error);
+        opaqueShader = createShader(shaderSource, "#define OPAQUE_AREAS\n", error);
         blitProgram = createProgram(blitShaderSource, {}, { "position" }, error);
         if (!error.empty()) {
             writeToLog("Vezel: failed to compile OpenGL shaders: " + error);
@@ -156,7 +157,7 @@ public:
 
     ~GLBackend() override
     {
-        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, solidShader.program, blitProgram })
+        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, solidShader.program, opaqueShader.program, blitProgram })
             glDeleteProgram(program);
         for (auto const buffer : { indexBuffer, uniformBuffer.id, blitBuffer, pointBuffer })
             glDeleteBuffers(1, &buffer);
@@ -169,6 +170,7 @@ public:
         glDeleteQueries(1, &timerQuery);
         deleteFramebuffer(framebuffer);
         glDeleteFramebuffers(1, &layerFramebuffer);
+        glDeleteRenderbuffers(1, &depthBuffer);
     }
 
     bool isValid() const
@@ -282,10 +284,11 @@ public:
 
     void endFrame(std::span<VZRectangle<int> const> const areas) override
     {
-        if (hasBatches()) {
+        if (!isEmpty()) {
             glEnable(GL_SCISSOR_TEST);
             glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LEQUAL);
             glDisable(GL_STENCIL_TEST);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glActiveTexture(GL_TEXTURE0);
@@ -295,7 +298,7 @@ public:
             auto const numBlocks = (uniforms.size() + callsPerBlock - 1) / callsPerBlock;
             uniformBuffer.upload(GL_UNIFORM_BUFFER, uniforms.data(), uniforms.size() * sizeof(Uniforms), numBlocks * blockSize);
 
-            arrange();
+            arrange(areas);
             uploadPointTexture();
             glBindVertexArray(vertexArray);
 
@@ -308,6 +311,10 @@ public:
                 drawPass(pass, bounds, { &bounds, 1 });
                 glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
             });
+            if (auto const background = passes.front().background) {
+                clear(*background);
+                glEnable(GL_SCISSOR_TEST);
+            }
             drawPass(passes.front(), framebufferBounds, areas);
 
             glBlendEquation(GL_FUNC_ADD);
@@ -370,7 +377,7 @@ private:
 
     struct Shader {
         GLuint program = 0;
-        GLint view = -1, texture = -1, singleCall = -1, colour = -1, points = -1, firstChunk = -1;
+        GLint view = -1, texture = -1, singleCall = -1, colour = -1, points = -1, firstChunk = -1, firstArea = -1;
     };
 
     struct Buffer {
@@ -395,7 +402,8 @@ private:
         if (!program)
             return {};
 
-        glUniformBlockBinding(program, glGetUniformBlockIndex(program, "Calls"), 0);
+        if (auto const block = glGetUniformBlockIndex(program, "Calls"); block != GL_INVALID_INDEX)
+            glUniformBlockBinding(program, block, 0);
         return {
             .program = program,
             .view = glGetUniformLocation(program, "view"),
@@ -403,7 +411,8 @@ private:
             .singleCall = glGetUniformLocation(program, "singleCall"),
             .colour = glGetUniformLocation(program, "solidColour"),
             .points = glGetUniformLocation(program, "points"),
-            .firstChunk = glGetUniformLocation(program, "firstChunk")
+            .firstChunk = glGetUniformLocation(program, "firstChunk"),
+            .firstArea = glGetUniformLocation(program, "firstArea")
         };
     }
 
@@ -633,18 +642,50 @@ private:
     {
         auto const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
         glViewport(0, 0, bounds.getWidth(), bounds.getHeight());
-        for (auto const* shader : { &solidShader, &singleShader, &pathShader, &normalShader }) {
+        for (auto const* shader : { &opaqueShader, &solidShader, &singleShader, &pathShader, &normalShader }) {
             glUseProgram(shader->program);
             glUniform1i(shader->texture, 0);
             glUniform1i(shader->points, 1);
             glUniform4f(shader->view, width * getPixelWidth(), height * getPixelHeight(), 1.0f / width, 1.0f / height);
         }
 
+        if (pass.usesDepth)
+            startDepthTest(bounds.getWidth(), bounds.getHeight());
+
         bound = {};
         targetHeight = bounds.getHeight();
         for (auto const& area : areas)
             drawBatches(pass, area);
         targetHeight = framebufferBounds.getHeight();
+
+        // drawOpaque() also turns off depth writes without a depth buffer. The next clear needs them on
+        if (pass.numOpaque > 0)
+            glDepthMask(GL_TRUE);
+        if (pass.usesDepth) {
+            glDisable(GL_DEPTH_TEST);
+#if VEZEL_GLES
+            constexpr GLenum attachment = GL_DEPTH_ATTACHMENT;
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment); // so mobile GPUs don't have to save it
+#endif
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+        }
+    }
+
+    void startDepthTest(int const width, int const height)
+    {
+        if (!depthBuffer)
+            glGenRenderbuffers(1, &depthBuffer);
+        if (depthSize.x < width || depthSize.y < height) {
+            depthSize = { std::max(depthSize.x, width), std::max(depthSize.y, height) };
+            glBindRenderbuffer(GL_RENDERBUFFER, depthBuffer);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, depthSize.x, depthSize.y);
+            glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        }
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthBuffer);
+        glDisable(GL_SCISSOR_TEST);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_SCISSOR_TEST);
+        glEnable(GL_DEPTH_TEST);
     }
 
     void bindLayerFramebuffer(GLuint const texture)
@@ -689,6 +730,18 @@ private:
         }
     }
 
+    void drawOpaque(int const firstPoint, int const numAreas) override
+    {
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+        glUseProgram(opaqueShader.program);
+        glUniform1i(opaqueShader.firstArea, firstPoint);
+        glDrawElements(GL_TRIANGLES, numAreas * 6, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(getFirstIndex({ .chunkSize = maxChunkSize }) * sizeof(uint16_t)));
+        glDepthMask(GL_FALSE); // everything after this only gets tested
+        bound.blendMode.reset();
+        bound.program = 0;
+    }
+
     Shader const& getShader(Batch const& batch) const
     {
         return batch.solidColour ? solidShader : batch.singleCall >= 0 ? singleShader : batch.hasPaths ? pathShader : normalShader;
@@ -717,7 +770,7 @@ private:
 
     static constexpr int pointsPerRow = 2048; // every GPU supports textures that are this wide
 
-    Shader normalShader, pathShader, singleShader, solidShader;
+    Shader normalShader, pathShader, singleShader, solidShader, opaqueShader;
     Buffer uniformBuffer;
     GLuint vertexArray = 0, indexBuffer = 0;
     GLenum pointTarget = GL_TEXTURE_2D; // or GL_TEXTURE_BUFFER, then the texture reads from pointBuffer
@@ -730,6 +783,8 @@ private:
 
     Framebuffer framebuffer;
     GLuint layerFramebuffer = 0; // its texture is that of the layers that get drawn now
+    GLuint depthBuffer = 0;
+    VZPoint<int> depthSize; // can be larger than what we're drawing to
     int targetHeight = 0; // of what we're drawing to now
     float presentedCornerRadius = 0.0f;
     std::unordered_map<int, Texture> textures;
