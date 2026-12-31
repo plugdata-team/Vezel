@@ -1102,7 +1102,7 @@ private:
     bool canAdd = false;
 };
 
-// Keeps gradients that aren't just two colours from start to end in the rows of an image
+// Keeps gradients that aren't just two colours from start to end in the rows of a texture
 class VZColourRamps {
 public:
     explicit VZColourRamps(VZBackend& vzBackend)
@@ -1110,55 +1110,85 @@ public:
     {
     }
 
-    int getImage() const
+    void beginFrame()
     {
-        return image;
+        // Keep one texture, and any others that were used in the last frame
+        if (pages.size() > 1)
+            std::erase_if(pages, [this](Page const& page) {
+                if (page.image == pages.front().image || page.lastUse > previousFrame)
+                    return false;
+                backend.deleteImage(page.image);
+                return true;
+            });
+        previousFrame = numUses;
     }
 
-    // Returns the row, this replaces the one that wasn't used for the longest time
-    uint32_t getRow(VZGradient const& gradient)
+    struct Ramp {
+        int image;
+        uint32_t row;
+    };
+
+    Ramp getRamp(VZGradient const& gradient)
     {
-        if (image == 0) {
-            image = backend.reserveImage();
-            backend.createImage(image, VZPixelFormat::ARGB, size, size, 0, nullptr);
+        // Only get the stops once, even if there are a lot of rows to compare
+        colours.clear();
+        for (int i = 0, n = gradient.getNumColours(); i < n; i++)
+            colours.emplace_back(gradient.getColourPosition(i), gradient.getColour(i));
+
+        for (auto& page : pages) {
+            auto const row = std::ranges::find(page.rows, colours, &Row::colours);
+            if (row != page.rows.end())
+                return use(page, *row);
         }
 
-        auto const isEqual = [&gradient](Row const& row) {
-            if (static_cast<int>(row.colours.size()) != gradient.getNumColours())
-                return false;
-            for (int i = 0; i < gradient.getNumColours(); i++)
-                if (row.colours[i] != std::pair(gradient.getColourPosition(i), gradient.getColour(i)))
-                    return false;
-            return true;
-        };
-
-        auto row = std::ranges::find_if(rows, isEqual);
-        if (row == rows.end()) {
-            row = std::ranges::min_element(rows, {}, &Row::lastUse);
-            row->colours.clear();
-            for (int i = 0; i < gradient.getNumColours(); i++)
-                row->colours.emplace_back(gradient.getColourPosition(i), gradient.getColour(i));
-
-            decltype(VZColour().getPixelARGB()) pixels[size];
-            gradient.createLookupTable(pixels, size);
-            backend.updateImage(image, 0, static_cast<int>(row - rows.begin()), size, 1, sizeof(pixels), pixels);
+        // Draws wait until the end of the frame, so none of their rows can be overwritten yet
+        for (auto& page : pages) {
+            auto const row = std::ranges::min_element(page.rows, {}, &Row::lastUse);
+            if (row->lastUse <= previousFrame)
+                return upload(page, *row, gradient);
         }
-        row->lastUse = ++numUses;
-        return static_cast<uint32_t>(row - rows.begin());
+
+        auto& page = pages.emplace_back();
+        page.image = backend.reserveImage();
+        backend.createImage(page.image, VZPixelFormat::ARGB, size, size, 0, nullptr);
+        return upload(page, page.rows.front(), gradient);
     }
 
 private:
     static constexpr int size = 256; // also in the shaders
 
+    using Colours = std::vector<std::pair<double, VZColour>>;
     struct Row {
-        std::vector<std::pair<double, VZColour>> colours;
+        Colours colours;
         uint64_t lastUse = 0;
     };
 
+    struct Page {
+        int image = 0;
+        std::array<Row, size> rows;
+        uint64_t lastUse = 0;
+    };
+
+    Ramp use(Page& page, Row& row)
+    {
+        page.lastUse = row.lastUse = ++numUses;
+        return { page.image, static_cast<uint32_t>(&row - page.rows.data()) };
+    }
+
+    Ramp upload(Page& page, Row& row, VZGradient const& gradient)
+    {
+        row.colours.swap(colours);
+        auto const ramp = use(page, row);
+        decltype(VZColour().getPixelARGB()) pixels[size];
+        gradient.createLookupTable(pixels, size);
+        backend.updateImage(ramp.image, 0, static_cast<int>(ramp.row), size, 1, sizeof(pixels), pixels);
+        return ramp;
+    }
+
     VZBackend& backend;
-    int image = 0;
-    std::array<Row, size> rows;
-    uint64_t numUses = 0;
+    std::vector<Page> pages;
+    Colours colours;
+    uint64_t numUses = 0, previousFrame = 0;
 };
 
 // Keeps the masks of shadows in textures
@@ -1861,8 +1891,9 @@ struct VZRenderer::Impl final {
         if (gradient.getNumColours() > 2 || gradient.getColourPosition(0) > 0.0 || gradient.getColourPosition(lastColour) < 1.0) {
             paint.type = VZPaintType::ColourRamp;
             paint.innerColour = VZColours::white.withAlpha(opacity);
-            paint.ramp = colourRamps.getRow(gradient);
-            paint.image = colourRamps.getImage();
+            auto const ramp = colourRamps.getRamp(gradient);
+            paint.ramp = ramp.row;
+            paint.image = ramp.image;
         }
         state().paint = paint;
     }
@@ -2714,6 +2745,7 @@ void VZRenderer::beginFrame(float const width, float const height, float const p
     impl->tileSteps = impl->tileScale.x == pixelRatio && impl->tileScale.y == pixelRatio ? 256.0f : 16.0f;
     impl->frame++;
     impl->paths.beginFrame();
+    impl->colourRamps.beginFrame();
     impl->shadows.beginFrame();
     if (impl->glyphAtlas.clearIfFull() || impl->numTextGlyphs > Impl::maxTextGlyphs) {
         impl->texts.assign(impl->texts.size(), {});

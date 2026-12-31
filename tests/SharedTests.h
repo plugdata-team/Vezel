@@ -349,6 +349,34 @@ void testPathCache()
 
 void testGradients()
 {
+    auto const renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto const& backend = getBackend(renderer);
+    renderer->getBackend().createFramebuffer(600, 32);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    auto const draw = [&](int const count) {
+        context.beginFrame(g, 1.0f);
+        for (int i = 0; i < count; ++i) {
+            VZGradient gradient(VZColours::black, { 0.0f, 0.0f }, VZColours::white, { 0.0f, 32.0f }, false);
+            gradient.addColour(0.5, VZColour(0xff000000u + static_cast<uint32_t>(i)));
+            g.setGradientFill(gradient);
+            g.fillRect(VZRectangle<int>(i, 0, 1, 32));
+        }
+        renderer->beginFrame(600, 32, 1.0f, true, { { 600, 32 } });
+        renderer->draw(g);
+        renderer->endFrame();
+    };
+
+    draw(256);
+    expect(backend.created == 1 && backend.updated == 256, "The first 256 gradients don't fit in one texture");
+    draw(513);
+    expect(backend.created == 3 && backend.firstPixels.size() == 3, "Gradients overwrite earlier draws in the same frame");
+    draw(513);
+    expect(backend.updated == 513, "Unchanged gradients were uploaded again");
+    draw(1);
+    draw(1);
+    expect(backend.created - backend.deleted == 1, "Unused gradient textures weren't released");
+
 #if JUCE_MAJOR_VERSION != 8
     // How JUCE loads a radial gradient from an SVG image
     auto const radial = drawFrame([](VZGraphics& g) {

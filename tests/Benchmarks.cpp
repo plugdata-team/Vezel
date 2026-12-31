@@ -938,6 +938,18 @@ void addRegressionBenchmarks(Benchmarks& b)
 
     // Caches
 
+    b.add("regression/gradient-rows", Benchmarks::Full, "400 gradients that stay the same and need more than one texture", [] {
+        return [](auto& g, int) {
+            fillBackground(g);
+            forGrid(400, 70.0f, 45.0f, [&](int const i, Rectangle<float> const cell) {
+                ColourGradient gradient(getHue(i), cell.getTopLeft(), getHue(i + 1), cell.getBottomRight(), false);
+                gradient.addColour(0.5, getHue(i + 2));
+                g.setGradientFill(gradient);
+                g.fillRect(cell.reduced(2.0f));
+            });
+        };
+    });
+
     b.add("regression/moving-paths", Benchmarks::Essential, "Path cache: 1500 icons that only move and rotate", [] {
         return [icons = createIcons()](auto& g, int const frame) {
             fillBackground(g);
