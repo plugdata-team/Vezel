@@ -11,7 +11,9 @@
 // SINGLE_CALL   for drawing one call. The GPU can load its uniforms ahead of time, which is faster for big fills
 // SOLID_COLOUR  for filling with one opaque colour
 // OPAQUE_AREAS  for the rectangles from VZBackend::fillOpaque()
+// FLAT_CALLS    if the vertex shader has to pass on the uniforms, because it takes too long to read them for every pixel
 // POINT_BUFFER  if the points are in a buffer instead of a normal texture
+// VECTOR_CALLS  if the driver can't read single numbers from an array of structs
 // Metal compiles all of it at once, and has a function for each of the options
 // CUSTOM_FUNCTIONS and CUSTOM_CASES are where VZBackend::compileShaders() puts the source of every VZShader
 static constexpr auto shaderSource = R"(
@@ -89,6 +91,10 @@ struct Uniforms {
     Transform transform; // the extra values are where the layer is in its texture
 };
 
+#ifndef VECTOR_CALLS
+#define getCall(index) calls[index]
+#endif
+
 vec2 transformPoint(Transform t, vec2 p)
 {
     return vec2(p.x * t.mat00 + p.y * t.mat01 + t.mat02, p.x * t.mat10 + p.y * t.mat11 + t.mat12);
@@ -124,9 +130,28 @@ float getDepth(int order)
 
 #ifndef __METAL_VERSION__
 #ifndef OPAQUE_AREAS
+#ifdef VECTOR_CALLS
+layout(std140) uniform Calls {
+    vec4 calls[CALLS_PER_BLOCK * 10];
+};
+
+Transform getTransform(int i)
+{
+    vec4 a = calls[i], b = calls[i + 1];
+    return Transform(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+}
+
+Uniforms getCall(int index)
+{
+    int i = index * 10;
+    vec4 a = calls[i + 5], b = calls[i + 6];
+    return Uniforms(getTransform(i), getTransform(i + 2), floatBitsToInt(calls[i + 4]), a.xy, a.z, floatBitsToInt(a.w), b.xy, b.z, b.w, calls[i + 7], getTransform(i + 8));
+}
+#else
 layout(std140) uniform Calls {
     Uniforms calls[CALLS_PER_BLOCK];
 };
+#endif
 #endif
 
 // The size of the target in logical pixels, and 1 / its size in physical pixels
@@ -168,6 +193,10 @@ struct VertexOutput {
 noperspective out vec4 texCoords, localPos;
 flat out ivec2 cell;
 flat out int callIndex;
+#        ifdef FLAT_CALLS
+flat out ivec4 callColours;
+flat out vec4 callScissor, callSize, callValues;
+#        endif
 
 #        define OUT(name) name
 #        define FINISH return
@@ -213,7 +242,7 @@ vec2 getMiter(vec2 a, vec2 b)
 }
 
 // Moves the points before the line gets its width, so that stays the same
-#    define getLinePoint(i) transformPoint(calls[index].transform, getPoint(i).xy)
+#    define getLinePoint(i) transformPoint(getCall(index).transform, getPoint(i).xy)
 
 // The direction and speed of a curve, from its start, control and end points
 vec2 getSlope(vec4 p01, vec4 p23, float t)
@@ -238,6 +267,8 @@ vec2 getDirection(Transform t, vec2 d)
     return normalize(vec2(d.x * t.mat00 + d.y * t.mat01, d.x * t.mat10 + d.y * t.mat11));
 }
 
+)" // MSVC can't have more than 16380 characters in one string
+R"(
 // Has no vertices, only 64 numbers for every chunk of a shape: some parts that are behind each other in the points, with four corners each.
 // See VZBackend::arrange()
 #    ifdef __METAL_VERSION__
@@ -261,22 +292,28 @@ void main()
     vec2 pos = vec2(0.0f);
     vec4 coords = vec4(0.5f, 1.0f, 0.0f, 0.0f);
     OUT(callIndex) = index;
+#    ifdef FLAT_CALLS
+    callColours = getCall(index).colours;
+    callScissor = vec4(getCall(index).scissorExtent, getCall(index).scissorRadius, float(getCall(index).type & 0xFF));
+    callSize = vec4(getCall(index).extent, getCall(index).strokeMultiplier, getCall(index).lineLength);
+    callValues = getCall(index).values;
+#    endif
     OUT(cell) = ivec2(0);
 
     if (part >= int(chunk.z) / 4) {
         // This chunk has fewer parts than the others, so there's nothing to draw
     } else if (kind == WIDE_LINE) {
         // A part of a curve, see VZWideLineEncoder. Its corners are also those of the next part. The end of the chunk can be past the end of the curve
-        Transform t = calls[index].transform;
+        Transform t = getCall(index).transform;
         vec4 p01 = getPoint(first), p23 = getPoint(first + 1), neighbours = getPoint(first + 2), info = getPoint(first + 3);
         float current = min(info.y + float(int(gl_VertexID) % 64 / 2), info.z), u = current / info.z, s = 1.0f - u, side = id % 2 == 0 ? 1.0f : -1.0f;
         bool isStart = current == 0.0f;
         vec2 slope = getSlope(p01, p23, u), next = isStart ? neighbours.xy : neighbours.zw;
         vec2 d = getDirection(t, dot(slope, slope) == 0.0f ? p23.zw - p01.xy : slope), offset = getNormal(d);
-        float halfWidth = (calls[index].strokeMultiplier - 0.5f) * view.x * view.z;
+        float halfWidth = (getCall(index).strokeMultiplier - 0.5f) * view.x * view.z;
 
         // The length of the line, and the position across and along it with space for a round cap on both sides. All of it in line thicknesses
-        coords.yzw = vec3(info.w * calls[index].lineLength, -0.5f * side, (info.x + getCurveLength(p01, p23, u)) * calls[index].lineLength);
+        coords.yzw = vec3(info.w * getCall(index).lineLength, -0.5f * side, (info.x + getCurveLength(p01, p23, u)) * getCall(index).lineLength);
         pos = transformPoint(t, s * s * s * p01.xy + 3.0f * s * s * u * p01.zw + 3.0f * s * u * u * p23.xy + u * u * u * p23.zw);
         if (isStart || current == info.z) {
             if (dot(next, next) == 0.0f) {
@@ -291,11 +328,11 @@ void main()
         vec4 area = getPoint(first + part * 2), info = getPoint(first + part * 2 + 1);
         bool isRight = id % 2 == 0, isBottom = id > 1;
         if (kind == CELLS) {
-            Transform t = calls[index].transform;
+            Transform t = getCall(index).transform;
             vec2 size = getPixelSize(t, view);
             int flags = int(info.w);
             bool isSwapped = (flags & SWAPPED) != 0;
-            if (info.y == 0.0f && calls[index].lineLength != 0.0f && (int(info.z) & 1) == 0)
+            if (info.y == 0.0f && getCall(index).lineLength != 0.0f && (int(info.z) & 1) == 0)
                 area = vec4(0.0f); // a hole, with the even-odd rule
 
             bool isRotated = (t.mat01 != 0.0f || t.mat10 != 0.0f) && (t.mat00 != 0.0f || t.mat11 != 0.0f);
@@ -318,13 +355,13 @@ void main()
         } else {
             coords.xy = vec2(isRight ? info.z : info.x, isBottom ? info.w : info.y);
         }
-        pos = transformPoint(calls[index].transform, vec2(isRight ? area.z : area.x, isBottom ? area.w : area.y));
+        pos = transformPoint(getCall(index).transform, vec2(isRight ? area.z : area.x, isBottom ? area.w : area.y));
     } else {
         // A straight part of a line, or a part of a corner or a cap
         int current = first + part;
         vec4 point = getPoint(current);
-        int flags = int(point.w), style = int(calls[index].values.w);
-        float fringe = view.x * view.z, width = calls[index].strokeMultiplier * fringe; // from the middle to the outside of the fringe
+        int flags = int(point.w), style = int(getCall(index).values.w);
+        float fringe = view.x * view.z, width = getCall(index).strokeMultiplier * fringe; // from the middle to the outside of the fringe
         bool isRoundCap = (style & ROUND_CAP) != 0, isSeparate = (style & SEPARATE) != 0;
         float capLength = isRoundCap ? 0.0f : (style & SQUARE_CAP) != 0 ? width - fringe : -0.5f * fringe;
         float side = id % 2 == 0 ? width : -width;
@@ -383,7 +420,7 @@ void main()
                         offset = n * cos(angle) - getNormal(n) * sin(angle);
                     } else {
                         vec2 middle = (n + next) * 0.5f;
-                        float middleSize = dot(middle, middle), miterLimit = calls[index].values.z;
+                        float middleSize = dot(middle, middle), miterLimit = getCall(index).values.z;
                         offset = (style & MITERED) != 0 && middleSize * miterLimit * miterLimit >= 1.0f ? middle / middleSize : middle;
                     }
                 }
@@ -393,9 +430,9 @@ void main()
     }
 
     OUT(texCoords) = coords;
-    OUT(localPos) = vec4(transformPoint(calls[index].scissorTransform, pos), transformPoint(calls[index].paintTransform, pos));
-    pos += vec2(calls[index].transform.extra1, calls[index].transform.extra2);
-    OUT(gl_Position) = vec4(2.0f * pos.x / view.x - 1.0f, 1.0f - 2.0f * pos.y / view.y, getDepth(calls[index].type >> 8), 1.0f);
+    OUT(localPos) = vec4(transformPoint(getCall(index).scissorTransform, pos), transformPoint(getCall(index).paintTransform, pos));
+    pos += vec2(getCall(index).transform.extra1, getCall(index).transform.extra2);
+    OUT(gl_Position) = vec4(2.0f * pos.x / view.x - 1.0f, 1.0f - 2.0f * pos.y / view.y, getDepth(getCall(index).type >> 8), 1.0f);
     FINISH;
 }
 #endif // VERTEX_SHADER
@@ -482,11 +519,19 @@ flat in int callIndex;
 out vec4 outColour;
 float pathCoverage;
 
-#        ifdef SINGLE_CALL
-#            define uniforms calls[singleCall]
+#        ifdef FLAT_CALLS
+flat in ivec4 callColours;
+flat in vec4 callScissor, callSize, callValues;
+Uniforms uniforms; // without the transforms, those are rarely needed
+#            define uniformTransforms getCall(callIndex)
+#        elif defined(SINGLE_CALL)
+#            define uniforms getCall(singleCall)
 #        else
-#            define uniforms calls[callIndex]
+#            define uniforms getCall(callIndex)
 #        endif
+#    endif
+#    ifndef FLAT_CALLS
+#        define uniformTransforms uniforms
 #    endif
 
 // fringeCoord  x is the coverage from 0 to 1 and back to 0 across a line, y the coverage at its ends. Text and shadows use it as texture coordinates
@@ -602,8 +647,8 @@ float getValue(int index)
     if (index < 4)
         return uniforms.values[index];
     if (index < 6)
-        return index == 4 ? uniforms.scissorTransform.extra1 : uniforms.scissorTransform.extra2;
-    return index == 6 ? uniforms.paintTransform.extra1 : uniforms.paintTransform.extra2;
+        return index == 4 ? uniformTransforms.scissorTransform.extra1 : uniformTransforms.scissorTransform.extra2;
+    return index == 6 ? uniformTransforms.paintTransform.extra1 : uniformTransforms.paintTransform.extra2;
 }
 
 // From the middle of the area. In a path, this is the position where the path is drawn
@@ -621,7 +666,7 @@ vec2 getExtent()
 // How much the transform enlarges it, without the scale of the display
 float getScale()
 {
-    return 1.0f / length(vec2(uniforms.paintTransform.mat00, uniforms.paintTransform.mat10));
+    return 1.0f / length(vec2(uniformTransforms.paintTransform.mat00, uniformTransforms.paintTransform.mat10));
 }
 
 // Across the line from -0.5 to 0.5, and along it from the start. Both in line thicknesses, it sticks out by 0.5 at both ends
@@ -782,7 +827,7 @@ float getOverlapCoverage(float area, vec2 pixel, vec2 scale)
 // The centre of the pixel in the coordinates of the path. The calculation is the same for every cell, so a pixel is always in exactly one band
 vec2 getCentre()
 {
-    Transform t = uniforms.transform;
+    Transform t = uniformTransforms.transform;
     vec2 d = gl_FragCoord.xy;
 #    ifndef __METAL_VERSION__
     d.y = 1.0f / view.w - d.y; // OpenGL draws upside down
@@ -897,6 +942,16 @@ fragment vec4 singleFragmentShader(VertexOutput in [[stage_in]], constant vec4& 
 #    else
 void main()
 {
+#        ifdef FLAT_CALLS
+    uniforms.colours = callColours;
+    uniforms.scissorExtent = callScissor.xy;
+    uniforms.scissorRadius = callScissor.z;
+    uniforms.type = int(callScissor.w);
+    uniforms.extent = callSize.xy;
+    uniforms.strokeMultiplier = callSize.z;
+    uniforms.lineLength = callSize.w;
+    uniforms.values = callValues;
+#        endif
 #        ifdef PATHS
     outColour = shade(true);
 #        else

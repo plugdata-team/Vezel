@@ -398,7 +398,7 @@ private:
 
     Shader createShader(std::string const& source, std::string const& option, std::string& error) const
     {
-        auto const program = createProgram(source.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + (pointTarget != GL_TEXTURE_2D ? "#define POINT_BUFFER\n" : "") + option, {}, error);
+        auto const program = createProgram(source.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + (pointTarget != GL_TEXTURE_2D ? "#define POINT_BUFFER\n" : "") + getDriverOptions() + option, {}, error);
         if (!program)
             return {};
 
@@ -414,6 +414,19 @@ private:
             .firstChunk = glGetUniformLocation(program, "firstChunk"),
             .firstArea = glGetUniformLocation(program, "firstArea")
         };
+    }
+
+    static char const* getDriverOptions()
+    {
+        if (std::string_view(reinterpret_cast<char const*>(glGetString(GL_VENDOR))).starts_with("Intel")) {
+#ifdef __APPLE__
+            // For every number in an array of structs, the driver of the Iris 6100 returns the first one of its vec4
+            return "#extension GL_ARB_shader_bit_encoding : require\n#define VECTOR_CALLS\n#define FLAT_CALLS\n";
+#else
+            return "#define FLAT_CALLS\n"; // two to four times as fast on the HD 4400
+#endif
+        }
+        return "";
     }
 
     static GLuint createProgram(char const* source, std::string const& defines, std::initializer_list<char const*> attributes, std::string& error)
