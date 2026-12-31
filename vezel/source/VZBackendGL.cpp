@@ -112,7 +112,7 @@ public:
         glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxBlockSize);
         callsPerBlock = std::min(maxBlockSize, 65536) / static_cast<int>(sizeof(Uniforms)) & ~15;
 
-        std::string shaderSource, error;
+        std::string error;
         bool const compiled = compileShaders(false, [&](std::string const& source) {
             glDeleteProgram(normalShader.program);
             normalShader = createShader(shaderSource = source, "", error = {});
@@ -157,7 +157,7 @@ public:
 
     ~GLBackend() override
     {
-        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, solidShader.program, opaqueShader.program, blitProgram })
+        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, simpleShaders[0].program, simpleShaders[1].program, simpleShaders[2].program, solidShader.program, opaqueShader.program, blitProgram })
             glDeleteProgram(program);
         for (auto const buffer : { indexBuffer, uniformBuffer.id, blitBuffer, pointBuffer })
             glDeleteBuffers(1, &buffer);
@@ -299,6 +299,8 @@ public:
             uniformBuffer.upload(GL_UNIFORM_BUFFER, uniforms.data(), uniforms.size() * sizeof(Uniforms), numBlocks * blockSize);
 
             arrange(areas);
+            if (std::exchange(hasDrawn, true))
+                createSimpleShader();
             uploadPointTexture();
             glBindVertexArray(vertexArray);
 
@@ -655,7 +657,10 @@ private:
     {
         auto const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
         glViewport(0, 0, bounds.getWidth(), bounds.getHeight());
-        for (auto const* shader : { &opaqueShader, &solidShader, &singleShader, &pathShader, &normalShader }) {
+        for (auto const* shader : { &opaqueShader, &solidShader, &singleShader, &pathShader, &simpleShaders[0], &simpleShaders[1], &simpleShaders[2], &normalShader }) {
+            if (!shader->program)
+                continue;
+
             glUseProgram(shader->program);
             glUniform1i(shader->texture, 0);
             glUniform1i(shader->points, 1);
@@ -755,8 +760,46 @@ private:
         bound.program = 0;
     }
 
+    // The index of the simple shader that can draw this, or -1
+    static int getSimpleShader(Batch const& batch)
+    {
+        if (!batch.isSimple || batch.solidColour)
+            return -1;
+        return batch.singleCall >= 0 ? 2 : batch.hasPaths ? 1 : 0;
+    }
+
+    // The other shaders can draw everything too, so a window doesn't have to wait for these before it opens. This makes at most one in every frame
+    void createSimpleShader()
+    {
+        static constexpr char const* options[] = { "#define SIMPLE\n", "#define SIMPLE\n#define PATHS\n", "#define SIMPLE\n#define SINGLE_CALL\n" };
+        for (auto const& pass : passes) {
+            for (auto const& batch : pass.batches) {
+                if (auto const index = getSimpleShader(batch); index >= 0 && !simpleShaders[index].program) {
+                    simpleShaders[index] = createShaderLater(options[index]);
+                    return;
+                }
+            }
+        }
+    }
+
+    Shader createShaderLater(char const* const option)
+    {
+        if (shaderSource.empty())
+            return {};
+
+        std::string error;
+        auto const shader = createShader(shaderSource, option, error);
+        if (!error.empty()) {
+            writeToLog("Vezel: failed to compile an OpenGL shader: " + error);
+            shaderSource = {}; // so it doesn't try again in every frame
+        }
+        return shader;
+    }
+
     Shader const& getShader(Batch const& batch) const
     {
+        if (auto const index = getSimpleShader(batch); index >= 0 && simpleShaders[index].program)
+            return simpleShaders[index];
         return batch.solidColour ? solidShader : batch.singleCall >= 0 ? singleShader : batch.hasPaths ? pathShader : normalShader;
     }
 
@@ -764,7 +807,7 @@ private:
     {
         auto const& shader = getShader(batch);
         if (auto const& colour = batch.solidColour)
-            glUniform4f(shader.colour, colour->getFloatRed(), colour->getFloatGreen(), colour->getFloatBlue(), 1.0f);
+            glUniform4fv(shader.colour, 1, getPremultiplied(*colour).data());
         else if (batch.singleCall >= 0)
             glUniform1i(shader.singleCall, batch.singleCall);
 
@@ -784,6 +827,9 @@ private:
     static constexpr int pointsPerRow = 2048; // every GPU supports textures that are this wide
 
     Shader normalShader, pathShader, singleShader, solidShader, opaqueShader;
+    Shader simpleShaders[3]; // faster versions of the first three, that can only draw colours, layers and tiles
+    std::string shaderSource;
+    bool hasDrawn = false;
     Buffer uniformBuffer;
     GLuint vertexArray = 0, indexBuffer = 0;
     GLenum pointTarget = GL_TEXTURE_2D; // or GL_TEXTURE_BUFFER, then the texture reads from pointBuffer

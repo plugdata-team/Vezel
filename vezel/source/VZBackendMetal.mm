@@ -65,13 +65,23 @@ public:
         if (!compiled)
             return;
 
-        vertexFunction = Function([library newFunctionWithName:@"vertexShader"]);
-        fragmentFunction = Function([library newFunctionWithName:@"fragmentShader"]);
-        pathFragmentFunction = Function([library newFunctionWithName:@"pathFragmentShader"]);
-        singleFragmentFunction = Function([library newFunctionWithName:@"singleFragmentShader"]);
-        solidFragmentFunction = Function([library newFunctionWithName:@"solidFragmentShader"]);
-        opaqueVertexFunction = Function([library newFunctionWithName:@"opaqueVertexShader"]);
-        opaqueFragmentFunction = Function([library newFunctionWithName:@"opaqueFragmentShader"]);
+        auto const getFunction = [&](NSString* const name, bool const isSimple = false) {
+            auto* const constants = [[MTLFunctionConstantValues new] autorelease];
+            [constants setConstantValue:&isSimple type:MTLDataTypeBool atIndex:0];
+            return Function([library newFunctionWithName:name constantValues:constants error:nil]);
+        };
+        vertexFunction = getFunction(@"vertexShader");
+        fragmentFunction = getFunction(@"fragmentShader");
+        pathFragmentFunction = getFunction(@"pathFragmentShader");
+        singleFragmentFunction = getFunction(@"singleFragmentShader");
+        simpleFragmentFunction = getFunction(@"fragmentShader", true);
+        simplePathFragmentFunction = getFunction(@"pathFragmentShader", true);
+        simpleSingleFragmentFunction = getFunction(@"singleFragmentShader", true);
+        solidFragmentFunction = getFunction(@"solidFragmentShader");
+        opaqueVertexFunction = getFunction(@"opaqueVertexShader");
+        opaqueFragmentFunction = getFunction(@"opaqueFragmentShader");
+        if (@available(macOS 10.15, iOS 13.0, *))
+            isAppleGPU = [device supportsFamily:MTLGPUFamilyApple1];
         testDepth = createDepthState(false);
         writeDepth = createDepthState(true);
         auto const indices = getIndices();
@@ -256,7 +266,7 @@ private:
     using Pipeline = Owned<id<MTLRenderPipelineState>>;
 
     struct Pipelines {
-        Pipeline normal, path, single, solid, opaque;
+        Pipeline normal, path, single, simple, simplePath, simpleSingle, solid, opaque;
     };
 
     // An array that the GPU can read. Not write-combined: that's a lot slower for all the small writes that make up a frame
@@ -439,7 +449,7 @@ private:
             descriptor.usage = MTLTextureUsageRenderTarget;
             descriptor.storageMode = MTLStorageModePrivate;
             if (@available(macOS 11.0, *))
-                if (!TARGET_OS_SIMULATOR && [device supportsFamily:MTLGPUFamilyApple1])
+                if (!TARGET_OS_SIMULATOR && isAppleGPU)
                     descriptor.storageMode = MTLStorageModeMemoryless; // these GPUs only need it while they draw
             depthTexture = Owned<id<MTLTexture>>([device newTextureWithDescriptor:descriptor]);
         }
@@ -481,6 +491,15 @@ private:
 
         descriptor.fragmentFunction = singleFragmentFunction;
         result.single = createPipeline(descriptor);
+
+        descriptor.fragmentFunction = simpleFragmentFunction;
+        result.simple = createPipeline(descriptor);
+
+        descriptor.fragmentFunction = simplePathFragmentFunction;
+        result.simplePath = createPipeline(descriptor);
+
+        descriptor.fragmentFunction = simpleSingleFragmentFunction;
+        result.simpleSingle = createPipeline(descriptor);
 
         descriptor.fragmentFunction = solidFragmentFunction;
         result.solid = createPipeline(descriptor);
@@ -576,14 +595,16 @@ private:
     void draw(Batch const& batch) override
     {
         if (auto const& c = batch.solidColour) {
-            float const colour[] = { c->getFloatRed(), c->getFloatGreen(), c->getFloatBlue(), 1.0f };
+            auto const colour = getPremultiplied(*c);
             [encoder setRenderPipelineState:activePipelines->solid];
-            [encoder setFragmentBytes:colour length:sizeof(colour) atIndex:SingleCall];
+            [encoder setFragmentBytes:colour.data() length:sizeof(colour) atIndex:SingleCall];
         } else if (batch.singleCall >= 0) {
-            [encoder setRenderPipelineState:activePipelines->single];
+            [encoder setRenderPipelineState:batch.isSimple ? activePipelines->simpleSingle : activePipelines->single];
             [encoder setFragmentBytes:frame->uniforms.data + batch.singleCall length:sizeof(Uniforms) atIndex:SingleCall];
         } else {
-            [encoder setRenderPipelineState:batch.hasPaths ? activePipelines->path : activePipelines->normal];
+            auto const& p = *activePipelines;
+            // Intel draws lines faster with the normal one, so there the simple one is only for layers and tiles
+            [encoder setRenderPipelineState:batch.hasPaths ? (batch.isSimple ? p.simplePath : p.path) : batch.isSimple && (batch.image != 0 || isAppleGPU) ? p.simple : p.normal];
         }
         for (int i = 0; i < batch.numChunks; i += chunksPerDraw) {
             auto const firstChunk = batch.firstChunk + i, numIndices = std::min(batch.numChunks - i, chunksPerDraw) * batch.chunkSize * 6;
@@ -595,7 +616,7 @@ private:
     CAMetalLayer* const layer;
     Owned<id<MTLDevice>> const device;
     Owned<id<MTLCommandQueue>> const commandQueue;
-    Function vertexFunction, fragmentFunction, pathFragmentFunction, singleFragmentFunction, solidFragmentFunction, opaqueVertexFunction, opaqueFragmentFunction;
+    Function vertexFunction, fragmentFunction, pathFragmentFunction, singleFragmentFunction, simpleFragmentFunction, simplePathFragmentFunction, simpleSingleFragmentFunction, solidFragmentFunction, opaqueVertexFunction, opaqueFragmentFunction;
     Owned<id<MTLBuffer>> pointBuffer, indexBuffer;
     Pipelines pipelines[2][static_cast<size_t>(VZBlendMode::maximum) + 1]; // without and with a depth buffer
     static constexpr auto depthFormat = MTLPixelFormatDepth32Float;
@@ -620,6 +641,7 @@ private:
     bool measureNextFrame = false;
     id<MTLRenderCommandEncoder> encoder = nil;
     Pipelines const* activePipelines = nullptr;
+    bool isAppleGPU = false;
     bool usesDepth = false;
     int boundImage = -1;
 };

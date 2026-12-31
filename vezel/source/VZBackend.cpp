@@ -534,10 +534,12 @@ public:
         VZBounds const bounds { area.getX(), area.getY(), area.getRight(), area.getBottom() };
 
         newBatch.isWideLine = geometry.kind == VZGeometry::Kind::WideLine;
+        newBatch.isSimple = (style.paint.type == VZPaintType::Colour || style.paint.type == VZPaintType::Layer) && !style.parameters;
         updateScissor(style.scissor);
         auto const [uniforms, uniformIndex] = addUniforms(newBatch);
         writeUniforms(uniforms, style, transform);
-        if (unclippedArea.contains(area) || unclippedArea.contains(getPixelCentres(area)))
+        auto const isUnclipped = unclippedArea.contains(area) || unclippedArea.contains(getPixelCentres(area));
+        if (isUnclipped)
             uniforms.scissorRadius = -1.0f; // the shader can skip it
 
         auto const isLarge = [&](float const size) { return size * std::abs(transform.getDeterminant()) > singleFillArea; };
@@ -560,9 +562,9 @@ public:
             if (style.opaque) {
                 newBatch.blendMode = VZBlendMode::source;
                 newBatch.cut = newBatch.cut.getIntersection((style.scissor.getBounds() / getPixelWidth()).toNearestInt() + newBatch.partsOffset); // because that ignores the clip region
-                if (style.paint.type == VZPaintType::Colour)
-                    newBatch.solidColour = style.paint.innerColour;
             }
+            if (style.paint.type == VZPaintType::Colour && !style.parameters && (style.opaque || isUnclipped))
+                newBatch.solidColour = style.paint.innerColour;
         }
 
         if (!style.cover.isEmpty() && isUpright && !style.scissor.parts)
@@ -593,11 +595,18 @@ protected:
     };
     static_assert(sizeof(Uniforms) == 160);
 
+    static std::array<float, 4> getPremultiplied(VZColour const c)
+    {
+        auto const alpha = c.getFloatAlpha();
+        return { c.getFloatRed() * alpha, c.getFloatGreen() * alpha, c.getFloatBlue() * alpha, alpha };
+    }
+
     // One or more calls that can be drawn at once
     struct Batch {
         int singleCall = -1; // set if this is a single big fill
         bool hasPaths = false; // if it draws cells
         bool isWideLine = false;
+        bool isSimple = false; // if it only has colours, layers and tiles
         std::optional<VZColour> solidColour; // set if that is the colour of every pixel
         int image = 0;
         VZBlendMode blendMode = VZBlendMode::sourceOver;
@@ -1206,6 +1215,7 @@ private:
 
         if (newBatch.image != 0)
             batch->image = newBatch.image;
+        batch->isSimple = batch->isSimple && newBatch.isSimple;
         batch->hasPaths = batch->hasPaths || call.geometry.kind == VZGeometry::Kind::Cells;
         batch->lastCall = index;
         batch->numCalls++;

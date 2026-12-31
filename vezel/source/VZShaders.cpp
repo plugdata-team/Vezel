@@ -9,7 +9,8 @@
 // have another name there. OpenGL compiles it once per stage, with VERTEX_SHADER or FRAGMENT_SHADER defined, and these options:
 // PATHS         if there are cells of paths, other shapes are faster without this
 // SINGLE_CALL   for drawing one call. The GPU can load its uniforms ahead of time, which is faster for big fills
-// SOLID_COLOUR  for filling with one opaque colour
+// SIMPLE        for colours, layers and tiles. Some GPUs run most of the shader for every pixel, also if the paint doesn't need it
+// SOLID_COLOUR  for filling with one colour
 // OPAQUE_AREAS  for the rectangles from VZBackend::fillOpaque()
 // FLAT_CALLS    if the vertex shader has to pass on the uniforms, because it takes too long to read them for every pixel
 // POINT_BUFFER  if the points are in a buffer instead of a normal texture
@@ -107,6 +108,14 @@ vec2 getPixelSize(Transform t, vec4 view)
     vec2 size = view.xy * view.zw;
     return vec2(length(vec2(t.mat11, t.mat01) * size), length(vec2(t.mat10, t.mat00) * size)) / abs(t.mat00 * t.mat11 - t.mat01 * t.mat10);
 }
+
+#ifdef __METAL_VERSION__
+constant bool isSimple [[function_constant(0)]];
+#elif defined(SIMPLE)
+const bool isSimple = true;
+#else
+const bool isSimple = false;
+#endif
 
 // From a VZColour, with premultiplied alpha
 vec4 convertColour(int argb)
@@ -439,7 +448,7 @@ void main()
 #endif // VERTEX_SHADER
 )" // MSVC can't have more than 16380 characters in one string
 R"(
-// Fills with one opaque colour
+// Fills with one colour, that already has its alpha in it
 #ifdef __METAL_VERSION__
 fragment vec4 solidFragmentShader(constant vec4& solidColour [[buffer(3)]])
 {
@@ -713,6 +722,15 @@ float getConicalPosition()
     return radius + t.y * growth >= 0.0f ? clamp(t.y, 0.0f, 1.0f) : -1.0f;
 }
 
+vec4 getLayerColour()
+{
+    ivec2 pos = ivec2(paintPos);
+#    ifndef __METAL_VERSION__
+    pos.y = textureSize(tex, 0).y - 1 - pos.y; // OpenGL draws upside down
+#    endif
+    return texelFetch(tex, pos, 0) * getColour(0) * strokeMask(); // white with an opacity, or the colour of a tile
+}
+
 // These are apart from the others, because more cases in one switch make everything slower
 vec4 getRareColour(int type, vec4 innerColour)
 {
@@ -729,13 +747,8 @@ vec4 getRareColour(int type, vec4 innerColour)
     }
     case PIXEL_IMAGE:
         return texelFetch(tex, ivec2(clamp(paintPos, vec2(0.0f), extent - 1.0f)), 0) * innerColour.a * strokeMask();
-    case LAYER: {
-        ivec2 pos = ivec2(paintPos);
-#    ifndef __METAL_VERSION__
-        pos.y = textureSize(tex, 0).y - 1 - pos.y; // OpenGL draws upside down
-#    endif
-        return texelFetch(tex, pos, 0) * innerColour * strokeMask(); // white with an opacity, or the colour of a tile
-    }
+    case LAYER:
+        return getLayerColour();
     case SHADOW:
         return innerColour * textureLod(tex, fringeCoord, 0.0f).r;
     }
@@ -939,7 +952,11 @@ float getScissorCoverage()
 vec4 shade(bool hasPaths)
 {
     pathCoverage = hasPaths && cellFlags != 0 ? getPathCoverage() : 1.0f;
-    vec4 colour = hasPaths && (uniforms.type & 0xFF) == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
+    vec4 colour;
+    if (isSimple)
+        colour = (uniforms.type & 0xFF) == COLOUR ? getColour(0) * strokeMask() : getLayerColour();
+    else
+        colour = hasPaths && (uniforms.type & 0xFF) == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
     return colour * getScissorCoverage();
 }
 
