@@ -86,8 +86,10 @@ void VZGraphics::addBounds(VZRectangle<float> const& area, VZRectangle<float> co
 {
     if (!layers.empty())
         addToLayers(area, bounds);
-    if (canMove)
+    if (canMove) {
         add(DrawCall::Bounds, bounds); // we don't know yet which part will be visible
+        drawnBounds = drawnBounds.getUnion(bounds.transformedBy(state().transform));
+    }
 }
 
 void VZGraphics::addToLayers(VZRectangle<float> const& area, VZRectangle<float> const& bounds)

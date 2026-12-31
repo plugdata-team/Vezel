@@ -142,6 +142,16 @@ enum {
 };
 }
 
+inline bool hasUprightScale(VZTransform const& t)
+{
+    return t.mat01 == 0.0f && t.mat10 == 0.0f && t.mat00 > 0.0f && t.mat11 > 0.0f;
+}
+
+// The same as transformedBy(), but faster if it isn't rotated or mirrored
+forcedinline VZRectangle<float> transformBounds(VZRectangle<float> const& area, VZTransform const& t)
+{
+    return hasUprightScale(t) ? VZRectangle<float>(area.getX() * t.mat00 + t.mat02, area.getY() * t.mat11 + t.mat12, area.getWidth() * t.mat00, area.getHeight() * t.mat11) : area.transformedBy(t);
+}
 
 struct VZScissor {
     static constexpr float unlimited = 1.0e6f;
@@ -158,7 +168,7 @@ struct VZScissor {
 
     VZRectangle<float> getBounds() const
     {
-        return VZRectangle<float>().expanded(extent[0], extent[1]).transformedBy(transform);
+        return transformBounds(VZRectangle<float>().expanded(extent[0], extent[1]), transform);
     }
 };
 
@@ -427,7 +437,8 @@ public:
 
         auto* const target = addPoints(first.size() + second.size(), geometry.address);
         std::ranges::copy(first, target);
-        std::ranges::copy(second, target + first.size());
+        if (!second.empty())
+            std::ranges::copy(second, target + first.size());
     }
 
     // Returns false if it isn't there anymore. Otherwise it stays there for at least this frame
@@ -458,7 +469,8 @@ public:
             return true;
 
         auto const getSize = [](VZRectangle<int> const& r) { return static_cast<float>(r.getWidth()) * static_cast<float>(r.getHeight()); };
-        auto visible = getPixels(area.getIntersection(getUnclippedArea(scissor))).getIntersection(scissor.cut);
+        updateScissor(scissor);
+        auto visible = getPixels(area.getIntersection(unclippedArea)).getIntersection(scissor.cut);
         if (!layers.empty())
             visible = visible.getIntersection(layers.back().area);
         if (area.isEmpty() || visible.isEmpty() || (isOptional && getSize(visible) < minOptionalPixels))
@@ -515,18 +527,17 @@ public:
             newBatch.cut = newBatch.cut.getIntersection(layers.back().area) + newBatch.partsOffset;
         }
         auto const& b = geometry.bounds;
-        auto const isUpright = transform.mat01 == 0.0f && transform.mat10 == 0.0f && transform.mat00 > 0.0f && transform.mat11 > 0.0f;
-        auto area = VZRectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2);
-        area = isUpright ? VZRectangle<float>(area.getX() * transform.mat00 + transform.mat02, area.getY() * transform.mat11 + transform.mat12, area.getWidth() * transform.mat00, area.getHeight() * transform.mat11) : area.transformedBy(transform);
+        auto const isUpright = hasUprightScale(transform);
+        auto area = transformBounds(VZRectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2), transform);
         if (geometry.kind == VZGeometry::Kind::Line || geometry.kind == VZGeometry::Kind::WideLine)
             area = area.expanded(style.lineWidth * 0.5f * std::max(1.5f, style.miterLimit) + getPixelWidth());
         VZBounds const bounds { area.getX(), area.getY(), area.getRight(), area.getBottom() };
 
         newBatch.isWideLine = geometry.kind == VZGeometry::Kind::WideLine;
+        updateScissor(style.scissor);
         auto const [uniforms, uniformIndex] = addUniforms(newBatch);
         writeUniforms(uniforms, style, transform);
-        auto const unclipped = getUnclippedArea(style.scissor);
-        if (unclipped.contains(area) || unclipped.contains(getPixelCentres(area)))
+        if (unclippedArea.contains(area) || unclippedArea.contains(getPixelCentres(area)))
             uniforms.scissorRadius = -1.0f; // the shader can skip it
 
         auto const isLarge = [&](float const size) { return size * std::abs(transform.getDeterminant()) > singleFillArea; };
@@ -555,7 +566,7 @@ public:
         }
 
         if (!style.cover.isEmpty() && isUpright && !style.scissor.parts)
-            addCover(getPixels(style.cover.transformedBy(transform).getIntersection(unclipped)).getIntersection(style.scissor.cut), static_cast<int>(calls.size()));
+            addCover(getPixels(style.cover.transformedBy(transform).getIntersection(unclippedArea)).getIntersection(style.scissor.cut), static_cast<int>(calls.size()));
 
         auto const type = style.paint.type;
         auto const hasCoordinates = type == VZPaintType::Text || type == VZPaintType::GradientText || type == VZPaintType::Shadow; // of its own
@@ -893,6 +904,7 @@ protected:
         numOpaque = 0;
         calls.clear();
         covers.clear();
+        lastScissor.radius = std::numeric_limits<float>::quiet_NaN(); // the pixels can have another size in the next frame
         numLayers = 0;
         shrinkPoints();
         firstPointOfFrame = nextPoint;
@@ -1010,17 +1022,39 @@ private:
         return VZRectangle<float>::leftTopRightBottom((std::ceil(area.getX() / w - 0.5f) + 0.5f) * w, (std::ceil(area.getY() / h - 0.5f) + 0.5f) * h, (std::floor(area.getRight() / w - 0.5f) + 0.5f) * w, (std::floor(area.getBottom() / h - 0.5f) + 0.5f) * h);
     }
 
-    // The scissor leaves a pixel as it is if its middle is in here. Empty if that isn't an upright rectangle
-    VZRectangle<float> getUnclippedArea(VZScissor const& scissor) const
+    // Upright transforms don't need the determinant
+    static VZTransform getInverse(VZTransform const& t)
     {
-        auto const& t = scissor.transform;
-        if (t.mat01 != 0.0f || t.mat10 != 0.0f)
-            return {};
+        if (t.mat01 != 0.0f || t.mat10 != 0.0f || t.mat00 == 0.0f || t.mat11 == 0.0f)
+            return t.inverted();
+        VZTransform result;
+        result.mat00 = 1.0f / t.mat00;
+        result.mat11 = 1.0f / t.mat11;
+        result.mat02 = -t.mat02 * result.mat00;
+        result.mat12 = -t.mat12 * result.mat11;
+        return result;
+    }
 
-        // Only the middle of a round corner is far enough from the edge. That is half a pixel, with space for rounding errors
-        auto const inset = scissor.radius * 0.3f;
-        auto const x = std::max(0.0f, (scissor.extent[0] - inset) * std::abs(t.mat00) - getPixelWidth() * 0.49f), y = std::max(0.0f, (scissor.extent[1] - inset) * std::abs(t.mat11) - getPixelHeight() * 0.49f);
-        return { t.mat02 - x, t.mat12 - y, x * 2.0f, y * 2.0f };
+    // Most calls have the same scissor as the one before
+    void updateScissor(VZScissor const& scissor)
+    {
+        auto const hasChanged = [&](auto const& last, auto const& next) { return std::memcmp(&last, &next, sizeof(next)) != 0; };
+        if (!hasChanged(lastScissor.transform, scissor.transform) && !hasChanged(lastScissor.extent, scissor.extent) && lastScissor.radius == scissor.radius)
+            return;
+
+        auto const& t = lastScissor.transform = scissor.transform;
+        std::ranges::copy(scissor.extent, lastScissor.extent);
+        lastScissor.radius = scissor.radius;
+        toLastScissor = getInverse(t);
+
+        // The scissor leaves a pixel as it is if its middle is in here. Empty if that isn't an upright rectangle
+        unclippedArea = {};
+        if (t.mat01 == 0.0f && t.mat10 == 0.0f) {
+            // Only the middle of a round corner is far enough from the edge. That is half a pixel, with space for rounding errors
+            auto const inset = scissor.radius * 0.3f;
+            auto const x = std::max(0.0f, (scissor.extent[0] - inset) * std::abs(t.mat00) - getPixelWidth() * 0.49f), y = std::max(0.0f, (scissor.extent[1] - inset) * std::abs(t.mat11) - getPixelHeight() * 0.49f);
+            unclippedArea = { t.mat02 - x, t.mat12 - y, x * 2.0f, y * 2.0f };
+        }
     }
 
     // The pixels that have their middle in this area
@@ -1153,9 +1187,9 @@ private:
         }
     }
 
-    void addCall(Call const& call, Batch newBatch)
+    void addCall(Call const& call, Batch const& newBatch)
     {
-        auto const index = newBatch.firstCall = static_cast<int>(calls.size());
+        auto const index = static_cast<int>(calls.size());
         auto& batches = passes[getCurrentPass()].batches;
 
         // Large batches never get checked for overlaps
@@ -1163,10 +1197,12 @@ private:
         if (!batch || batch->numCalls <= maxCallsToCheck)
             batch = findBatch(batches, newBatch, call.bounds);
 
-        if (batch)
+        if (batch) {
             calls[batch->lastCall].next = index;
-        else
+        } else {
             batch = &batches.emplace_back(newBatch);
+            batch->firstCall = index;
+        }
 
         if (newBatch.image != 0)
             batch->image = newBatch.image;
@@ -1214,14 +1250,9 @@ private:
 
         uniforms.type = static_cast<int>(type) | numOpaque << 8; // the opaque areas until now are behind this
 
-        // Most calls have the same scissor as the one before
-        if (scissor.transform != lastScissorTransform) {
-            lastScissorTransform = scissor.transform;
-            toLastScissor = scissor.transform.inverted();
-        }
         std::memcpy(uniforms.scissorTransform, &toLastScissor, sizeof(toLastScissor));
         if (paint.type != VZPaintType::Colour && paint.type != VZPaintType::Text) {
-            auto const toPaint = paint.transform.inverted();
+            auto const toPaint = getInverse(paint.transform);
             std::memcpy(uniforms.paintTransform, &toPaint, sizeof(toPaint));
         }
         std::memcpy(uniforms.transform, &transform, sizeof(transform));
@@ -1262,7 +1293,9 @@ private:
     std::vector<VZBounds> visibleParts, remainingParts; // of a rectangle
     std::vector<VZPathPoint> splitQuads;
     int numLayers = 0, numOpaque = 0; // in this frame
-    VZTransform lastScissorTransform, toLastScissor;
+    VZScissor lastScissor { .radius = std::numeric_limits<float>::quiet_NaN() }; // of the last call, without its cut and parts
+    VZTransform toLastScissor;
+    VZRectangle<float> unclippedArea;
 
     // The GPU can still be reading the points of earlier frames while we write new ones, so those can't end up in the same place. Nothing
     // has to wait for that, because there's always enough distance between them:

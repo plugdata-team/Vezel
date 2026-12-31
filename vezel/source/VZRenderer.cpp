@@ -1715,9 +1715,18 @@ struct VZRenderer::Impl final {
     bool isVisible(VZRectangle<float> const& area) const
     {
         auto const& scissor = state().scissor;
-        auto const bounds = (area.transformedBy(state().transform) * pixelRatio).expanded(2.0f);
+        auto const bounds = (transformBounds(area, state().transform) * pixelRatio).expanded(2.0f);
         auto const isInside = [&bounds](VZRectangle<int> const& visible) { return bounds.intersects(visible.toFloat()); };
         return isInside(scissor.cut) && bounds.intersects(scissor.getBounds() * pixelRatio) && std::ranges::any_of(damage, isInside);
+    }
+
+    // Then there's no need to check the parts of it
+    bool isFullyVisible(VZRectangle<float> const& area) const
+    {
+        auto const& scissor = state().scissor;
+        auto const bounds = transformBounds(area, state().transform) * pixelRatio;
+        auto const isInside = [&bounds](VZRectangle<int> const& visible) { return visible.toFloat().contains(bounds); };
+        return isInside(scissor.cut) && (scissor.getBounds() * pixelRatio).expanded(2.0f).contains(bounds) && std::ranges::any_of(damage, isInside);
     }
 
     // With space for the antialiasing
@@ -1729,8 +1738,7 @@ struct VZRenderer::Impl final {
     // JUCE rounds the edges of rectangles to whole pixels, unless they are rotated or mirrored
     bool hasSharpClips() const
     {
-        auto const& t = state().transform;
-        return isUpright(t) && t.mat00 > 0.0f && t.mat11 > 0.0f;
+        return hasUprightScale(state().transform);
     }
 
     // The tolerance is for edges that are on whole pixels, apart from rounding errors
@@ -2297,11 +2305,17 @@ struct VZRenderer::Impl final {
 
     void drawRects(std::initializer_list<VZBounds> const areas, VZBackend::Style const& style, VZTransform const& transform)
     {
-        points.clear();
+        std::array<VZPathPoint, 16> corners;
+        jassert(areas.size() * 2 <= corners.size());
         VZGeometry geometry;
-        for (auto const& area : areas)
-            addQuad(geometry, area, plainQuad);
-        backend->store(geometry, points);
+        auto next = corners.begin();
+        for (auto const& area : areas) {
+            *next++ = { area.x1, area.y1, area.x2, area.y2 };
+            *next++ = plainQuad;
+            geometry.bounds.include(area);
+            geometry.numParts++;
+        }
+        backend->store(geometry, { corners.begin(), next });
         backend->draw(style, geometry, transform);
     }
 
@@ -2369,7 +2383,9 @@ struct VZRenderer::Impl final {
     {
         VZPaint paint;
         paint.type = type;
-        paint.transform = VZTransform::scale(border).translated(area.getCentre());
+        paint.transform.mat00 = paint.transform.mat11 = border;
+        paint.transform.mat02 = area.getCentreX();
+        paint.transform.mat12 = area.getCentreY();
         paint.extent[0] = area.getWidth() * 0.5f / border;
         paint.extent[1] = area.getHeight() * 0.5f / border;
         paint.radius = std::min(radius, std::min(area.getWidth(), area.getHeight()) * 0.5f) / border;

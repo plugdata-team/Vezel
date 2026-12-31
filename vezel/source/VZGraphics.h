@@ -476,7 +476,9 @@ public:
     template<typename Renderer>
     void replay(Renderer& renderer) const
     {
-        bool isNextVisible = true;
+        bool isNextVisible = true, isFullyVisible = false;
+        if constexpr (requires { renderer.isFullyVisible(drawnBounds); })
+            isFullyVisible = canMove && renderer.isFullyVisible(drawnBounds);
         for (auto const& block : std::span(blocks).first(numUsedBlocks)) {
             for (auto const *next = block.data.get(), *end = next + block.used; next != end;) {
                 auto const& command = *reinterpret_cast<Command const*>(next);
@@ -487,7 +489,7 @@ public:
                     continue;
                 if (command.type == DrawCall::Bounds) {
                     if constexpr (requires { renderer.isVisible(VZRectangle<float>()); })
-                        isNextVisible = renderer.isVisible(std::get<0>(getArguments<VZRectangle<float>>(command)));
+                        isNextVisible = isFullyVisible || renderer.isVisible(std::get<0>(getArguments<VZRectangle<float>>(command)));
                     continue;
                 }
                 if (!std::exchange(isNextVisible, true))
@@ -812,4 +814,5 @@ private:
     std::vector<VZRectangle<float>> drawnAreas; // by everything in a layer, in the coordinates of the window
     std::vector<VZRectangle<int>> visibleAreas; // everything is visible if this is empty
     bool canMove = false; // this gets drawn in another place, so the edges can end up in between pixels
+    VZRectangle<float> drawnBounds; // if it can move, without the clip region
 };
