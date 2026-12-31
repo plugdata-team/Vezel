@@ -30,13 +30,14 @@ public:
 #elif !JUCE_OPENGL_ES
         context.setOpenGLVersionRequired(juce::OpenGLContext::openGL3_2);
 #endif
-        context.attachTo(component);
-        startTimer(100);
+        contexts.push_back(this);
+        attach();
     }
 
     ~GLContext() override
     {
         cancelPendingUpdate();
+        std::erase(contexts, this);
         context.detach();
     }
 
@@ -60,8 +61,39 @@ public:
     }
 
 private:
+    void attach()
+    {
+        isCreated = false;
+        numChecks = 0;
+        context.attachTo(component);
+        startTimer(100);
+    }
+
+    // On Linux, JUCE 9 ends the connection with EGL if one of its contexts closes. The other windows can't draw anymore then. Closing
+    // theirs does the same, so they all have to be gone before any window can get a new one
+    static void replaceContexts()
+    {
+        for (auto* const c : contexts)
+            c->context.detach();
+        for (auto* const c : contexts)
+            c->attach();
+    }
+
+    bool isLost() const
+    {
+#if (JUCE_LINUX || JUCE_BSD) && JUCE_MAJOR_VERSION >= 9
+        EGLint type = 0;
+        auto const current = eglContext.load();
+        return current != EGL_NO_CONTEXT && !eglQueryContext(eglDisplay, current, EGL_CONTEXT_CLIENT_TYPE, &type);
+#else
+        return false;
+#endif
+    }
+
     void renderIfPossible()
     {
+        if (renderRequested && isLost())
+            replaceContexts(); // this also draws a new frame
         if (renderRequested && !hasDrawnThisRefresh) {
             renderRequested = false;
             hasDrawnThisRefresh = true;
@@ -92,6 +124,10 @@ private:
     void newOpenGLContextCreated() override
     {
         isCreated = true;
+#if (JUCE_LINUX || JUCE_BSD) && JUCE_MAJOR_VERSION >= 9
+        eglDisplay = eglGetCurrentDisplay();
+        eglContext = eglGetCurrentContext();
+#endif
         callbacks.contextCreated(createBackend());
     }
 
@@ -110,6 +146,9 @@ private:
 
     void openGLContextClosing() override
     {
+#if (JUCE_LINUX || JUCE_BSD) && JUCE_MAJOR_VERSION >= 9
+        eglContext = EGL_NO_CONTEXT;
+#endif
         callbacks.contextClosing();
     }
 
@@ -138,6 +177,11 @@ private:
     std::atomic<bool> isCreated = false;
     std::atomic<int> swapInterval = 0;
     int numChecks = 0;
+#if (JUCE_LINUX || JUCE_BSD) && JUCE_MAJOR_VERSION >= 9
+    std::atomic<EGLDisplay> eglDisplay = EGL_NO_DISPLAY;
+    std::atomic<EGLContext> eglContext = EGL_NO_CONTEXT;
+#endif
+    static inline std::vector<GLContext*> contexts; // of all windows, only for the message thread
 
     // Only for the message thread. If the render thread cleared the request, it could be the one for the next frame
     bool renderRequested = false;
