@@ -830,33 +830,35 @@ vec4 getInside(vec4 winding)
     return uniforms.lineLength != 0.0f ? mod(winding, 2.0f) : min(winding, vec4(1.0f)); // even-odd or non-zero
 }
 
-// Where edges overlap, their areas can't be added up. This looks at 16 positions in the pixel instead, two at each height
-float getOverlapCoverage(float area, vec2 pixel, vec2 scale)
+// Where edges overlap, their areas can't be added up: that counts some parts of the pixel more than once. This looks at 16 positions, four
+// at each height, to find out how much that is. It only needs the edges that touch the pixel, and the winding before them
+float getOverlapCoverage(float area, float sum, vec2 pixel, vec2 scale, int first, int last, int winding)
 {
-    vec4 y1 = vec4(0.5f, 1.5f, 2.5f, 3.5f) / 8.0f, y2 = y1 + 0.5f;
-    vec4 x1 = vec4(0.5f, 4.5f, 2.5f, 6.5f) / 16.0f, x2 = x1 + 0.0625f;
-    vec4 w0 = vec4(float(cellWinding)), w1 = w0, w2 = w0, w3 = w0;
+    vec4 y = vec4(0.125f, 0.375f, 0.625f, 0.875f), x = vec4(0.5f, 2.5f, 1.5f, 3.5f) / 16.0f;
+    vec4 w0 = vec4(float(winding)), w1 = w0, w2 = w0, w3 = w0;
     bool isLine = (cellFlags & ONLY_LINES) != 0;
-    for (int i = 0; i < cellCurves; i++) {
+    for (int i = first; i <= last; i++) {
         vec4 p01 = getPoint(cellStart + (isLine ? i : i * 2));
         vec2 p0 = p01.xy * scale - pixel, p1 = p01.zw * scale - pixel, p2 = isLine ? p1 : getPoint(cellStart + i * 2 + 1).xy * scale - pixel;
-        if (min(p0.x, p2.x) >= 1.0f)
-            break; // curves are sorted by where they start, so the others are on the right too
         if (max(p0.y, p2.y) <= 0.0f || min(p0.y, p2.y) >= 1.0f)
             continue;
 
-        vec4 crossed1 = step(vec4(p0.y), y1) - step(vec4(p2.y), y1), position1 = getPositions(p0, p1, p2, isLine, y1);
-        vec4 crossed2 = step(vec4(p0.y), y2) - step(vec4(p2.y), y2), position2 = getPositions(p0, p1, p2, isLine, y2);
-        w0 += crossed1 * step(position1, x1);
-        w1 += crossed1 * step(position1, x1 + 0.5f);
-        w2 += crossed2 * step(position2, x2);
-        w3 += crossed2 * step(position2, x2 + 0.5f);
+        vec4 crossed = step(vec4(p0.y), y) - step(vec4(p2.y), y), position = getPositions(p0, p1, p2, isLine, y);
+        w0 += crossed * step(position, x);
+        w1 += crossed * step(position, x + 0.25f);
+        w2 += crossed * step(position, x + 0.5f);
+        w3 += crossed * step(position, x + 0.75f);
     }
 
-    vec4 low = min(min(w0, w1), min(w2, w3)), high = max(max(w0, w1), max(w2, w3));
-    if (max(max(high.x, high.y), max(high.z, high.w)) - min(min(low.x, low.y), min(low.z, low.w)) < 1.5f)
+    vec4 lows = min(min(w0, w1), min(w2, w3)), highs = max(max(w0, w1), max(w2, w3));
+    float low = min(min(lows.x, lows.y), min(lows.z, lows.w)), high = max(max(highs.x, highs.y), max(highs.z, highs.w));
+    if (high - low < 1.5f)
         return area;
-    return dot(getInside(w0) + getInside(w1) + getInside(w2) + getInside(w3), vec4(1.0f / 16.0f));
+
+    vec4 one = vec4(1.0f);
+    if (uniforms.lineLength == 0.0f && low * high >= 0.0f) // if everything goes the same way around, the rest of the area is still exact
+        return clamp(sum - dot(max(abs(w0), one) + max(abs(w1), one) + max(abs(w2), one) + max(abs(w3), one) - 4.0f, one / 16.0f), 0.0f, 1.0f);
+    return dot(getInside(w0) + getInside(w1) + getInside(w2) + getInside(w3), one / 16.0f);
 }
 
 // The centre of the pixel in the coordinates of the path. The calculation is the same for every cell, so a pixel is always in exactly one band
@@ -892,8 +894,9 @@ float getPathCoverage()
     }
 
     float area = float(cellWinding);
-    bool onlyLines = (cellFlags & ONLY_LINES) != 0;
-    vec2 heights = vec2(0.0f); // of the edges that go down and up in this pixel
+    bool onlyLines = (cellFlags & ONLY_LINES) != 0, hasOverlaps = (cellFlags & OVERLAPS) != 0;
+    vec2 heights = vec2(0.0f), order = vec2(0.0f); // of the edges that go down and up, and how far those are apart at the top and bottom
+    int first = cellCurves, last = -1, winding = cellWinding, windingAfter = 0; // which edges those are, and the winding of the others
     for (int i = 0; i < cellCurves; i++) {
         vec4 p01 = getPoint(cellStart + (onlyLines ? i : i * 2));
         vec2 p0 = p01.xy * scale - pixel, p2 = (onlyLines ? p01.zw : getPoint(cellStart + i * 2 + 1).xy) * scale - pixel;
@@ -902,39 +905,53 @@ float getPathCoverage()
             break; // curves are sorted by where they start, so the others are on the right too
         if (height == 0.0f)
             continue;
-        bool isLeft = max(p0.x, p2.x) <= 0.0f;
-        if (!isLeft || abs(height) < 1.0f)
-            heights += max(vec2(height, -height), vec2(0.0f));
-        if (isLeft) {
-            area += height;
-            continue;
-        }
 
         vec2 d = p2 - p0;
-        if (onlyLines) {
+        vec2 inside = vec2(0.0f); // where it enters and leaves the pixel
+        float part; // how much it adds to the area
+        if (max(p0.x, p2.x) <= 0.0f) {
+            part = height;
+        } else if (onlyLines) {
             // How much of the pixel is on the right side of the line, on average
-            vec2 x = p0.x + (vec2(top, bottom) - p0.y) * d.x / d.y, inside = clamp(x, 0.0f, 1.0f), sums = min(x, 0.0f) + inside * (1.0f - 0.5f * inside);
+            vec2 x = p0.x + (vec2(top, bottom) - p0.y) * d.x / d.y;
+            inside = clamp(x, 0.0f, 1.0f);
+            vec2 sums = min(x, 0.0f) + inside * (1.0f - 0.5f * inside);
             float width = x.y - x.x;
-            area += height * (abs(width) > 0.001f ? (sums.y - sums.x) / width : 1.0f - inside.x);
-            continue;
+            part = height * (abs(width) > 0.001f ? (sums.y - sums.x) / width : 1.0f - inside.x);
+        } else {
+            // The part of the curve that is inside of the pixel
+            vec2 p1 = p01.zw * scale - pixel, a = p0 - 2.0f * p1 + p2, b = p1 - p0, ends = clamp(vec2(p0.x, p2.x), 0.0f, 1.0f);
+            float t1 = findPosition(a.y, b.y, p0.y - top, d.y, 0.0f), t2 = findPosition(a.y, b.y, p0.y - bottom, d.y, 1.0f);
+            float u1 = p0.x == ends.x ? t1 : clamp(findPosition(a.x, b.x, p0.x - ends.x, d.x, 0.0f), t1, t2);
+            float u2 = p2.x == ends.y ? t2 : clamp(findPosition(a.x, b.x, p0.x - ends.y, d.x, 1.0f), t1, t2), t = u2 - u1;
+            vec2 start = clamp((a * u1 + 2.0f * b) * u1 + p0, vec2(0.0f), vec2(1.0f)), end = clamp((a * u2 + 2.0f * b) * u2 + p0, vec2(0.0f), vec2(1.0f));
+            inside = vec2(start.x, end.x);
+            float y1 = u1 > t1 ? start.y : top, y2 = u2 < t2 ? end.y : bottom;
+
+            // What is next to a straight line, then the area between that and the curve, and then where the curve is on the left side of the pixel
+            part = (y2 - y1) * (1.0f - (start.x + end.x) * 0.5f) - (b.x * d.y - b.y * d.x) * t * t * t / 3.0f;
+            part += (p0.x < 0.0f ? y1 - top : 0.0f) + (p2.x < 0.0f ? bottom - y2 : 0.0f);
         }
-
-        // The part of the curve that is inside of the pixel
-        vec2 p1 = p01.zw * scale - pixel, a = p0 - 2.0f * p1 + p2, b = p1 - p0, ends = clamp(vec2(p0.x, p2.x), 0.0f, 1.0f);
-        float t1 = findPosition(a.y, b.y, p0.y - top, d.y, 0.0f), t2 = findPosition(a.y, b.y, p0.y - bottom, d.y, 1.0f);
-        float u1 = p0.x == ends.x ? t1 : clamp(findPosition(a.x, b.x, p0.x - ends.x, d.x, 0.0f), t1, t2);
-        float u2 = p2.x == ends.y ? t2 : clamp(findPosition(a.x, b.x, p0.x - ends.y, d.x, 1.0f), t1, t2), t = u2 - u1;
-        vec2 start = clamp((a * u1 + 2.0f * b) * u1 + p0, vec2(0.0f), vec2(1.0f)), end = clamp((a * u2 + 2.0f * b) * u2 + p0, vec2(0.0f), vec2(1.0f));
-        float y1 = u1 > t1 ? start.y : top, y2 = u2 < t2 ? end.y : bottom;
-
-        // What is next to a straight line, then the area between that and the curve, and then where the curve is on the left side of the pixel
-        area += (y2 - y1) * (1.0f - (start.x + end.x) * 0.5f) - (b.x * d.y - b.y * d.x) * t * t * t / 3.0f;
-        area += (p0.x < 0.0f ? y1 - top : 0.0f) + (p2.x < 0.0f ? bottom - y2 : 0.0f);
+        area += part;
+        if (!hasOverlaps)
+            continue;
+        if (abs(height) < 1.0f || min(abs(part), abs(height - part)) > 0.0001f) {
+            heights += max(vec2(height, -height), vec2(0.0f));
+            order += height > 0.0f ? inside : -inside.yx;
+            first = min(first, i);
+            last = i;
+            windingAfter = 0;
+        } else if (last < 0) {
+            winding += int(round(part)); // completely to the left or right of the pixel
+        } else {
+            windingAfter += int(round(part)); // the order is that of the whole band, so these can come later
+        }
     }
 
-    area = abs(area);
-    area = uniforms.lineLength != 0.0f ? 1.0f - abs(mod(area, 2.0f) - 1.0f) : min(area, 1.0f); // even-odd or non-zero
-    return (cellFlags & OVERLAPS) != 0 && max(heights.x, heights.y) > 1.01f ? getOverlapCoverage(area, pixel, scale) : area; // edges that are connected are never higher than the pixel
+    float sum = abs(area);
+    area = uniforms.lineLength != 0.0f ? 1.0f - abs(mod(sum, 2.0f) - 1.0f) : min(sum, 1.0f); // even-odd or non-zero
+    bool isCrossing = heights.x + heights.y > 1.01f && order.x * order.y < 0.0f; // the order at the top isn't that at the bottom
+    return isCrossing || max(heights.x, heights.y) > 1.01f ? getOverlapCoverage(area, sum, pixel, scale, first, last, winding + windingAfter) : area;
 }
 
 // How much of the pixel is inside of the clip region

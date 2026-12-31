@@ -221,7 +221,7 @@ namespace VZCellFlags {
 inline constexpr float Visible = 1;
 inline constexpr float Swapped = 2; // the curves have x and y the other way around
 inline constexpr float OnlyLines = 4; // these have one point, for both ends
-inline constexpr float Overlaps = 8; // the winding of its curves changes by more than one
+inline constexpr float Overlaps = 8; // the winding of its curves may change by more than one
 }
 
 // A shape in the memory of the GPU, from VZBackend::store(). The shaders move it to where it gets drawn

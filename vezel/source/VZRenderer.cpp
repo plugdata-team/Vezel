@@ -669,9 +669,6 @@ private:
     void addBand(std::span<Item const> const inBand, float const y1, float const y2, float const scale, bool const isSwapped)
     {
         auto const flags = VZCellFlags::Visible + (isSwapped ? VZCellFlags::Swapped : 0.0f);
-        std::array<float, 4> rows; // the heights where this looks for edges that overlap
-        for (size_t row = 0; row < rows.size(); row++)
-            rows[row] = y1 + (y2 - y1) * (static_cast<float>(row) + 0.5f) / static_cast<float>(rows.size());
 
         auto const addCell = [&](float const x1, float const x2, size_t const firstPoint, int const winding, bool const overlaps, bool const onlyLines) {
             if (winding == 0 && firstPoint == numCellPoints)
@@ -695,16 +692,16 @@ private:
             auto end = inBand[i].x2;
             auto const first = i;
             auto onlyLines = true;
-            std::array<int, 4> changes {}, lowest {}, highest {}; // of the winding in each row
+            auto overlaps = false;
+            std::array<float, 3> down { 1e30f, -1e30f, -1e30f }, up = down; // the top, bottom and right of the edges in this direction
             do {
                 if (inBand[i].height != 0.0f) { // horizontal lines only end a group
                     auto const& c = curves[inBand[i].curve];
                     onlyLines = onlyLines && c.isLine;
-                    for (size_t row = 0; row < rows.size(); row++) {
-                        changes[row] += static_cast<int>(c.p0.y <= rows[row]) - static_cast<int>(c.p2.y <= rows[row]);
-                        lowest[row] = std::min(lowest[row], changes[row]);
-                        highest[row] = std::max(highest[row], changes[row]);
-                    }
+                    auto const top = std::min(c.p0.y, c.p2.y), bottom = std::max(c.p0.y, c.p2.y);
+                    auto& range = inBand[i].height > 0.0f ? down : up;
+                    overlaps = overlaps || (top < range[1] && bottom > range[0] && inBand[i].x1 - margin < range[2] + margin);
+                    range = { std::min(range[0], top), std::max(range[1], bottom), std::max(range[2], inBand[i].x2) };
                 }
                 end = std::max(end, inBand[i].x2);
                 height += inBand[i].height;
@@ -720,10 +717,6 @@ private:
                         cellPoints[numCellPoints++] = { c.p2.x, c.p2.y, 0.0f, 0.0f };
                 }
             }
-
-            auto overlaps = false;
-            for (size_t row = 0; row < rows.size(); row++)
-                overlaps = overlaps || highest[row] - lowest[row] > 1;
 
             end += margin;
             addCell(x1, end, firstPoint, winding, overlaps, onlyLines);

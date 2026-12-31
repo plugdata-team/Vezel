@@ -681,6 +681,44 @@ void testStartCircles(PixelTest& test)
 }
 #endif
 
+// JUCE adds up areas that overlap too, so this compares with a larger picture
+void testCrossingEdges(PixelTest& test)
+{
+    constexpr int size = 400, scale = 4;
+    Random random(1);
+    auto const next = [&](float const low, float const high) { return low + (high - low) * random.nextFloat(); };
+    for (bool const isNonZero : { true, false }) {
+        int numWrong = 0;
+        for (int i = 0; i < 20; i++) {
+            Path path;
+            path.setUsingNonZeroWinding(isNonZero);
+            for (int j = 0; j < 4; j++) {
+                auto const x1 = next(0.0f, 60.0f), y1 = next(40.0f, 360.0f), x2 = next(340.0f, 400.0f), y2 = y1 + next(-25.0f, 25.0f), x3 = next(0.0f, 400.0f), y3 = next(0.0f, 400.0f);
+                path.addTriangle(j % 2 ? x1 : x2, y1, j % 2 ? x2 : x1, y2, x3, y3);
+            }
+            path.addRectangle(Rectangle<float> { next(50.0f, 250.0f), next(0.0f, 150.0f), next(50.0f, 140.0f), next(100.0f, 240.0f) }); // braces keep the order the same in every compiler
+
+            Image large(Image::RGB, size * scale, size * scale, true, SoftwareImageType());
+            {
+                Graphics g(large);
+                g.setColour(Colours::white);
+                g.fillPath(path, AffineTransform::scale(scale));
+            }
+            auto const image = test.drawWithGPU([&](auto& g) { g.fillPath(path); });
+            Image::BitmapData const pixels(image, Image::BitmapData::readOnly), expected(large, Image::BitmapData::readOnly);
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    int sum = 0;
+                    for (int j = 0; j < scale * scale; j++)
+                        sum += expected.getPixelColour(x * scale + j % scale, y * scale + j / scale).getRed();
+                    numWrong += std::abs(pixels.getPixelColour(x, y).getRed() - sum / (scale * scale)) > 64;
+                }
+            }
+        }
+        expect(numWrong < 45, "Edges that cross have the wrong colour");
+    }
+}
+
 void testPixels()
 {
     std::vector<std::pair<char const*, std::function<OffscreenBackend()>>> const backends {
@@ -700,6 +738,7 @@ void testPixels()
         auto const numFailures = failures;
         PixelTest test(std::move(backend));
         testUnevenStrokes(test);
+        testCrossingEdges(test);
         testPartialRecordings(test);
 #if JUCE_MAJOR_VERSION >= 9
         testStartCircles(test);
