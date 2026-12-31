@@ -17,7 +17,7 @@
 class VZSurface final : public juce::Component {
 public:
     enum class RendererType {
-        Default, // the first one of these that works
+        Default, // the first one of getAvailableRenderers() that works
         VezelMetal,
         VezelGL,
         // Fallbacks that draw with juce::Graphics

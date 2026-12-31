@@ -905,11 +905,12 @@ std::vector<VZSurface::RendererType> VZSurface::getAvailableRenderers()
 #if VEZEL_GL
         RendererType::VezelGL,
 #endif
+#if JUCE_WINDOWS
+        RendererType::JUCEDirect2D,
+#endif
         RendererType::JUCESoftwareThreaded,
 #if JUCE_MAC || JUCE_IOS
         RendererType::JUCECoreGraphics,
-#elif JUCE_WINDOWS
-        RendererType::JUCEDirect2D,
 #endif
 #if !JUCE_IOS
         RendererType::JUCESoftware
