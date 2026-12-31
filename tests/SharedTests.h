@@ -268,41 +268,18 @@ void testStrokes()
         }
     }
 
-    // It goes back over itself
-    VZPath dot;
-    dot.startNewSubPath(200.0f, 200.0f);
-    dot.lineTo(200.4f, 200.0f);
-    dot.closeSubPath();
-    auto const roundDot = drawFrame([&](VZGraphics& g) {
-        g.addTransform(VZTransform::scale(1.0f, 1.25f));
-        g.strokePath(dot, VZStroke(20.0f, VZStroke::curved));
-    });
-    expect(getBackend(roundDot).getWinding({ 194.0f, 250.0f }) != 0 && getBackend(roundDot).getWinding({ 206.0f, 250.0f }) != 0, "Half of a dot is missing");
-
+    // A transparent line that goes straight back needs a texture
     std::mt19937 random(1);
     for (int i = 0; i < 200; ++i) {
-        VZPoint<float> const start(200.0f, 160.0f);
-        auto const end = getPointOnCircle(start, 100.0f, static_cast<float>(random() % 10000) * 0.0001f * 2.0f * std::numbers::pi_v<float>);
-        auto const direction = (end - start) * 0.01f;
         VZPath back;
-        back.startNewSubPath(start);
-        back.lineTo(end);
+        back.startNewSubPath(200.0f, 160.0f);
+        back.lineTo(getPointOnCircle({ 200.0f, 160.0f }, 100.0f, static_cast<float>(random() % 10000) * 0.0001f * 2.0f * std::numbers::pi_v<float>));
         back.closeSubPath();
-        auto const uneven = drawFrame([&](VZGraphics& g) {
-            g.addTransform(VZTransform::scale(1.0f, 1.25f));
-            g.strokePath(back, VZStroke(10.0f));
-        });
-        auto isFilled = true;
-        for (float along = 0.05f; along < 1.0f; along += 0.1f)
-            for (float const across : { -3.0f, 0.1f, 3.0f })
-                isFilled = isFilled && getBackend(uneven).getWinding((start + (end - start) * along + VZPoint<float>(-direction.y, direction.x) * across).transformedBy(VZTransform::scale(1.0f, 1.25f))) != 0;
         auto const transparent = drawFrame([&](VZGraphics& g) {
             g.setColour(VZColours::white.withAlpha(0.5f));
             g.strokePath(back, VZStroke(3.0f));
         });
-        expect(isFilled && getBackend(transparent).combinedLines > 0, "A line that goes straight back has a hole");
-        if (!isFilled || getBackend(transparent).combinedLines == 0)
-            break;
+        expect(getBackend(transparent).combinedLines > 0, "A transparent line that goes straight back gets drawn twice");
     }
 }
 

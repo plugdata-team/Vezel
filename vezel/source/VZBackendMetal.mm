@@ -83,9 +83,15 @@ public:
 
     ~MetalBackend() override
     {
+        waitUntilIdle();
+        layer.device = nil;
+    }
+
+    // Until the GPU is done with every frame
+    void waitUntilIdle()
+    {
         waitUntilIdle(presentSemaphore, maxPresents);
         waitUntilIdle(shared->semaphore, numFrames);
-        layer.device = nil;
     }
 
     bool isValid() const

@@ -1,5 +1,6 @@
 #include <vezel_juce/vezel_juce.mm>
 
+#include "OffscreenBackend.h"
 #include "TestBackend.h"
 #include "SharedTests.h"
 
@@ -392,41 +393,106 @@ void testClips()
     expect(!skipsClip({ 11.0f, 11.0f, 30.0f, 30.0f }) && !skipsClip({ 30.0f, 30.0f, 90.0f, 30.0f }), "A path that sticks out of the clip region isn't cut off");
 }
 
-void testUnevenStrokes()
-{
-    // Everything inside of the line should be at most half of its width away from the path
-    auto const isTooThick = [](Path const& path, PathStrokeType::JointStyle const joint) {
-        auto const scale = AffineTransform::scale(1.0f, 1.03f);
-        auto const line = drawFrame([&](VZGraphics& g) {
-            g.addTransform(scale);
-            g.strokePath(path, PathStrokeType(10.0f, joint));
+// Draws on a real GPU, and the same with JUCE. White on black, so the colour says how much of a pixel is filled
+class PixelTest {
+public:
+    explicit PixelTest(OffscreenBackend target)
+        : offscreen(std::move(target))
+        , renderer(std::make_shared<VZRenderer>(std::move(offscreen.backend)))
+    {
+        renderer->getBackend().createFramebuffer(size, size);
+    }
+
+    ~PixelTest()
+    {
+        offscreen.activate();
+    }
+
+    Image drawWithGPU(auto const& draw, float const alpha = 1.0f)
+    {
+        Image image;
+        withAutoreleasePool([&] {
+            offscreen.activate();
+            context.beginFrame(graphics, 1.0f);
+            drawOnBlack(graphics, draw, alpha);
+            renderer->runTasks();
+            renderer->beginFrame(size, size, 1.0f, true, { { size, size } });
+            renderer->draw(graphics);
+            renderer->endFrame();
+            offscreen.finish();
+            image = offscreen.capture(size, size);
         });
-        auto const& cells = getBackend(line).drawn;
-        auto const& t = getBackend(line).uniforms.transform;
-        AffineTransform const toView(t[0], t[1], t[2], t[3], t[4], t[5]);
+        return image;
+    }
 
-        int numInside = 0;
-        for (size_t i = 0; i < cells.size(); i += 2) {
-            if (cells[i + 1].y > 0.0f) // it has curves, so not all of it is inside
-                continue;
-
-            numInside++;
-            for (auto const& corner : { Point(cells[i].x, cells[i].y), Point(cells[i].z, cells[i].y), Point(cells[i].x, cells[i].w), Point(cells[i].z, cells[i].w) }) {
-                Point<float> nearest;
-                auto const point = corner.transformedBy(toView);
-                path.getNearestPoint(point, nearest, scale, 0.1f);
-                if (point.getDistanceFrom(nearest) > 5.5f)
-                    return true;
-            }
-        }
-        expect(numInside > 0, "A line with an uneven scale has no inside");
-        return false;
+    struct Difference {
+        int numMissing = 0; // pixels that JUCE fills completely
+        int numExtra = 0; // pixels that JUCE leaves empty, or that get drawn twice
+        double brightness = 0.0; // of everything together, 1 is the same as JUCE
     };
 
-    Path ellipse;
+    // The edges can be a bit different
+    Difference compareWithJUCE(auto const& draw, float const alpha = 1.0f)
+    {
+        Image expected(Image::ARGB, size, size, true, SoftwareImageType());
+        {
+            Graphics g(expected);
+            drawOnBlack(g, draw, alpha);
+        }
+        auto const image = drawWithGPU(draw, alpha);
+        Difference result;
+        double sum = 0.0, expectedSum = 0.0;
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                auto const value = image.getPixelAt(x, y).getRed() / alpha, expectedValue = expected.getPixelAt(x, y).getRed() / alpha;
+                result.numMissing += expectedValue > 252.0f && value < 191.0f;
+                result.numExtra += value > (expectedValue == 0.0f ? 64.0f : 280.0f);
+                sum += value;
+                expectedSum += expectedValue;
+            }
+        }
+        result.brightness = sum / expectedSum;
+        return result;
+    }
+
+private:
+    static void drawOnBlack(auto& g, auto const& draw, float const alpha)
+    {
+        g.setColour(Colours::black);
+        g.fillRect(Rectangle<int>(size, size));
+        g.setColour(Colours::white.withAlpha(alpha));
+        draw(g);
+    }
+
+    static constexpr int size = 400;
+    OffscreenBackend offscreen;
+    std::shared_ptr<VZRenderer> renderer;
+    VZGraphicsContext context { renderer };
+    VZGraphics graphics { context };
+};
+
+void testUnevenStrokes(PixelTest& test)
+{
+    auto const isSame = [&](Path const& path, PathStrokeType const& type, AffineTransform const& scale = AffineTransform::scale(1.0f, 1.03f)) {
+        return std::ranges::all_of(std::array { 1.0f, 0.5f }, [&](float const alpha) {
+            auto const difference = test.compareWithJUCE([&](auto& g) {
+                g.addTransform(scale);
+                g.strokePath(path, type);
+            }, alpha);
+            return difference.numMissing + difference.numExtra <= 8; // in very sharp curves, also without a scale
+        });
+    };
+
+    Path ellipse, corner;
     ellipse.addEllipse(50.0f, 50.0f, 200.0f, 140.0f);
-    for (auto const joint : { PathStrokeType::mitered, PathStrokeType::curved, PathStrokeType::beveled })
-        expect(!isTooThick(ellipse, joint), "A curve with an uneven scale is too thick");
+    corner.startNewSubPath(50.0f, 50.0f);
+    corner.lineTo(120.0f, 130.0f);
+    corner.lineTo(190.0f, 50.0f);
+    for (auto const joint : { PathStrokeType::mitered, PathStrokeType::curved, PathStrokeType::beveled }) {
+        expect(isSame(ellipse, PathStrokeType(10.0f, joint)), "A curve with an uneven scale is too thick or thin");
+        for (auto const cap : { PathStrokeType::butt, PathStrokeType::square, PathStrokeType::rounded })
+            expect(isSame(corner, PathStrokeType(20.0f, joint, cap), AffineTransform::scale(1.5f, 1.0f)), "The corners or ends of a line with an uneven scale are wrong");
+    }
 
     Random random(1);
     for (int i = 0; i < 40; ++i) {
@@ -438,7 +504,81 @@ void testUnevenStrokes()
             crossed.cubicTo(control1, control2, getPoint());
         }
         crossed.closeSubPath();
-        expect(!isTooThick(crossed, PathStrokeType::curved), "A closed line that crosses itself is too thick with an uneven scale");
+        expect(isSame(crossed, PathStrokeType(10.0f, PathStrokeType::curved)), "A closed line that crosses itself is too thick or thin with an uneven scale");
+    }
+
+    // These go back over themselves
+    auto const scale = AffineTransform::scale(1.0f, 1.25f);
+    auto const isFilled = [&](Path const& path, PathStrokeType const& type, std::vector<Point<float>> const& points) {
+        auto const image = test.drawWithGPU([&](auto& g) {
+            g.addTransform(scale);
+            g.strokePath(path, type);
+        });
+        return std::ranges::all_of(points, [&](Point<float> const& point) {
+            auto const pixel = point.transformedBy(scale).toInt();
+            return image.getPixelAt(pixel.x, pixel.y).getRed() == 255;
+        });
+    };
+    Path dot;
+    dot.startNewSubPath(200.0f, 200.0f);
+    dot.lineTo(200.4f, 200.0f);
+    dot.closeSubPath();
+    expect(isFilled(dot, PathStrokeType(20.0f, PathStrokeType::curved), { { 194.0f, 200.0f }, { 206.0f, 200.0f } }), "Half of a dot is missing");
+
+    for (int i = 0; i < 200; ++i) {
+        Line<float> const line(Point(200.0f, 160.0f), Point(200.0f, 160.0f).getPointOnCircumference(100.0f, random.nextFloat() * MathConstants<float>::twoPi));
+        Path back;
+        back.startNewSubPath(line.getStart());
+        back.lineTo(line.getEnd());
+        back.closeSubPath();
+        std::vector<Point<float>> points;
+        for (float along = 0.05f; along < 1.0f; along += 0.1f)
+            for (float const across : { -3.0f, 0.1f, 3.0f })
+                points.push_back(line.getPointAlongLine(100.0f * along, across));
+        expect(isFilled(back, PathStrokeType(10.0f), points), "A line that goes straight back has a hole with an uneven scale");
+    }
+
+    // Thinner than a pixel, so they become transparent instead
+    Path zigzag;
+    zigzag.startNewSubPath(20.0f, 20.0f);
+    for (int i = 1; i < 8; i++)
+        zigzag.lineTo(20.0f + 25.0f * static_cast<float>(i), i % 2 == 0 ? 20.0f : 120.0f);
+    for (auto const& transform : { AffineTransform::scale(1.0f, 1.5f), AffineTransform::scale(1.0f, 0.25f), AffineTransform::scale(1.8f, 0.6f), AffineTransform::scale(1.0f, 2.0f).rotated(0.4f, 100.0f, 100.0f) }) {
+        for (float const width : { 0.25f, 0.5f, 1.0f }) {
+            auto const path = test.compareWithJUCE([&](auto& g) {
+                g.addTransform(transform);
+                g.strokePath(zigzag, PathStrokeType(width));
+            });
+            auto const line = test.compareWithJUCE([&](auto& g) {
+                g.addTransform(transform);
+                g.drawLine(20.0f, 20.0f, 180.0f, 150.0f, width);
+            });
+            expect(std::abs(path.brightness - 1.0) < 0.2 && std::abs(line.brightness - 1.0) < 0.2, "A thin line with an uneven scale has the wrong opacity");
+        }
+    }
+}
+
+void testPixels()
+{
+    std::vector<std::pair<char const*, std::function<OffscreenBackend()>>> const backends {
+#if VEZEL_METAL
+        { "Metal", [] { return createMetalBackend(); } },
+#endif
+#if VEZEL_GL
+        { "OpenGL", [] { return createGLBackend(); } },
+#endif
+    };
+    for (auto const& [name, create] : backends) {
+        auto backend = create();
+        if (!backend.backend) {
+            std::cerr << name << " doesn't work here, so its pixels aren't tested\n";
+            continue;
+        }
+        auto const numFailures = failures;
+        PixelTest test(std::move(backend));
+        testUnevenStrokes(test);
+        if (failures > numFailures)
+            std::cerr << "That was with " << name << '\n';
     }
 }
 
@@ -617,7 +757,7 @@ int main()
     testSmallShapes();
     testLayers();
     testClips();
-    testUnevenStrokes();
+    testPixels();
     testFonts();
     testTextCache();
     testRenderToImage();
