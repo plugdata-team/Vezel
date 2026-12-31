@@ -885,7 +885,9 @@ float getPathCoverage()
         vec4 p01 = getPoint(cellStart + (onlyLines ? i : i * 2));
         vec2 p0 = p01.xy * scale - pixel, p2 = (onlyLines ? p01.zw : getPoint(cellStart + i * 2 + 1).xy) * scale - pixel;
         float top = clamp(p0.y, 0.0f, 1.0f), bottom = clamp(p2.y, 0.0f, 1.0f), height = bottom - top; // where it enters and leaves the pixel
-        if (height == 0.0f || min(p0.x, p2.x) >= 1.0f)
+        if (min(p0.x, p2.x) >= 1.0f)
+            break; // curves are sorted by where they start, so the others are on the right too
+        if (height == 0.0f)
             continue;
         bool isLeft = max(p0.x, p2.x) <= 0.0f;
         if (!isLeft || abs(height) < 1.0f)

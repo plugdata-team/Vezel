@@ -386,6 +386,7 @@ public:
         auto const finishSubpath = [&] {
             // Leaves it out if it has an infinite coordinate, just like JUCE
             addLine(last, start);
+            finishLine();
             if (std::ranges::any_of(std::span(curves).subspan(firstCurve), [](Curve const& c) { return std::isnan(c.p1.x + c.p1.y); }))
                 curves.resize(firstCurve);
             firstCurve = curves.size();
@@ -454,7 +455,7 @@ public:
 private:
     using Point = VZPoint<float>;
 
-    static constexpr float maxError = 0.05f; // of the curves
+    static constexpr float maxError = 0.05f; // of the curves and lines
     static constexpr float margin = 0.51f; // half a pixel, with space for rounding errors
     static constexpr float minGap = 1.0f;
     static constexpr float cellCost = 150.0f; // how many times the GPU can check one curve for one pixel while the CPU adds one to a cell
@@ -472,10 +473,41 @@ private:
         uint32_t curve;
     };
 
+    // Combines it with the previous lines if those are almost straight. Outlines often have a lot of points in every pixel, and tiny steps backwards
     void addLine(Point const a, Point const b)
     {
-        if (a != b)
-            curves.push_back({ a, (a + b) * 0.5f, b, true });
+        if (a == b)
+            return;
+
+        auto const getCross = [](Point const v, Point const w) { return v.x * w.y - v.y * w.x; };
+        auto d = b - lineStart;
+        auto length = std::sqrt(d.getDotProduct(d)); // faster than getDistanceFromOrigin()
+        if (a != lineEnd || (lineLength > maxError && !(getCross(leftLimit, d) >= 0.0f && getCross(d, rightLimit) >= 0.0f && length > lineLength - maxError))) {
+            finishLine();
+            lineStart = a;
+            d = b - a;
+            length = std::sqrt(d.getDotProduct(d));
+        }
+        lineEnd = b;
+
+        // The next point has to be between these two directions, so that the line goes close enough to this one
+        if (length > maxError) {
+            auto const side = Point(-d.y, d.x) * (maxError / length), left = d - side, right = d + side;
+            auto const isFirst = lineLength <= maxError;
+            if (isFirst || getCross(leftLimit, left) > 0.0f)
+                leftLimit = left;
+            if (isFirst || getCross(right, rightLimit) > 0.0f)
+                rightLimit = right;
+        }
+        lineLength = std::max(lineLength, length);
+    }
+
+    void finishLine()
+    {
+        if (lineStart != lineEnd)
+            curves.push_back({ lineStart, (lineStart + lineEnd) * 0.5f, lineEnd, true });
+        lineStart = lineEnd = {};
+        lineLength = 0.0f;
     }
 
     // Splits it where it turns around horizontally or vertically
@@ -709,6 +741,8 @@ private:
     }
 
     std::vector<Curve> curves;
+    Point lineStart, lineEnd, leftLimit, rightLimit; // of the lines that addLine() combines
+    float lineLength = 0.0f;
     std::vector<Item> items; // in the order of the bands
     std::vector<uint32_t> bandEnds;
     std::vector<VZPathPoint> cells, innerCells, cellPoints;
