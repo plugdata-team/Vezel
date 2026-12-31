@@ -2006,9 +2006,9 @@ struct VZRenderer::Impl final {
         }
 
         auto paint = getPaint(state().paint);
-        auto const isTransparent = VEZEL_ACCURATE_STROKES && !isOpaquePaint(paint);
         auto const [width, alpha] = getVisibleWidth(stroke.thickness);
         applyAlpha(paint, alpha);
+        auto const isTransparent = VEZEL_ACCURATE_STROKES && !isOpaquePaint(paint);
         auto const shape = paths.getLine(path, transform.followedBy(state().transform), pixelRatio, width, stroke, isTransparent);
         if (!shape.crossesItself) {
             drawLineShape(paint, shape.geometry, shape.transform, width, stroke, isTransparent);
