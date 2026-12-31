@@ -705,7 +705,7 @@ private:
 
         static Rectangle<int> getArea(Rectangle<int> const surfaceBounds)
         {
-            return surfaceBounds.reduced(10).removeFromBottom(214).removeFromRight(194);
+            return surfaceBounds.reduced(10).removeFromBottom(228).removeFromRight(194);
         }
 
         void clear()
@@ -731,12 +731,12 @@ private:
         void setGpuTime(double const time)
         {
             std::scoped_lock const sl(lock);
-            timings.gpu = time;
+            timings.gpu[timings.numGpuTimes++ % historySize] = static_cast<float>(time);
         }
 
         void draw(VZGraphics& g, Rectangle<int> const area, RendererType const type) const
         {
-            auto const t = [this] {
+            auto t = [this] {
                 std::scoped_lock const sl(lock);
                 return timings;
             }();
@@ -746,6 +746,11 @@ private:
 
             auto const lastRender = static_cast<double>(t.render[(t.numFrames - 1) % historySize]);
             auto const [fastest, slowest] = std::minmax_element(t.render.begin(), t.render.begin() + numTimes);
+
+            // The time of a single frame says little, because other apps use the GPU as well
+            auto const gpuTimes = std::span(t.gpu).first(std::min<uint64_t>(t.numGpuTimes, historySize));
+            std::sort(gpuTimes.begin(), gpuTimes.end());
+            auto const gpuMedian = gpuTimes.empty() ? 0.0 : static_cast<double>(gpuTimes[gpuTimes.size() / 2]);
 
             auto bounds = area.toFloat();
             g.fillRoundedRectangle(bounds, 5.0f, Colour(0xff18181c), Colour(0xff3c3c42));
@@ -769,12 +774,13 @@ private:
             drawRow("Render min", milliseconds(*fastest));
             drawRow("Render max", milliseconds(*slowest));
             drawRow("Render CPU", percentage(lastRender));
-            drawRow("GPU time", t.gpu ? milliseconds(*t.gpu) : "-");
-            drawRow("GPU", t.gpu ? percentage(*t.gpu) : "-");
+            drawRow("GPU median", gpuTimes.empty() ? "-" : milliseconds(gpuMedian));
+            drawRow("GPU max", gpuTimes.empty() ? "-" : milliseconds(gpuTimes.back()));
+            drawRow("GPU", gpuTimes.empty() ? "-" : percentage(gpuMedian));
             drawRow("Prepare", t.prepare ? milliseconds(*t.prepare) : "-");
             drawRow("Prepare CPU", t.prepare ? percentage(*t.prepare) : "-");
             drawRow("Vsync", framesPerSecond(t.refresh));
-            drawRow("Max", framesPerSecond(std::max({ t.refresh, lastRender, t.gpu.value_or(0.0) })));
+            drawRow("Max", framesPerSecond(std::max({ t.refresh, lastRender, gpuMedian })));
 
             auto const graph = bounds.withTrimmedTop(6.0f);
             g.setColour(Colour(0xff2a2a2f));
@@ -814,10 +820,10 @@ private:
         static constexpr int historySize = 96;
 
         struct Timings {
-            std::array<float, historySize> render {}; // the last ones, in a circle
-            uint64_t numFrames = 0;
+            std::array<float, historySize> render {}, gpu {}; // the last ones, in a circle
+            uint64_t numFrames = 0, numGpuTimes = 0; // not every renderer has GPU times
             double refresh = 0.0;
-            std::optional<double> prepare, gpu; // not every renderer has these
+            std::optional<double> prepare; // not every renderer has this
         };
 
         Component& surface;
