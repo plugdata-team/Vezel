@@ -345,6 +345,18 @@ void testPathCache()
         expect(backend.drawn.size() > expected.size() && std::memcmp(expected.data(), backend.drawn.data(), expected.size() * sizeof(VZPathPoint)) == 0, "A path in the cache was overwritten");
     }
     expect(numUploaded > static_cast<int64_t>(backend.memory.size()) * 3, "This test doesn't use all of the memory");
+
+    draw({}, [](VZGraphics& g) {
+        VZPath wave;
+        wave.startNewSubPath(0.0f, 0.0f);
+        for (int x = 1; x < 100000; ++x)
+            wave.lineTo(static_cast<float>(x) * 0.004f, static_cast<float>(x % 7) * 50.0f);
+        g.strokePath(wave, VZStroke(1.0f));
+    });
+    auto const largest = backend.memory.size();
+    for (int i = 0; i < 1200; ++i) // not at the same place, because then it only draws the pixels that it kept
+        draw(VZTransform::translation(200.0f + static_cast<float>(i) * 0.013f, 200.0f), drawShape);
+    expect(backend.memory.size() < largest && backend.drawn.size() == expected.size() && std::memcmp(expected.data(), backend.drawn.data(), expected.size() * sizeof(VZPathPoint)) == 0, "The memory for points doesn't get smaller, or a shape changes when it does");
 }
 
 void testGradients()

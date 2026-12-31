@@ -99,7 +99,7 @@ struct TestBackend final : VZBackend {
         return {};
     }
 
-    void growPoints(int capacity) override
+    void resizePoints(int capacity) override
     {
         std::vector<VZPathPoint> newMemory(static_cast<size_t>(capacity));
         movePoints(newMemory.data(), capacity);

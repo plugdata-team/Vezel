@@ -528,7 +528,7 @@ private:
     }
 
     // A shader can only read textures here, not buffers
-    void growPoints(int const capacity) override
+    void resizePoints(int const capacity) override
     {
         std::vector<VZPathPoint> newPoints(static_cast<size_t>(capacity));
         movePoints(newPoints.data(), capacity);

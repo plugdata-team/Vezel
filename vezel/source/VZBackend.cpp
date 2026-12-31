@@ -142,6 +142,7 @@ enum {
 };
 }
 
+
 struct VZScissor {
     static constexpr float unlimited = 1.0e6f;
 
@@ -235,6 +236,7 @@ struct VZGeometry {
         return getFirstPoint(numParts);
     }
 };
+
 
 // How a frame gets to the screen:
 //
@@ -434,6 +436,7 @@ public:
         if (geometry.address < oldestPoint || geometry.address + static_cast<uint64_t>(pointCapacity) <= nextPoint)
             return false;
 
+        numUsedPoints += static_cast<uint64_t>(geometry.getNumPoints());
         // It's about to be overwritten, so give it a new place
         if (geometry.address + static_cast<uint64_t>(pointCapacity / 2) <= nextPoint) {
             auto const* const source = points + getIndex(geometry.address);
@@ -668,7 +671,7 @@ protected:
     }
 
     // Has to call movePoints() with new memory for this many points
-    virtual void growPoints(int capacity) = 0;
+    virtual void resizePoints(int capacity) = 0;
 
     // Returns the uniforms to write to and the index of the call, and fills in where they are
     virtual std::pair<Uniforms&, int> addUniforms(Batch& batch) = 0;
@@ -718,10 +721,10 @@ protected:
         return viewSize[1] / static_cast<float>(framebufferBounds.getHeight());
     }
 
-    // Moves everything that is still there to a larger piece of memory
+    // Moves everything that is still there to another piece of memory
     void movePoints(VZPathPoint* const target, int const capacity)
     {
-        jassert(std::has_single_bit(static_cast<unsigned>(capacity)) && capacity > pointCapacity);
+        jassert(std::has_single_bit(static_cast<unsigned>(capacity)) && (capacity > pointCapacity || oldestPoint == nextPoint));
         if (nextPoint > oldestPoint + static_cast<uint64_t>(pointCapacity))
             oldestPoint = nextPoint - static_cast<uint64_t>(pointCapacity);
 
@@ -734,6 +737,24 @@ protected:
         points = target;
         pointCapacity = capacity;
         uploadedPoint = oldestPoint;
+    }
+
+    // Uses less memory again if no frame needed much of it for a while. All shapes have to be stored again after that
+    void shrinkPoints()
+    {
+        mostUsedPoints = std::max(mostUsedPoints, numUsedPoints + nextPoint - firstPointOfFrame);
+        numUsedPoints = 0;
+        if (++numFramesOfPoints < 600)
+            return;
+
+        // A frame can use 1/8 of it, so this leaves space for twice as much
+        auto const capacity = std::max(std::bit_ceil(mostUsedPoints * 16), static_cast<uint64_t>(minPointCapacity));
+        mostUsedPoints = 0;
+        numFramesOfPoints = 0;
+        if (capacity <= static_cast<uint64_t>(pointCapacity / 4)) {
+            oldestPoint = nextPoint;
+            resizePoints(static_cast<int>(capacity));
+        }
     }
 
     // Calls the function with the first index and the number of points, for everything that was added since the last time
@@ -873,6 +894,7 @@ protected:
         calls.clear();
         covers.clear();
         numLayers = 0;
+        shrinkPoints();
         firstPointOfFrame = nextPoint;
     }
 
@@ -910,6 +932,7 @@ protected:
     int tileGeneration = 0, framesUntilTilesReset = 0;
     std::chrono::steady_clock::time_point lastTilesReset;
     int maxPointCapacity = 1 << 24; // the shaders can't count further with floats, or with the 24 bits that a cell has for it
+    static constexpr int minPointCapacity = 1 << 16;
     int pointCapacity = 0;
 
 private:
@@ -964,7 +987,7 @@ private:
                 if (address + n - firstPointOfFrame <= static_cast<uint64_t>(pointCapacity / 8) || pointCapacity == maxPointCapacity)
                     break;
             }
-            growPoints(std::min(std::max(pointCapacity * 2, 1 << 16), maxPointCapacity));
+            resizePoints(std::min(std::max(pointCapacity * 2, minPointCapacity), maxPointCapacity));
         }
         nextPoint = address + n;
         return points + getIndex(address);
@@ -1243,10 +1266,12 @@ private:
 
     // The GPU can still be reading the points of earlier frames while we write new ones, so those can't end up in the same place. Nothing
     // has to wait for that, because there's always enough distance between them:
-    // - One frame adds at most 1/8 of the capacity, otherwise the buffer grows (until maxPointCapacity)
+    // - One frame adds at most 1/8 of the capacity, otherwise the buffer grows (until maxPointCapacity). shrinkPoints() starts with new memory
     // - keep() copies a shape that is still in use to the front once it's half of the capacity behind, long before it gets overwritten
     VZPathPoint* points = nullptr; // a ring buffer, the addresses keep counting
     uint64_t nextPoint = 1, oldestPoint = 1, uploadedPoint = 1, firstPointOfFrame = 1;
+    uint64_t numUsedPoints = 0, mostUsedPoints = 0; // by shapes from earlier frames in this one, and by any of the last frames
+    int numFramesOfPoints = 0;
     std::vector<VZPathPoint> keptPoints;
 
     std::atomic<int> lastImage = 0;

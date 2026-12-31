@@ -531,7 +531,7 @@ private:
         encoder = nil;
     }
 
-    void growPoints(int const capacity) override
+    void resizePoints(int const capacity) override
     {
         Owned<id<MTLBuffer>> const buffer([device newBufferWithLength:capacity * sizeof(VZPathPoint) options:MTLResourceStorageModeShared]);
         movePoints(static_cast<VZPathPoint*>([buffer contents]), capacity);
