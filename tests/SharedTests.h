@@ -386,6 +386,17 @@ void testGradients()
         g.fillRect(VZRectangle<int>(0, 0, 100, 100));
     });
     expect(std::abs(getBackend(radial).uniforms.extent[0] - 20.0f) < 0.01f, "A radial gradient has the wrong size");
+
+    // A start circle with a different centre
+    auto const conical = drawFrame([](VZGraphics& g) {
+        VZGradient gradient(red, { 30.0f, 60.0f }, blue, { 50.0f, 60.0f }, true);
+        gradient.startRadius = 5.0f;
+        gradient.endRadius = 40.0f;
+        g.setGradientFill(gradient);
+        g.fillRect(VZRectangle<int>(0, 0, 100, 100));
+    });
+    auto const& uniforms = getBackend(conical).uniforms;
+    expect(uniforms.extent[0] == 20.0f && uniforms.extent[1] == 0.0f && uniforms.values0[0] == 5.0f && uniforms.values0[1] == 35.0f, "A gradient ignores its start circle");
 #endif
 }
 

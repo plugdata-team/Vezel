@@ -68,10 +68,11 @@ precision highp int;
 #define DASHED_LINE 8
 #define GRADIENT_TEXT 9
 #define COLOUR_RAMP 10
-#define PIXEL_IMAGE 11
-#define LAYER 12
-#define SHADOW 13
-#define CUSTOM 14 // and everything after it
+#define CONICAL_RAMP 11
+#define PIXEL_IMAGE 12
+#define LAYER 13
+#define SHADOW 14
+#define CUSTOM 15 // and everything after it
 
 // Mirrors VZTransform, with padding
 struct Transform {
@@ -695,6 +696,23 @@ float getGradientPosition()
     return clamp(sdRoundedRect(paintPos, uniforms.extent, uniforms.values.x) / uniforms.values.y + 0.5f, 0.0f, 1.0f);
 }
 
+// Where the largest circle between the first and the last one goes through this pixel, or -1 if there is none
+float getConicalPosition()
+{
+    vec2 d = uniforms.extent; // between the centres
+    float radius = uniforms.values.x, growth = uniforms.values.y;
+    float a = dot(d, d) - growth * growth, b = dot(paintPos, d) + radius * growth, c = dot(paintPos, paintPos) - radius * radius;
+    float root = b * b - a * c;
+    if (root < 0.0f)
+        return -1.0f;
+    root = sqrt(root);
+    vec2 t = abs(a) < 1e-4f * dot(d, d) ? vec2(c / (2.0f * b)) : vec2(b + root, b - root) / a;
+    t = vec2(max(t.x, t.y), min(t.x, t.y));
+    if (radius + t.x * growth >= 0.0f)
+        return clamp(t.x, 0.0f, 1.0f);
+    return radius + t.y * growth >= 0.0f ? clamp(t.y, 0.0f, 1.0f) : -1.0f;
+}
+
 // These are apart from the others, because more cases in one switch make everything slower
 vec4 getRareColour(int type, vec4 innerColour)
 {
@@ -705,6 +723,10 @@ vec4 getRareColour(int type, vec4 innerColour)
         return mix(innerColour, getColour(1), getGradientPosition()) * sampleGlyph(fringeCoord);
     case COLOUR_RAMP: // the image has a size of 256x256
         return textureLod(tex, vec2(getGradientPosition() * 255.0f + 0.5f, float(uniforms.colours[1]) + 0.5f) / 256.0f, 0.0f) * innerColour.a * strokeMask();
+    case CONICAL_RAMP: {
+        float position = getConicalPosition();
+        return position < 0.0f ? vec4(0.0f) : textureLod(tex, vec2(position * 255.0f + 0.5f, float(uniforms.colours[1]) + 0.5f) / 256.0f, 0.0f) * innerColour.a * strokeMask();
+    }
     case PIXEL_IMAGE:
         return texelFetch(tex, ivec2(clamp(paintPos, vec2(0.0f), extent - 1.0f)), 0) * innerColour.a * strokeMask();
     case LAYER: {

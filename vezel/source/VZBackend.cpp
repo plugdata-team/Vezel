@@ -70,6 +70,16 @@ inline std::pair<VZPoint<float>, float> getGradientCircle(VZGradient const& grad
     return { gradient.point1, gradient.point1.getDistanceFrom(gradient.point2) };
 }
 
+// JUCE ignores the start circle if both have the same centre or size
+inline bool hasStartCircle([[maybe_unused]] VZGradient const& gradient)
+{
+#if JUCE_MAJOR_VERSION != 8
+    return gradient.isRadial && gradient.endRadius >= 0.0f && gradient.point1.getDistanceFrom(gradient.point2) > 0.001f && std::abs(gradient.startRadius - gradient.endRadius) > 0.001f;
+#else
+    return false;
+#endif
+}
+
 // These are also the values that the fragment shaders switch on
 enum class VZPaintType : uint8_t {
     Gradient,
@@ -85,6 +95,7 @@ enum class VZPaintType : uint8_t {
     // The shaders get these as an image, with the actual type as the last colour
     GradientText,
     ColourRamp, // any other gradient, `ramp` is the row of its image
+    ConicalRamp, // the same, between two circles with different centres. The extent is from the first to the second centre
     PixelImage, // without smoothing
     Layer, // everything is in pixels
     Shadow, // the texture coordinates are a position in the image

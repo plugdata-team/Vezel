@@ -1924,7 +1924,17 @@ struct VZRenderer::Impl final {
         paint.innerColour = gradient.getColour(0).withMultipliedAlpha(opacity);
         paint.outerColour = gradient.getColour(lastColour).withMultipliedAlpha(opacity);
 
-        if (gradient.isRadial) {
+        auto const isConical = hasStartCircle(gradient);
+        if (isConical) {
+#if JUCE_MAJOR_VERSION != 8
+            auto const difference = gradient.point2 - gradient.point1;
+            paint.transform = VZTransform::translation(gradient.point1);
+            paint.extent[0] = difference.x;
+            paint.extent[1] = difference.y;
+            paint.radius = gradient.startRadius;
+            paint.feather = gradient.endRadius - gradient.startRadius;
+#endif
+        } else if (gradient.isRadial) {
             // A circle, with an edge that is so soft that it reaches from the middle to the end of the gradient
             auto const [centre, radius] = getGradientCircle(gradient);
             paint.transform = VZTransform::translation(centre);
@@ -1942,8 +1952,8 @@ struct VZRenderer::Impl final {
             paint.extent[1] = large + length * 0.5f;
         }
         paint.transform = paint.transform.followedBy(transform);
-        if (gradient.getNumColours() > 2 || gradient.getColourPosition(0) > 0.0 || gradient.getColourPosition(lastColour) < 1.0) {
-            paint.type = VZPaintType::ColourRamp;
+        if (isConical || gradient.getNumColours() > 2 || gradient.getColourPosition(0) > 0.0 || gradient.getColourPosition(lastColour) < 1.0) {
+            paint.type = isConical ? VZPaintType::ConicalRamp : VZPaintType::ColourRamp;
             paint.innerColour = VZColours::white.withAlpha(opacity);
             auto const ramp = colourRamps.getRamp(gradient);
             paint.ramp = ramp.row;

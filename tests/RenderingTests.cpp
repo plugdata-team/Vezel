@@ -481,6 +481,7 @@ public:
     struct Difference {
         int numMissing = 0; // pixels that JUCE fills completely
         int numExtra = 0; // pixels that JUCE leaves empty, or that get drawn twice
+        int numDifferent = 0; // by more than 3%
         double brightness = 0.0; // of everything together, 1 is the same as JUCE
     };
 
@@ -500,6 +501,7 @@ public:
                 auto const value = image.getPixelAt(x, y).getRed() / alpha, expectedValue = expected.getPixelAt(x, y).getRed() / alpha;
                 result.numMissing += expectedValue > 252.0f && value < 191.0f;
                 result.numExtra += value > (expectedValue == 0.0f ? 64.0f : 280.0f);
+                result.numDifferent += std::abs(value - expectedValue) > 8.0f;
                 sum += value;
                 expectedSum += expectedValue;
             }
@@ -657,6 +659,27 @@ void testPartialRecordings(PixelTest& test)
     }
 }
 
+#if JUCE_MAJOR_VERSION >= 9
+void testStartCircles(PixelTest& test)
+{
+    struct Circle {
+        float x, y, radius;
+    };
+    // Inside of each other, touching, next to each other, and then the same with the largest one first
+    for (auto const& [start, end] : { std::pair<Circle, Circle> { { 160, 180, 20 }, { 200, 200, 150 } }, { { 200, 200, 0 }, { 280, 200, 80 } }, { { 100, 100, 20 }, { 280, 260, 60 } }, { { 200, 200, 150 }, { 160, 180, 20 } }, { { 280, 260, 60 }, { 100, 100, 20 } } }) {
+        auto const difference = test.compareWithJUCE([&](auto& g) {
+            ColourGradient gradient(Colours::white, start.x, start.y, Colour(0xff202020), end.x, end.y, true);
+            gradient.addColour(0.4, Colour(0xff808080));
+            gradient.startRadius = start.radius;
+            gradient.endRadius = end.radius;
+            g.setGradientFill(gradient);
+            g.fillRect(Rectangle<int>(0, 0, 400, 400));
+        });
+        expect(difference.numDifferent < 800, "A gradient with a start circle looks different in JUCE");
+    }
+}
+#endif
+
 void testPixels()
 {
     std::vector<std::pair<char const*, std::function<OffscreenBackend()>>> const backends {
@@ -677,6 +700,9 @@ void testPixels()
         PixelTest test(std::move(backend));
         testUnevenStrokes(test);
         testPartialRecordings(test);
+#if JUCE_MAJOR_VERSION >= 9
+        testStartCircles(test);
+#endif
         if (failures > numFailures)
             std::cerr << "That was with " << name << '\n';
     }

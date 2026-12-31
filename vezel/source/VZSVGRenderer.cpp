@@ -343,6 +343,15 @@ private:
         return VZTransform::translation(-source.getX(), -source.getY()).scaled(target.getWidth() / source.getWidth(), target.getHeight() / source.getHeight()).translated(target.getPosition());
     }
 
+    static std::string getStartRadius([[maybe_unused]] VZGradient const& gradient)
+    {
+#if JUCE_MAJOR_VERSION != 8
+        if (hasStartCircle(gradient) && gradient.startRadius > 0.0f)
+            return attribute("fr", number(gradient.startRadius, 5));
+#endif
+        return {};
+    }
+
     std::string getFill(char const* property)
     {
         auto const& fill = state().fill;
@@ -356,7 +365,7 @@ private:
             auto const type = std::string(gradient.isRadial ? "radialGradient" : "linearGradient");
             auto definition = "<" + type + attribute("id", id) + " gradientUnits=\"userSpaceOnUse\"";
             if (auto const [centre, radius] = getGradientCircle(gradient); gradient.isRadial)
-                definition += attribute("cx", number(centre.x, 5)) + attribute("cy", number(centre.y, 5)) + attribute("r", number(radius, 5)) + attribute("fx", number(start.x, 5)) + attribute("fy", number(start.y, 5));
+                definition += attribute("cx", number(centre.x, 5)) + attribute("cy", number(centre.y, 5)) + attribute("r", number(radius, 5)) + attribute("fx", number(start.x, 5)) + attribute("fy", number(start.y, 5)) + getStartRadius(gradient);
             else
                 definition += attribute("x1", number(start.x, 5)) + attribute("y1", number(start.y, 5)) + attribute("x2", number(end.x, 5)) + attribute("y2", number(end.y, 5));
             definition += (fill.transform.isIdentity() ? "" : getTransform(fill.transform, "gradientTransform")) + ">";
