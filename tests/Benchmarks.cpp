@@ -1384,6 +1384,7 @@ public:
     virtual FrameTimes draw(Scene const& scene, int frame, std::vector<Rectangle<int>> const& damage) = 0;
     virtual Image capture() = 0;
     virtual String getErrors() { return {}; }
+    virtual void prepare() { } // does what would otherwise happen during the first frames
 };
 
 // Draws with anything that has a LowLevelGraphicsContext. To compare with your own, see README.md
@@ -1543,6 +1544,13 @@ public:
     ~GPURenderer() override
     {
         offscreen.activate();
+    }
+
+    void prepare() override
+    {
+        offscreen.activate();
+        if (offscreen.finishShaders)
+            offscreen.finishShaders();
     }
 
     bool canDraw(Scene const& scene) const override
@@ -2647,6 +2655,7 @@ private:
             auto const start = getMilliseconds();
             if (auto renderer = type.create(scale)) {
                 std::cout << type.name << " starts in " << format(getMilliseconds() - start, 1) << " ms" << std::endl;
+                renderer->prepare();
                 renderers.push_back(std::make_unique<NamedRenderer>(type.name, std::move(renderer)));
             } else if (rendererNames.contains(type.name))
                 ConsoleApplication::fail(type.name + " doesn't work here");

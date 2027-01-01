@@ -13,6 +13,7 @@ struct OffscreenBackend {
     std::function<void()> finish; // waits for the GPU
     std::function<VZImage(int width, int height)> capture;
     std::function<VZString()> getErrors {}; // since the last time
+    std::function<void()> finishShaders {}; // the ones that a window doesn't wait for
 };
 
 #if VEZEL_GL && JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
@@ -82,6 +83,7 @@ OffscreenBackend createGLBackend(bool const canUseBufferTexture = true)
     if (!backend->isValid())
         return {};
 
+    auto const finishShaders = [backend = backend.get()] { backend->finishShaders(); };
     return {
         window,
         std::move(backend),
@@ -105,7 +107,8 @@ OffscreenBackend createGLBackend(bool const canUseBufferTexture = true)
             for (auto error = glGetError(); error != GL_NO_ERROR && errors.size() < 10; error = glGetError())
                 errors.addIfNotAlreadyThere("0x" + String::toHexString(static_cast<int>(error)));
             return errors.joinIntoString(" ");
-        }
+        },
+        finishShaders
     };
 }
 #endif

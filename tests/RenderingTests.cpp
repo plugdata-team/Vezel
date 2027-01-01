@@ -726,7 +726,13 @@ void testPixels()
         { "Metal", [] { return createMetalBackend(); } },
 #endif
 #if VEZEL_GL
-        { "OpenGL", [] { return createGLBackend(); } },
+        { "OpenGL", [] {
+             auto backend = createGLBackend();
+             if (backend.finishShaders)
+                 backend.finishShaders();
+             return backend;
+         } },
+        { "OpenGL while the driver makes the shaders", [] { return createGLBackend(); } },
 #endif
     };
     for (auto const& [name, create] : backends) {
@@ -910,12 +916,12 @@ void testShadows()
                 difference = std::max(difference, std::abs(parts.getPixelAt(x, y).getAlpha() - whole.getPixelAt(x, y).getAlpha()));
         return difference;
     };
-    VZGraphics::ShadowLayer const below[] = { { .radius = 8.0f, .opacity = 0.6f, .offset = { 0.0f, 6.0f } } }, sharp[] = { { .radius = 0.0f, .opacity = 0.5f, .offset = { 5.0f, 5.0f } } }, far[] = { { .radius = 4.0f, .opacity = 0.5f, .offset = { 14.0f, 14.0f } } };
+    VZGraphics::ShadowLayer const below[] = { { .radius = 8.0f, .opacity = 0.6f, .offset = { 0.0f, 6.0f } } }, sharp[] = { { .radius = 0.0f, .opacity = 0.5f, .offset = { 5.0f, 5.0f } } }, distant[] = { { .radius = 4.0f, .opacity = 0.5f, .offset = { 14.0f, 14.0f } } };
     expect(getDifference({ 30.0f, 30.0f, 300.0f, 45.0f }, 10.0f, layers, 1.0f) <= 5, "The shadow of a rectangle has seams");
     expect(getDifference({ 32.0f, 32.0f, 280.0f, 48.0f }, 10.0f, layers, 1.25f) <= 5, "The shadow of a rectangle has seams if the scale isn't a whole number");
     expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 20.0f, below, 1.0f) <= 5, "The shadow of a round shape with an offset has a step in the middle");
     expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 0.0f, sharp, 1.0f) == 0, "A shadow without a blur isn't a rectangle");
-    expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 12.0f, far, 1.0f) <= 5, "A shadow with a large offset is missing next to a round corner");
+    expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 12.0f, distant, 1.0f) <= 5, "A shadow with a large offset is missing next to a round corner");
 
     VZGraphics::ShadowLayer const smaller[] = { { .radius = 10.0f, .opacity = 0.5f, .offset = { 0.0f, 20.0f }, .spread = -18.0f } };
     expect(getDifference({ 30.0f, 30.0f, 100.0f, 40.0f }, 0.0f, smaller, 1.0f) <= 5, "A shadow that is much smaller than its rectangle is too dark");

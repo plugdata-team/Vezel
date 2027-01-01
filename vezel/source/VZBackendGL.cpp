@@ -77,6 +77,7 @@ void main()
 #endif
 )";
 
+static constexpr GLenum completionStatus = 0x91b1; // GL_COMPLETION_STATUS_KHR, which not all headers have
 #if !VEZEL_GLES
 static constexpr auto glslVersion = "#version 150 core\n";
 static constexpr GLint requiredMinorVersion = 2;
@@ -112,21 +113,18 @@ public:
         glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxBlockSize);
         callsPerBlock = std::min(maxBlockSize, 65536) / static_cast<int>(sizeof(Uniforms)) & ~15;
 
-        std::string error;
         bool const compiled = compileShaders(false, [&](std::string const& source) {
-            glDeleteProgram(normalShader.program);
-            normalShader = createShader(shaderSource = source, "", error = {});
-            return normalShader.program || !error.empty() ? error : "unknown error";
+            shaderSource = source;
+            glDeleteProgram(builtInShaders[PathShader].program);
+            startShader(PathShader);
+            return finishShader(PathShader);
         });
         if (!compiled)
             return;
 
-        pathShader = createShader(shaderSource, "#define PATHS\n", error);
-        singleShader = createShader(shaderSource, "#define SINGLE_CALL\n", error);
-        solidShader = createShader(shaderSource, "#define SOLID_COLOUR\n", error);
-        opaqueShader = createShader(shaderSource, "#define OPAQUE_AREAS\n", error);
-        blitProgram = createProgram(blitShaderSource, {}, { "position" }, error);
-        if (!error.empty()) {
+        startShader(OpaqueShader);
+        blitProgram = startProgram(blitShaderSource, {});
+        if (auto const error = finishShader(OpaqueShader) + getError(blitProgram); !error.empty()) {
             writeToLog("Vezel: failed to compile OpenGL shaders: " + error);
             return;
         }
@@ -153,12 +151,16 @@ public:
 
         constexpr uint32_t transparent = 0;
         emptyTexture = createTexture(VZPixelFormat::ARGB, 1, 1, 0, &transparent);
+        canCompileInBackground = startCompilerThreads();
     }
 
     ~GLBackend() override
     {
-        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, simpleShaders[0].program, simpleShaders[1].program, simpleShaders[2].program, solidShader.program, opaqueShader.program, effectShader.program, blitProgram })
+        for (auto const& shader : builtInShaders)
+            glDeleteProgram(shader.program);
+        for (auto const program : newPrograms)
             glDeleteProgram(program);
+        glDeleteProgram(blitProgram);
         for (auto const buffer : { indexBuffer, uniformBuffer.id, blitBuffer, pointBuffer })
             glDeleteBuffers(1, &buffer);
         for (auto const array : { vertexArray, blitVertexArray })
@@ -176,6 +178,18 @@ public:
     bool isValid() const
     {
         return emptyTexture.texture != 0;
+    }
+
+    // For tests and benchmarks, so they don't depend on when the driver is ready
+    void finishShaders()
+    {
+        for (int i = 0; i < NumShaders; i++) {
+            auto const type = static_cast<ShaderType>(i);
+            if (needsShader(type))
+                startShader(type);
+            if (newPrograms[type])
+                addShader(type);
+        }
     }
 
     void createImage(int const image, VZPixelFormat const format, int const width, int const height, int const flags, void const* data) override
@@ -299,13 +313,10 @@ public:
             uniformBuffer.upload(GL_UNIFORM_BUFFER, uniforms.data(), uniforms.size() * sizeof(Uniforms), numBlocks * blockSize);
 
             arrange(areas);
-            if (std::exchange(hasDrawn, true))
-                createSimpleShader();
+            updateShaders();
             uploadPointTexture();
             glBindVertexArray(vertexArray);
 
-            if (!effects.empty() && !effectShader.program)
-                createEffectShader();
             drawLayers([&](Pass const& pass, bool const shouldClear) {
                 VZRectangle<int> const bounds(pass.width, pass.height);
                 bindLayerFramebuffer(findImage(pass.image)->texture);
@@ -383,7 +394,8 @@ private:
 
     struct Shader {
         GLuint program = 0;
-        GLint view = -1, texture = -1, singleCall = -1, colour = -1, points = -1, firstChunk = -1, firstArea = -1;
+        bool hasFailed = false;
+        GLint view = -1, texture = -1, singleCall = -1, colour = -1, points = -1, firstChunk = -1, firstArea = -1, secondTexture = -1, effectValues = -1;
     };
 
     struct Buffer {
@@ -402,15 +414,28 @@ private:
         }
     };
 
-    Shader createShader(std::string const& source, std::string const& option, std::string& error) const
+    enum ShaderType { PathShader, OpaqueShader, NormalShader, SingleShader, SolidShader, SimpleShader, SimplePathShader, SimpleSingleShader, EffectShader, NumShaders };
+
+    void startShader(ShaderType const type)
     {
-        auto const program = createProgram(source.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + (pointTarget != GL_TEXTURE_2D ? "#define POINT_BUFFER\n" : "") + getDriverOptions() + option, {}, error);
-        if (!program)
-            return {};
+        static constexpr char const* options[] = { "#define PATHS\n", "#define OPAQUE_AREAS\n", "", "#define SINGLE_CALL\n", "#define SOLID_COLOUR\n", "#define SIMPLE\n", "#define SIMPLE\n#define PATHS\n", "#define SIMPLE\n#define SINGLE_CALL\n", "#define EFFECTS\n" };
+        newPrograms[type] = startProgram(shaderSource.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + (pointTarget != GL_TEXTURE_2D ? "#define POINT_BUFFER\n" : "") + getDriverOptions() + options[type]);
+    }
+
+    // Waits for the driver if it isn't ready, and returns what's wrong with the shader
+    std::string finishShader(ShaderType const type)
+    {
+        auto const program = std::exchange(newPrograms[type], 0);
+        auto& shader = builtInShaders[type] = {};
+        if (auto const error = getError(program); !error.empty()) {
+            glDeleteProgram(program);
+            shader.hasFailed = true; // so it doesn't try again in every frame
+            return error;
+        }
 
         if (auto const block = glGetUniformBlockIndex(program, "Calls"); block != GL_INVALID_INDEX)
             glUniformBlockBinding(program, block, 0);
-        return {
+        shader = {
             .program = program,
             .view = glGetUniformLocation(program, "view"),
             .texture = glGetUniformLocation(program, "tex"),
@@ -418,8 +443,11 @@ private:
             .colour = glGetUniformLocation(program, "solidColour"),
             .points = glGetUniformLocation(program, "points"),
             .firstChunk = glGetUniformLocation(program, "firstChunk"),
-            .firstArea = glGetUniformLocation(program, "firstArea")
+            .firstArea = glGetUniformLocation(program, "firstArea"),
+            .secondTexture = glGetUniformLocation(program, "tex2"),
+            .effectValues = glGetUniformLocation(program, "values")
         };
+        return {};
     }
 
     static char const* getDriverOptions()
@@ -435,59 +463,57 @@ private:
         return "";
     }
 
-    // Compiling this can take a while, so it only happens when something needs it
-    void createEffectShader()
-    {
-        std::string error;
-        effectShader = createShader(shaderSource, "#define EFFECTS\n", error);
-        if (!effectShader.program)
-            writeToLog("Vezel: failed to compile the OpenGL shader for effects: " + error);
-
-        glUseProgram(effectShader.program);
-        glUniform1i(glGetUniformLocation(effectShader.program, "tex2"), 2);
-        effectValues = glGetUniformLocation(effectShader.program, "values");
-    }
-
-    static GLuint createProgram(char const* source, std::string const& defines, std::initializer_list<char const*> attributes, std::string& error)
+    static GLuint startProgram(char const* source, std::string const& defines)
     {
         auto const program = glCreateProgram();
-        GLint success = GL_TRUE;
-        GLchar log[1024] = "";
-
         for (auto const type : { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER }) {
             char const* sources[] = { glslVersion, defines.c_str(), type == GL_VERTEX_SHADER ? "#define VERTEX_SHADER\n" : "#define FRAGMENT_SHADER\n", source };
             auto const shader = glCreateShader(type);
             glShaderSource(shader, static_cast<GLsizei>(std::size(sources)), sources, nullptr);
             glCompileShader(shader);
+            glAttachShader(program, shader);
+            glDeleteShader(shader);
+        }
+
+        glBindAttribLocation(program, 0, "position"); // only blitShaderSource has one
+        glLinkProgram(program);
+        return program;
+    }
+
+    static std::string getError(GLuint const program)
+    {
+        GLint success = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &success);
+        if (success)
+            return {};
+
+        GLchar log[1024] = "";
+        GLuint shaders[2] {};
+        GLsizei numShaders = 0;
+        glGetAttachedShaders(program, 2, &numShaders, shaders);
+        for (auto const shader : std::span(shaders, static_cast<size_t>(numShaders))) {
             glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
             if (!success) {
                 glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-                error = log;
-            }
-            glAttachShader(program, shader);
-            glDeleteShader(shader);
-            if (!success)
-                break;
-        }
-
-        if (success) {
-            GLuint index = 0;
-            for (auto const* attribute : attributes)
-                glBindAttribLocation(program, index++, attribute);
-
-            glLinkProgram(program);
-            glGetProgramiv(program, GL_LINK_STATUS, &success);
-            if (!success) {
-                glGetProgramInfoLog(program, sizeof(log), nullptr, log);
-                error = log;
+                return *log ? log : "unknown error";
             }
         }
+        glGetProgramInfoLog(program, sizeof(log), nullptr, log);
+        return *log ? log : "unknown error";
+    }
 
-        if (success)
-            return program;
-
-        glDeleteProgram(program);
-        return 0;
+    // Mesa has this extension too, but a window still has to wait there
+    static bool startCompilerThreads()
+    {
+#if JUCE_WINDOWS
+        using Function = void(KHRONOS_APIENTRY*)(GLuint);
+        auto const setMaxThreads = reinterpret_cast<Function>(juce::OpenGLHelpers::getExtensionFunction("glMaxShaderCompilerThreadsKHR"));
+        if (setMaxThreads && hasExtension("GL_KHR_parallel_shader_compile")) {
+            setMaxThreads(0xffffffff); // without this, NVIDIA's driver waits for all shaders if you ask whether one is ready
+            return true;
+        }
+#endif
+        return false;
     }
 
     static bool hasExtension(std::string_view const name)
@@ -674,15 +700,9 @@ private:
     {
         auto const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
         glViewport(0, 0, bounds.getWidth(), bounds.getHeight());
-        for (auto const* shader : { &effectShader, &opaqueShader, &solidShader, &singleShader, &pathShader, &simpleShaders[0], &simpleShaders[1], &simpleShaders[2], &normalShader }) {
-            if (!shader->program)
-                continue;
-
-            glUseProgram(shader->program);
-            glUniform1i(shader->texture, 0);
-            glUniform1i(shader->points, 1);
-            glUniform4f(shader->view, width * getPixelWidth(), height * getPixelHeight(), 1.0f / width, 1.0f / height);
-        }
+        for (auto const& shader : builtInShaders)
+            if (shader.program)
+                useShader(shader, width * getPixelWidth(), height * getPixelHeight(), 1.0f / width, 1.0f / height);
 
         if (pass.usesDepth)
             startDepthTest(bounds.getWidth(), bounds.getHeight());
@@ -769,57 +789,78 @@ private:
     {
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
-        glUseProgram(opaqueShader.program);
-        glUniform1i(opaqueShader.firstArea, firstPoint);
+        glUseProgram(builtInShaders[OpaqueShader].program);
+        glUniform1i(builtInShaders[OpaqueShader].firstArea, firstPoint);
         glDrawElements(GL_TRIANGLES, numAreas * 6, GL_UNSIGNED_SHORT, reinterpret_cast<void*>(getFirstIndex({ .chunkSize = maxChunkSize }) * sizeof(uint16_t)));
         glDepthMask(GL_FALSE); // everything after this only gets tested
         bound.blendMode.reset();
         bound.program = 0;
     }
 
-    // The index of the simple shader that can draw this, or -1
-    static int getSimpleShader(Batch const& batch)
+    static void useShader(Shader const& shader, float const width, float const height, float const pixelWidth, float const pixelHeight)
     {
-        if (!batch.isSimple || batch.solidColour)
-            return -1;
-        return batch.singleCall >= 0 ? 2 : batch.hasPaths ? 1 : 0;
+        glUseProgram(shader.program);
+        glUniform1i(shader.texture, 0);
+        glUniform1i(shader.points, 1);
+        glUniform1i(shader.secondTexture, 2);
+        glUniform4f(shader.view, width, height, pixelWidth, pixelHeight);
     }
 
-    // The other shaders can draw everything too, so a window doesn't have to wait for these before it opens. This makes at most one in every frame
-    void createSimpleShader()
+    // The fastest shader that can draw this
+    static ShaderType getBestShader(Batch const& batch)
     {
-        static constexpr char const* options[] = { "#define SIMPLE\n", "#define SIMPLE\n#define PATHS\n", "#define SIMPLE\n#define SINGLE_CALL\n" };
+        if (batch.effect >= 0)
+            return EffectShader;
+        if (batch.solidColour)
+            return SolidShader;
+        if (batch.singleCall >= 0)
+            return batch.isSimple ? SimpleSingleShader : SingleShader;
+        if (batch.hasPaths)
+            return batch.isSimple ? SimplePathShader : PathShader;
+        return batch.isSimple ? SimpleShader : NormalShader;
+    }
+
+    // The shader for paths can draw everything except effects, so that's the only one a window has to wait for. Every one of them can take
+    // half a second, so the driver makes the others in the background if it can, one at a time
+    void updateShaders()
+    {
+        for (int type = 0; type < NumShaders; type++) {
+            GLint isReady = GL_FALSE;
+            if (newPrograms[type])
+                glGetProgramiv(newPrograms[type], completionStatus, &isReady);
+            if (isReady)
+                addShader(static_cast<ShaderType>(type));
+        }
+
+        bool hasStarted = std::ranges::any_of(newPrograms, [](GLuint const program) { return program != 0; });
         for (auto const& pass : passes) {
             for (auto const& batch : pass.batches) {
-                if (auto const index = getSimpleShader(batch); index >= 0 && !simpleShaders[index].program) {
-                    simpleShaders[index] = createShaderLater(options[index]);
-                    return;
-                }
+                auto const type = getBestShader(batch);
+                auto const canWait = canCompileInBackground && type != EffectShader;
+                if (!needsShader(type) || (canWait && std::exchange(hasStarted, true)))
+                    continue;
+                startShader(type);
+                if (!canWait)
+                    addShader(type);
             }
         }
     }
 
-    Shader createShaderLater(char const* const option)
+    bool needsShader(ShaderType const type) const
     {
-        if (shaderSource.empty())
-            return {};
+        return !builtInShaders[type].program && !builtInShaders[type].hasFailed && !newPrograms[type];
+    }
 
-        std::string error;
-        auto const shader = createShader(shaderSource, option, error);
-        if (!error.empty()) {
+    void addShader(ShaderType const type)
+    {
+        if (auto const error = finishShader(type); !error.empty())
             writeToLog("Vezel: failed to compile an OpenGL shader: " + error);
-            shaderSource = {}; // so it doesn't try again in every frame
-        }
-        return shader;
     }
 
     Shader const& getShader(Batch const& batch) const
     {
-        if (batch.effect >= 0)
-            return effectShader;
-        if (auto const index = getSimpleShader(batch); index >= 0 && simpleShaders[index].program)
-            return simpleShaders[index];
-        return batch.solidColour ? solidShader : batch.singleCall >= 0 ? singleShader : batch.hasPaths ? pathShader : normalShader;
+        auto const& best = builtInShaders[getBestShader(batch)];
+        return best.program || batch.effect >= 0 ? best : builtInShaders[PathShader];
     }
 
     void draw(Batch const& batch) override
@@ -833,7 +874,7 @@ private:
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D, secondImage ? secondImage->texture : emptyTexture.texture);
             glActiveTexture(GL_TEXTURE0);
-            glUniform4fv(effectValues, static_cast<GLsizei>(effect.numValues), &effect.values[0].x);
+            glUniform4fv(shader.effectValues, static_cast<GLsizei>(effect.numValues), &effect.values[0].x);
         } else if (batch.singleCall >= 0) {
             glUniform1i(shader.singleCall, batch.singleCall);
         }
@@ -853,11 +894,10 @@ private:
 
     static constexpr int pointsPerRow = 2048; // every GPU supports textures that are this wide
 
-    Shader normalShader, pathShader, singleShader, solidShader, opaqueShader, effectShader;
-    Shader simpleShaders[3]; // faster versions of the first three, that can only draw colours, layers and tiles
+    std::array<Shader, NumShaders> builtInShaders; // the simple ones can only draw colours, layers and tiles
+    std::array<GLuint, NumShaders> newPrograms {}; // that the driver is still compiling
+    bool canCompileInBackground = false;
     std::string shaderSource;
-    bool hasDrawn = false;
-    GLint effectValues = -1;
     Buffer uniformBuffer;
     GLuint vertexArray = 0, indexBuffer = 0;
     GLenum pointTarget = GL_TEXTURE_2D; // or GL_TEXTURE_BUFFER, then the texture reads from pointBuffer
