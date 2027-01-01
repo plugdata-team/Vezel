@@ -38,7 +38,7 @@ else()
     add_subdirectory(vezel)
 endif()
 
-option(VEZEL_BUILD_EXAMPLE "Build the example app" ${PROJECT_IS_TOP_LEVEL})
+option(VEZEL_BUILD_EXAMPLE "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 if(VEZEL_BUILD_EXAMPLE)
     add_subdirectory(example)
 endif()

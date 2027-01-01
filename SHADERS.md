@@ -43,4 +43,4 @@ Metal knows the GLSL names `vec2`, `vec3`, `vec4`, `ivec4`, `mat2` and `mat3`, s
 | `sdSegment(position, a, b)` | Distance to a line |
 | `getDashes(position, period, size)` | Dashes with round ends, for strokes |
 
-[PlugdataShaders.h](example/PlugdataShaders.h) has bigger examples: a connection cord, object flags and corner handles.
+[demo.h](example/demo.h) has bigger examples: northern lights, a planet, neon knobs and glowing cables.

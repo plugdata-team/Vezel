@@ -1,17 +1,29 @@
-if(NOT VEZEL_JUCE)
+if(VEZEL_JUCE)
+    juce_add_gui_app(example_juce PRODUCT_NAME "Vezel" BUNDLE_ID "com.vezel.example")
+    target_sources(example_juce PRIVATE example_juce.cpp)
+    target_compile_features(example_juce PRIVATE cxx_std_20)
+    target_compile_definitions(example_juce PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(example_juce PRIVATE vezel_juce PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
     return()
 endif()
 
-juce_add_gui_app(VezelExample PRODUCT_NAME "Vezel Example" BUNDLE_ID "com.vezel.example")
+if(NOT VEZEL_FREETYPE)
+    message(STATUS "Skips the examples, because they need VEZEL_FREETYPE for their text")
+    return()
+endif()
 
-target_sources(VezelExample PRIVATE Main.cpp)
-target_compile_features(VezelExample PRIVATE cxx_std_20)
-target_compile_definitions(VezelExample PRIVATE
-    JUCE_WEB_BROWSER=0
-    JUCE_USE_CURL=0)
-target_link_libraries(VezelExample
-    PRIVATE
-        vezel_juce
-    PUBLIC
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_warning_flags)
+find_package(glfw3 QUIET)
+if(glfw3_FOUND)
+    add_executable(example_glfw example_glfw.cpp)
+    target_compile_definitions(example_glfw PRIVATE FONT_FOLDER="${CMAKE_CURRENT_SOURCE_DIR}/")
+    target_link_libraries(example_glfw PRIVATE vezel glfw)
+else()
+    message(STATUS "Skips example_glfw, because there is no GLFW")
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set_source_files_properties(example_metal.cpp PROPERTIES LANGUAGE OBJCXX)
+    add_executable(example_metal example_metal.cpp)
+    target_compile_definitions(example_metal PRIVATE FONT_FOLDER="${CMAKE_CURRENT_SOURCE_DIR}/")
+    target_link_libraries(example_metal PRIVATE vezel "-framework Cocoa" "-framework QuartzCore")
+endif()
