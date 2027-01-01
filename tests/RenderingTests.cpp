@@ -722,6 +722,7 @@ void testCrossingEdges(PixelTest& test)
 void testPixels()
 {
     std::vector<std::pair<char const*, std::function<OffscreenBackend()>>> const backends {
+        { "Software", [] { return createSoftwareBackend(); } },
 #if VEZEL_METAL
         { "Metal", [] { return createMetalBackend(); } },
 #endif

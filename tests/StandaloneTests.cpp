@@ -123,6 +123,90 @@ void testTextLayout()
     expect(draw(false) > 0 && draw(true) > draw(false), "Text isn't drawn or underlined");
 }
 
+void testSoftwareContext()
+{
+    constexpr int width = 40, height = 20, margin = 3; // the rows of an image can have space between them
+    constexpr uint32_t background = 0xff0000ff, red = 0xffff0000;
+    std::vector<uint32_t> pixels;
+    auto const context = VZContext::createSoftware();
+    auto const get = [&](int const x, int const y) { return pixels[static_cast<size_t>(y * (width + margin) + x)]; };
+    auto const draw = [&](float const frameWidth, float const frameHeight, auto const& drawing) {
+        pixels.assign((width + margin) * height, background);
+        context->setFramebuffer(pixels.data(), width, height, (width + margin) * 4);
+        drawing(context->beginFrame(frameWidth, frameHeight, 2.0f));
+        context->endFrame();
+    };
+
+    draw(20.0f, 10.0f, [](VZGraphics& g) {
+        g.setColour(VZColour(red));
+        g.fillRect(VZRectangle<float>(1.0f, 1.0f, 5.0f, 5.0f));
+        g.setColour(VZColour(0x80ffffff));
+        g.fillEllipse({ 10.0f, 0.0f, 10.0f, 10.0f });
+    });
+    expect(get(0, 0) == background && get(2, 2) == red && get(11, 11) == red && get(12, 12) == background, "The software renderer draws a rectangle in the wrong place");
+    expect(get(30, 10) == 0xff8080ff && get(20, 0) == background, "The software renderer draws a transparent circle wrong");
+    expect(get(width, 10) == background, "The software renderer draws outside of its image");
+
+    for (auto const size : { 0.5f, 2.0f }) {
+        draw(20.0f * size, 10.0f * size, [](VZGraphics& g) {
+            g.setColour(VZColour(red));
+            g.fillRect(VZRectangle<float>(1.0f, 1.0f, 5.0f, 5.0f));
+        });
+        expect(get(1, 1) == background && get(2, 2) == red && get(11, 9) == red && get(12, 9) == background, "The software renderer stretches a frame that has another size than the image");
+    }
+
+    // In pixels, for something white
+    auto const getArea = [&] {
+        auto sum = 0.0f;
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+                sum += static_cast<float>(get(x, y) >> 8 & 0xff) / 255.0f;
+        return sum;
+    };
+    for (bool const isClip : { false, true }) {
+        draw(20.0f, 10.0f, [&](VZGraphics& g) {
+            g.setColour(VZColour(0xffffffff));
+            if (isClip) {
+                g.reduceClipRegion(VZRectangle<float>(10.3f, 1.1f, 8.0f, 8.0f), 4.0f);
+                g.fillAll();
+            } else {
+                g.fillEllipse({ 10.3f, 1.1f, 8.0f, 8.0f });
+            }
+        });
+        expect(std::abs(getArea() - 64.0f * 3.14159f) < 0.5f, isClip ? "The software renderer clips to a circle with the wrong size" : "The software renderer draws a circle with the wrong size");
+    }
+
+    draw(20.0f, 10.0f, [](VZGraphics& g) {
+        VZPath path;
+        path.startNewSubPath(0.0f, 1.0f);
+        path.lineTo(0.0f, 9.0f);
+        path.lineTo(8.0f, 5.0f);
+        g.addTransform(VZTransform::translation(1.06f, 0.0f));
+        g.setColour(VZColour(0xffffffff));
+        g.fillPath(path);
+    });
+    expect(std::abs(static_cast<int>(get(2, 10) >> 8 & 0xff) - 224) < 12, "The software renderer draws a small shape in the wrong place");
+
+    draw(20.0f, 10.0f, [](VZGraphics& g) {
+        g.setGradientFill(VZGradient(VZColour(red), {}, VZColour(0xfffe0000), { 20.0f, 0.0f }, false));
+        g.fillRect(VZRectangle<float>(1.25f, 1.25f, 5.0f, 5.0f));
+    });
+    auto const isHalf = [&](int const x, int const y) { return std::abs(static_cast<int>(get(x, y) & 0xff) - 128) < 4; };
+    expect(isHalf(2, 6) && isHalf(12, 6) && isHalf(6, 2) && isHalf(6, 12) && (get(3, 3) & 0xff) == 0 && get(13, 6) == background, "The software renderer draws a gradient without antialiasing");
+
+    draw(20.0f, 10.0f, [](VZGraphics& g) {
+        VZGradient gradient(VZColour(red), { -20.03f, -20.03f }, lime, { -20.03f, -20.03f }, false);
+        gradient.spreadMethod = VZGradient::SpreadMethod::reflect;
+        g.setGradientFill(gradient);
+        g.fillRect(VZRectangle<float>(20.0f, 10.0f));
+    });
+    auto isInside = true;
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            isInside &= (get(x, y) & 0xff0000ff) == 0xff000000;
+    expect(isInside, "The software renderer reads outside of a gradient without a length");
+}
+
 #if VEZEL_FREETYPE
 void testFonts()
 {
@@ -148,12 +232,10 @@ void testFonts()
 }
 #endif
 
-#if VEZEL_METAL
-void testSVGImages()
+void testSVGImages(OffscreenBackend offscreen)
 {
-    auto offscreen = createMetalBackend();
     if (!offscreen.backend) {
-        std::cerr << "Metal doesn't work here, so SVG images aren't tested\n";
+        std::cerr << "Metal doesn't work here, so SVG images aren't tested with it\n";
         return;
     }
 
@@ -181,11 +263,10 @@ void testSVGImages()
         };
     };
     runSVGTests(drawImage, 2.5f); // the GPU rounds after every effect
-#    if VEZEL_FREETYPE
+#if VEZEL_FREETYPE
     testSVGText(drawImage, VZFont(VZTypeface::createFromFile(FONT_FOLDER "Roboto-Regular.ttf"), 14.0f));
-#    endif
-}
 #endif
+}
 
 void testSVGFiles()
 {
@@ -216,11 +297,13 @@ int main()
     runSharedTests();
     testImageUploads();
     testTextLayout();
+    testSoftwareContext();
 #if VEZEL_FREETYPE
     testFonts();
 #endif
+    testSVGImages(createSoftwareBackend());
 #if VEZEL_METAL
-    testSVGImages();
+    testSVGImages(createMetalBackend());
 #endif
     testSVGFiles();
     return failures == 0 ? 0 : 1;

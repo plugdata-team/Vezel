@@ -1060,6 +1060,15 @@ private:
 
     void saveFill(Entry& entry, VZPath const& path, VZTransform const& transform)
     {
+        if (backend.wantsEdges()) {
+            edgeEncoder.flatten(path, transform);
+            edges.clear();
+            edgeEncoder.forEachSegment([&](float x1, float y1, float x2, float y2) { edges.push_back({ x1, y1, x2, y2 }); });
+            entry.geometry = { .kind = VZGeometry::Kind::Edges, .numParts = static_cast<int>(edges.size()), .bounds = edgeEncoder.getBounds() };
+            backend.store(entry.geometry, edges);
+            return;
+        }
+
         encoder.encode(path, transform);
         auto const curves = encoder.getCurves(), cells = encoder.getCells();
         entry.geometry = { .kind = VZGeometry::Kind::Cells, .numParts = static_cast<int>(cells.size() / 2), .numCurvePoints = static_cast<int>(curves.size()), .numInnerParts = encoder.getNumInnerCells(), .innerArea = encoder.getInnerArea(), .bounds = encoder.getBounds() };
@@ -1100,7 +1109,8 @@ private:
     }
 
     VZBackend& backend;
-    VZLineEncoder lineEncoder;
+    VZLineEncoder lineEncoder, edgeEncoder { 0.1f };
+    std::vector<VZPathPoint> edges;
     VZPathEncoder encoder;
     VZWideLineEncoder wideLine;
     std::vector<Entry> entries = std::vector<Entry>(1024);
@@ -1401,7 +1411,7 @@ public:
         auto const left = bounds.x1 - padding, top = bounds.y1 - padding;
         auto const width = (static_cast<int>(std::ceil(bounds.x2 - bounds.x1 + 2 * padding)) + 3) & ~3; // a multiple of 4
         auto const height = static_cast<int>(std::ceil(bounds.y2 - bounds.y1 + 2 * padding));
-        if (width > maxTileSize || height > maxTileSize)
+        if (backend.wantsEdges() || width > maxTileSize || height > maxTileSize)
             return index;
 
         auto const numPixels = static_cast<size_t>(width) * height;
@@ -2192,7 +2202,7 @@ struct VZRenderer::Impl final {
         }
 
         auto const shape = paths.getFill(path, hash, toView, pixelRatio);
-        if (!shape.isNew && drawTile(paint, path, hash, toView, shape))
+        if (!backend->wantsEdges() && !shape.isNew && drawTile(paint, path, hash, toView, shape))
             return;
 
         auto style = getStyle(paint);
@@ -2222,7 +2232,7 @@ struct VZRenderer::Impl final {
     // - Any other transparent line that may cross itself: keeps the strongest colour of every pixel in a texture, and then draws that
     void strokePath(VZPath const& path, VZStroke const& stroke, VZTransform const& transform)
     {
-        if (isStretched(state().transform)) { // then it isn't equally wide everywhere, and only a fill can have its shape
+        if (backend->wantsEdges() || isStretched(state().transform)) {
             drawOutline(path, stroke, transform, state().transform);
             return;
         }
@@ -2292,16 +2302,12 @@ struct VZRenderer::Impl final {
         auto const [x1, y1, x2, y2] = std::array { start.x, start.y, end.x, end.y };
         if (x1 == x2 && y1 == y2)
             return;
-        if (isStretched(state().transform)) {
-            auto const across = (end - start) * (thickness * 0.5f / start.getDistanceFrom(end));
-            VZPoint<float> const side(-across.y, across.x);
-            VZPath outline;
-            outline.startNewSubPath(start + side);
-            outline.lineTo(end + side);
-            outline.lineTo(end - side);
-            outline.lineTo(start - side);
-            outline.closeSubPath();
-            fillPath(outline, {});
+
+        if (backend->wantsEdges() || isStretched(state().transform)) {
+            VZPath path;
+            path.startNewSubPath(start);
+            path.lineTo(end);
+            drawOutline(path, VZStroke(thickness), {}, state().transform);
             return;
         }
 
@@ -2515,7 +2521,7 @@ struct VZRenderer::Impl final {
 
         // The sides fade out like those of a line, and both halves have one of the ends
         auto const width = area.getWidth() * scaleX, height = area.getHeight() * scaleY;
-        if (std::min(width, height) >= 1.0f) {
+        if (std::min(width, height) >= 1.0f && !backend->wantsEdges()) {
             auto const paint = getPaint(state().paint);
             auto style = getStyle(paint);
             style.lineWidth = width / pixelRatio;

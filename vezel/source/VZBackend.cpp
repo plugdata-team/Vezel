@@ -261,7 +261,7 @@ inline constexpr float Overlaps = 8; // the winding of its curves may change by 
 
 // A shape in the memory of the GPU, from VZBackend::store(). The shaders move it to where it gets drawn
 struct VZGeometry {
-    enum class Kind : uint8_t { Quads, Line, Cells, WideLine };
+    enum class Kind : uint8_t { Quads, Line, Cells, WideLine, Edges };
 
     Kind kind = Kind::Quads;
     int numParts = 0; // quads, points of a line, cells, or straight parts of a wide line
@@ -273,7 +273,7 @@ struct VZGeometry {
 
     int getFirstPoint(int const part) const
     {
-        return kind == Kind::Line ? part : kind == Kind::WideLine ? part / 4 : numCurvePoints + part * 2;
+        return kind == Kind::Line || kind == Kind::Edges ? part : kind == Kind::WideLine ? part / 4 : numCurvePoints + part * 2;
     }
 
     int getNumPoints() const
@@ -299,6 +299,11 @@ struct VZGeometry {
 class VZBackend {
 public:
     virtual ~VZBackend() = default;
+
+    bool wantsEdges() const
+    {
+        return usesEdges;
+    }
 
     // Gives an id for a new image, this is safe to call from any thread
     int reserveImage()
@@ -479,7 +484,7 @@ public:
     // If this is false, a custom shader has no source for this backend or it doesn't compile. Safe to call from any thread
     bool supportsShader(int const index) const
     {
-        return index >= 0 && shaders[static_cast<size_t>(index)];
+        return index >= 0 && static_cast<size_t>(index) < shaders.size() && shaders[static_cast<size_t>(index)];
     }
 
     // Measures how long the GPU takes for the frames in between, in milliseconds
@@ -525,6 +530,9 @@ public:
     // behind them. If something else already draws exactly the same there, this is optional. Returns false if it's better to use draw()
     bool fillOpaque(VZRectangle<float> const& area, VZColour const colour, VZScissor const& scissor, bool const isOptional = false)
     {
+        if (usesEdges)
+            return false; // Draw in order with the other rectangles, without a depth buffer
+
         constexpr int minOptionalPixels = 256; // a smaller one costs more than it saves
         if (isOptional && area.getWidth() * area.getHeight() < minOptionalPixels * getPixelWidth() * getPixelHeight())
             return true;
@@ -862,10 +870,24 @@ protected:
         }
     }
 
+    // Visit visible shapes in draw order, resolving their locations after any buffer moves.
+    void forEachGeometry(Batch const& batch, auto const& visit) const
+    {
+        for (int i = batch.firstCall; i >= 0;) {
+            auto const& call = calls[static_cast<size_t>(i)];
+            if (call.geometry.numParts > 0)
+                visit(call.geometry, call.uniforms, getIndex(call.geometry.address));
+            i = call.next;
+        }
+    }
+
     // Makes the chunks of every batch. Those are also points: the call, the first part, the kind with the number of parts, and the first curve
     void arrange(std::span<VZRectangle<int> const> const areas)
     {
         hideCovered();
+        if (usesEdges)
+            return; // The software backend reads the geometry directly
+
         for (auto& pass : passes)
             if (!pass.opaqueAreas.empty())
                 arrangeOpaque(pass, areas);
@@ -893,14 +915,12 @@ protected:
         for (auto& pass : passes) {
             for (auto& batch : pass.batches) {
                 batch.firstChunk = index;
-                for (int i = batch.firstCall; i >= 0; i = calls[static_cast<size_t>(i)].next) {
-                    auto const& [geometry, bounds, uniforms, layer, canSplit, next] = calls[static_cast<size_t>(i)];
-                    auto const firstPoint = getIndex(geometry.address);
+                forEachGeometry(batch, [&](VZGeometry const& geometry, int uniforms, int firstPoint) {
                     for (int part = 0; part < geometry.numParts; part += batch.chunkSize, index++) {
                         auto const size = std::min(geometry.numParts - part, batch.chunkSize);
                         *chunk++ = { static_cast<float>(uniforms), static_cast<float>(firstPoint + geometry.getFirstPoint(part)), static_cast<float>(static_cast<int>(geometry.kind) + size * 4), static_cast<float>(firstPoint) };
                     }
-                }
+                });
                 batch.numChunks = index - batch.firstChunk;
             }
         }
@@ -921,7 +941,7 @@ protected:
         }
         for (auto const& batch : pass.batches) {
             auto const area = visibleArea.getIntersection(batch.cut);
-            if (area.isEmpty() || batch.numChunks == 0)
+            if (area.isEmpty() || (!usesEdges && batch.numChunks == 0))
                 continue;
 
             prepareToDraw(batch);
@@ -1021,6 +1041,7 @@ protected:
 
     VZRectangle<int> framebufferBounds; // empty if there is none
     float viewSize[2] {}; // of the framebuffer, in logical pixels
+    bool usesEdges = false;
     int maxImageSize = 8192; // every GPU with Metal can do this, OpenGL tells us its own limit
     std::vector<Pass> passes { 2 }; // the second one has the tiles
     std::vector<Effect> effects;

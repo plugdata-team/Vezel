@@ -20,6 +20,12 @@ public:
     static std::unique_ptr<VZContext> createMetal(void* metalLayer);
 #endif
 
+    // Draws on the CPU, without custom shaders. Needs setFramebuffer() before the first frame
+    static std::unique_ptr<VZContext> createSoftware();
+
+    // For createSoftware(): your own pixels, as BGRA with premultiplied alpha. The top row comes first, and frames draw on top of what's there
+    void setFramebuffer(void* pixels, int width, int height, int bytesPerRow);
+
     ~VZContext();
 
     // The size is in logical pixels, and the pixel ratio is the number of physical pixels in each of them

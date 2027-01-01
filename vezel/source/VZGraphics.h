@@ -140,7 +140,7 @@ enum class VZImageQuality {
 };
 
 // Has the same functions as juce::Graphics, and some extra ones for things that the GPU can draw quickly.
-// It only writes down what to draw, so VZRenderer can draw it on the GPU, VZSVGRenderer to an image, or VZFallbackRenderer with JUCE
+// It only writes down what to draw, so VZRenderer can draw it, VZSVGRenderer to an image, or VZFallbackRenderer with JUCE
 class VZGraphics final {
 public:
     using DrawFunction = std::function<void(VZGraphics&)>;

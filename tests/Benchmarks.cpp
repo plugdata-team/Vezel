@@ -1562,7 +1562,7 @@ public:
     {
         FrameTimes times;
         withAutoreleasePool([&] {
-            if (!isPaced)
+            if (!isPaced && !renderer->getBackend().wantsEdges())
                 keepGPUBusy();
             offscreen.activate();
             auto& backend = renderer->getBackend();
@@ -1723,6 +1723,7 @@ std::vector<RendererType> createRendererTypes()
     types.push_back({ "gl-texture", "Vezel with OpenGL, for drivers without large buffer textures", false, [](float s) { return createGPURenderer(createGLBackend(false), false, s); } });
     types.push_back({ "gl-juce", "Vezel with OpenGL, through juce::Graphics like a normal paint()", false, [](float s) { return createGPURenderer(createGLBackend(), true, s); } });
 #endif
+    types.push_back({ "software", "Vezel on the CPU, without its GPU backends", true, [](float s) { return createGPURenderer(createSoftwareBackend(), false, s); } });
     types.push_back({ "threaded", "Vezel with JUCE's software renderer on multiple threads", true, [](float s) { return std::make_unique<ThreadedRenderer>(false, s); } });
     types.push_back({ "threaded-juce", "The same, through juce::Graphics like a normal paint()", false, [](float s) { return std::make_unique<ThreadedRenderer>(true, s); } });
 
@@ -2866,7 +2867,7 @@ int makeReport(File const& folder, StringArray const& options)
     std::cout << "\n=== Does Vezel do too much work? ===\n";
     auto numProblems = checkWork();
     std::cout << "\n=== Does it draw the right thing? ===\n";
-    numProblems += Runner(ArgumentList("VezelBenchmarks", StringArray { "--suite=standard", "--renderers=" + getWorking({ "metal", "gl", "gl-texture", "threaded" }) })).verify(folder);
+    numProblems += Runner(ArgumentList("VezelBenchmarks", StringArray { "--suite=standard", "--renderers=" + getWorking({ "metal", "gl", "gl-texture", "threaded", "software" }) })).verify(folder);
 
     run("Speed", "speed", { "--suite=standard", "--rounds=5" });
     if (gpu.isNotEmpty()) {

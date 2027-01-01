@@ -5,14 +5,15 @@
  */
 
 struct VZContext::Impl {
-    static std::unique_ptr<VZContext> create(std::unique_ptr<VZBackend> backend, bool const isMetal = false)
+    static std::unique_ptr<VZContext> create(std::unique_ptr<VZBackend> backend, bool const isMetal = false, SoftwareBackend* const software = nullptr)
     {
         VZShader::getRegistry().isClosed = true;
-        return std::unique_ptr<VZContext>(new VZContext(std::unique_ptr<Impl>(new Impl { std::make_shared<VZRenderer>(std::move(backend)), isMetal })));
+        return std::unique_ptr<VZContext>(new VZContext(std::unique_ptr<Impl>(new Impl { std::make_shared<VZRenderer>(std::move(backend)), isMetal, software })));
     }
 
     std::shared_ptr<VZRenderer> const renderer;
     bool const isMetal;
+    SoftwareBackend* const software; // the backend of the renderer, if it draws on the CPU
     VZGraphicsContext context { renderer };
     VZGraphics graphics { context };
     float width = 0.0f, height = 0.0f, pixelRatio = 1.0f;
@@ -24,6 +25,19 @@ VZContext::VZContext(std::unique_ptr<Impl> implementation)
 }
 
 VZContext::~VZContext() = default;
+
+std::unique_ptr<VZContext> VZContext::createSoftware()
+{
+    auto backend = std::make_unique<SoftwareBackend>();
+    auto* const software = backend.get();
+    return Impl::create(std::move(backend), false, software);
+}
+
+void VZContext::setFramebuffer(void* const pixels, int const width, int const height, int const bytesPerRow)
+{
+    if (impl->software)
+        impl->software->setFramebuffer(pixels, width, height, bytesPerRow);
+}
 
 #if VEZEL_GL
 std::unique_ptr<VZContext> VZContext::createGL()
@@ -74,6 +88,15 @@ void VZContext::endFrame()
     auto const width = bounds.getWidth(), height = bounds.getHeight();
     if (bounds.isEmpty())
         return;
+
+    if (impl->software) {
+        renderer.runTasks();
+        auto const framebuffer = backend.getFramebufferBounds(); // can have another size than the frame
+        renderer.beginFrame(framebuffer.getWidth() / impl->pixelRatio, framebuffer.getHeight() / impl->pixelRatio, impl->pixelRatio, false, { bounds.getIntersection(framebuffer) });
+        renderer.draw(impl->graphics);
+        renderer.endFrame();
+        return;
+    }
 
 #if VEZEL_METAL
     if (impl->isMetal) {

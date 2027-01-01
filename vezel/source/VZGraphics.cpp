@@ -341,7 +341,7 @@ bool VZGraphics::drawTexture(VZTexture::Ptr& texture, VZPoint<float> const posit
     if (texture) {
         ScopedSaveState const savedState(*this);
         setColour(VZColours::white);
-        // Without a GPU, this is an image like any other
+        // Without a renderer, this is an image like any other
         drawTexture(context.renderer ? texture : context.getTexture(texture->getImage(), VZImageFlags::GenerateMipmaps, false), VZTransform::translation(position), VZImageQuality::mipmapped);
     }
     return texture != nullptr;

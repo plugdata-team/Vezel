@@ -11,52 +11,18 @@
 
 // What VZTypes.h needs without JUCE
 
-// For VZShadow.cpp. Every line adds the difference in coverage with the pixel on the left, so a row only needs a running sum
+// For VZShadow.cpp
 static VZImage rasterize(VZPath const& path, VZTransform const& transform, int const width, int const height)
 {
-    std::vector<float> changes(static_cast<size_t>(width) * static_cast<size_t>(height));
-    VZLineEncoder lines(0.1f);
-    lines.flatten(path, transform);
-    lines.forEachSegment([&](float const x1, float const y1, float const x2, float const y2) {
-        VZPoint<float> a(x1, y1), b(x2, y2);
-        if (a.y == b.y)
-            return;
-        auto const direction = a.y < b.y ? 1.0f : -1.0f;
-        if (direction < 0.0f)
-            std::swap(a, b);
-
-        auto const slope = (b.x - a.x) / (b.y - a.y);
-        auto const firstRow = static_cast<int>(std::clamp(a.y, 0.0f, static_cast<float>(height))), endRow = static_cast<int>(std::ceil(std::clamp(b.y, 0.0f, static_cast<float>(height))));
-        for (int y = firstRow; y < endRow; y++) {
-            auto const top = std::max(a.y, static_cast<float>(y)), bottom = std::min(b.y, static_cast<float>(y + 1));
-            if (bottom <= top)
-                continue;
-
-            auto const [left, right] = std::minmax({ a.x + (top - a.y) * slope, a.x + (bottom - a.y) * slope });
-            auto const integral = [](float const x) { return x <= 0.0f ? 0.0f : x < 1.0f ? x * x * 0.5f : x - 0.5f; };
-            float previous = 0.0f;
-            for (int x = static_cast<int>(std::clamp(std::floor(left), 0.0f, static_cast<float>(width))); x < width; x++) {
-                auto const edge = static_cast<float>(x + 1);
-                auto const coverage = right - left > 1.0e-3f ? (integral(edge - left) - integral(edge - right)) / (right - left) : std::clamp(edge - left, 0.0f, 1.0f);
-                changes[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] += (coverage - previous) * (bottom - top) * direction;
-                previous = coverage;
-                if (static_cast<float>(x) >= right)
-                    break;
-            }
-        }
-    });
-
     VZImage image(VZPixelFormat::SingleChannel, width, height, true);
     VZImage::BitmapData const pixels(image, VZImage::BitmapData::writeOnly);
-    auto const* change = changes.data();
-    for (int y = 0; y < height; y++) {
-        float winding = 0.0f;
-        for (int x = 0; x < width; x++) {
-            winding += *change++;
-            auto const coverage = path.isUsingNonZeroWinding() ? std::min(1.0f, std::abs(winding)) : 1.0f - std::abs(std::fmod(std::abs(winding), 2.0f) - 1.0f);
-            *pixels.getPixelPointer(x, y) = static_cast<uint8_t>(std::lrint(coverage * 255.0f));
-        }
-    }
+    VZLineEncoder lines(0.1f);
+    lines.flatten(path, transform);
+    VZRasterizer().fill<false>({ width, height }, !path.isUsingNonZeroWinding(), [&](auto const& add) { lines.forEachSegment([&](float const x1, float const y1, float const x2, float const y2) { add({ x1, y1 }, { x2, y2 }); }); },
+        [&](int const y, int const x, int const num, uint8_t const* coverage, bool const isRun) {
+            for (int i = 0; i < num; i++)
+                *pixels.getPixelPointer(x + i, y) = coverage[isRun ? 0 : i];
+        });
     return image;
 }
 

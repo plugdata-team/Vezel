@@ -79,8 +79,25 @@ inline float sqrt(float const x) { return std::sqrt(x); }
 
 inline vec3 rgb(vec4 const& c) { return { c.x, c.y, c.z }; }
 
-// What an effect draws to
+// The result of an effect. It has an empty pixel on every side, so that everything outside of it is transparent as well
 struct Buffer {
+    Buffer() = default;
+    explicit Buffer(VZRectangle<int> const& inside)
+        : area(inside.expanded(1))
+        , pixels(static_cast<size_t>(area.getWidth()) * static_cast<size_t>(area.getHeight()))
+    {
+    }
+
+    Buffer(VZRectangle<int> const& inside, auto const& getPixel)
+        : Buffer(inside)
+    {
+        for (int y = 0; y < inside.getHeight(); y++)
+            for (int x = 0; x < inside.getWidth(); x++)
+                getRow(y)[x] = getPixel(x, y);
+    }
+
+    vec4* getRow(int const y) { return pixels.data() + static_cast<ptrdiff_t>(y + 1) * area.getWidth() + 1; }
+
     VZRectangle<int> area;
     std::vector<vec4> pixels;
 };
@@ -361,12 +378,15 @@ struct VZEffects {
         return result;
     }
 
+    // Runs one effect on the CPU. The noise is only for TURBULENCE
+    static VZEffectMath::Buffer run(Type type, std::span<vec4 const> values, std::array<VZEffectMath::Buffer const*, 2> const& inputs, uint32_t const* noise, VZRectangle<int> const& area);
+
     // Draws on the CPU, to an image of the size of the last pass. Draw the sources only when their pixels are needed.
     static void render(std::vector<Pass> const& passes, auto const& drawSource, VZImage const& target);
 
 private:
     // Blurs or enlarges by adding whole rows, which is a lot faster than running the shader for every pixel
-    static void addRows(Pass const& pass, VZEffectMath::Buffer const& input, std::span<vec4> target, VZPoint<int> start);
+    static void addRows(Type type, std::span<vec4 const> values, VZEffectMath::Buffer const& input, std::span<vec4> target, VZPoint<int> start);
 
     // A large blur works on a smaller image, that hardly makes a difference
     static int addBlur(std::vector<Pass>& passes, int input, float const sigmaX, float const sigmaY, VZRectangle<int> const& region)
@@ -803,7 +823,7 @@ inline VZColour fromLinear(vec4 const& c)
 }
 }
 
-inline void VZEffects::addRows(Pass const& pass, VZEffectMath::Buffer const& input, std::span<vec4> const target, VZPoint<int> const start)
+inline void VZEffects::addRows(Type const type, std::span<vec4 const> const values, VZEffectMath::Buffer const& input, std::span<vec4> const target, VZPoint<int> const start)
 {
     auto const add = [&](VZPoint<int> const position, float const weight) {
         auto const part = VZRectangle<int>(position.x, position.y, static_cast<int>(target.size()), 1).getIntersection(input.area);
@@ -815,8 +835,7 @@ inline void VZEffects::addRows(Pass const& pass, VZEffectMath::Buffer const& inp
             to[i] = to[i] + from[i] * weight;
     };
 
-    auto const& values = pass.values;
-    if (pass.type == ENLARGE) {
+    if (type == ENLARGE) {
         auto const position = (static_cast<float>(start.y) + 0.5f) * values[0].z - 0.5f;
         auto const row = std::floor(position), t = position - row, u = 1.0f - t;
         std::array const weights { u * u * u / 6.0f, t * t * t * 0.5f - t * t + 2.0f / 3.0f, u * u * u * 0.5f - u * u + 2.0f / 3.0f, t * t * t / 6.0f };
@@ -838,66 +857,62 @@ inline void VZEffects::addRows(Pass const& pass, VZEffectMath::Buffer const& inp
     }
 }
 
+inline VZEffectMath::Buffer VZEffects::run(Type const type, std::span<vec4 const> const values, std::array<VZEffectMath::Buffer const*, 2> const& inputs, uint32_t const* const noise, VZRectangle<int> const& area)
+{
+    using namespace VZEffectMath;
+    if (type == BLUR || (type == ENLARGE && values[0].y > 0.0f)) {
+        Buffer result(area);
+        for (int y = 0; y < area.getHeight() && inputs[0]; y++)
+            addRows(type, values, *inputs[0], { result.getRow(y), static_cast<size_t>(area.getWidth()) }, area.getPosition() + VZPoint<int>(0, y));
+        return result;
+    }
+
+    std::array<vec4, maxValues> shaderValues;
+    std::ranges::copy(values, shaderValues.begin() + 4);
+    EffectShader shader;
+    shader.values = shaderValues.data();
+    shader.inputs = inputs;
+    shader.noise = noise;
+    auto const origin = area.getPosition().toFloat() + VZPoint<float>(0.5f, 0.5f);
+    return Buffer(area, [&](int const x, int const y) {
+        auto const c = shader.getEffect(type, vec2(origin.x + static_cast<float>(x), origin.y + static_cast<float>(y)));
+        auto const limit = [](float const value) { return value > 0.0f ? std::min(value, 1.0f) : 0.0f; }; // like a texture, also if it isn't a number
+        return vec4(limit(c.x), limit(c.y), limit(c.z), limit(c.w));
+    });
+}
+
 void VZEffects::render(std::vector<Pass> const& passes, auto const& drawSource, VZImage const& target)
 {
     using namespace VZEffectMath;
 
-    // These have an empty pixel on every side, so that everything outside of them is transparent as well
     std::vector<Buffer> buffers(passes.size());
     for (size_t i = 0; i < passes.size(); i++) {
         auto const& pass = passes[i];
         if (pass.area.isEmpty())
             continue;
 
-        auto& buffer = buffers[i];
-        buffer.area = pass.area.expanded(1);
-        buffer.pixels.resize(static_cast<size_t>(buffer.area.getWidth()) * static_cast<size_t>(buffer.area.getHeight()));
-        auto const drawPixels = [&](auto const& getPixel) {
-            for (int y = 0; y < pass.area.getHeight(); y++) {
-                auto* pixel = buffer.pixels.data() + static_cast<ptrdiff_t>(y + 1) * buffer.area.getWidth() + 1;
-                for (int x = 0; x < pass.area.getWidth(); x++)
-                    *pixel++ = getPixel(x, y);
-            }
-        };
-
         if (pass.source) {
             auto const image = drawSource(*pass.source, pass.area);
             VZImage::BitmapData const source(image, VZImage::BitmapData::readOnly);
-            drawPixels([&](int const x, int const y) {
+            buffers[i] = Buffer(pass.area, [&](int const x, int const y) {
                 auto const* p = source.getPixelPointer(x, y);
                 return vec4(p[2], p[1], p[0], p[3]) / 255.0f;
             });
             continue;
         }
 
-        std::array<vec4, maxValues> values;
-        std::ranges::copy(pass.values, values.begin() + 4);
         auto const noise = pass.type == TURBULENCE ? getNoise(pass.seed) : std::array<uint32_t, 256 * 3>();
-        EffectShader shader;
-        shader.values = values.data();
-        shader.noise = noise.data();
-        for (size_t input = 0; input < 2; input++)
-            shader.inputs[input] = pass.inputs[input] < 0 ? nullptr : &buffers[static_cast<size_t>(pass.inputs[input])];
-        if (pass.type == BLUR || (pass.type == ENLARGE && pass.values[0].y > 0.0f)) {
-            for (int y = 0; y < pass.area.getHeight() && shader.inputs[0]; y++)
-                addRows(pass, *shader.inputs[0], { buffer.pixels.data() + static_cast<ptrdiff_t>(y + 1) * buffer.area.getWidth() + 1, static_cast<size_t>(pass.area.getWidth()) }, pass.area.getPosition() + VZPoint<int>(0, y));
-        } else {
-            auto const origin = pass.area.getPosition().toFloat() + VZPoint<float>(0.5f, 0.5f);
-            drawPixels([&](int const x, int const y) {
-                auto const c = shader.getEffect(pass.type, vec2(origin.x + static_cast<float>(x), origin.y + static_cast<float>(y)));
-                auto const limit = [](float const value) { return value > 0.0f ? std::min(value, 1.0f) : 0.0f; }; // like a texture, also if it isn't a number
-                return vec4(limit(c.x), limit(c.y), limit(c.z), limit(c.w));
-            });
-        }
+        auto const getInput = [&](int const input) { return input < 0 ? nullptr : &buffers[static_cast<size_t>(input)]; };
+        buffers[i] = run(pass.type, pass.values, { getInput(pass.inputs[0]), getInput(pass.inputs[1]) }, noise.data(), pass.area);
         for (auto const input : pass.inputs)
             if (input >= 0 && passes[static_cast<size_t>(input)].lastUse == i)
                 buffers[static_cast<size_t>(input)] = {};
     }
 
-    auto const& result = buffers.back();
+    auto& result = buffers.back();
     VZImage::BitmapData const pixels(target, VZImage::BitmapData::writeOnly);
     for (int y = 0; y < pixels.height; y++) {
-        auto const* pixel = result.pixels.data() + static_cast<ptrdiff_t>(y + 1) * result.area.getWidth() + 1;
+        auto const* pixel = result.getRow(y);
         for (int x = 0; x < pixels.width; x++) {
             auto const c = *pixel++ * 255.0f + 0.5f;
             auto* p = pixels.getPixelPointer(x, y);

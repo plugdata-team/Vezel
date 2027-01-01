@@ -5,7 +5,7 @@
 #include <functional>
 
 namespace {
-// Vezel's GPU backends, without their windows
+// Vezel's backends, without their windows
 struct OffscreenBackend {
     std::shared_ptr<void> context; // has to outlive the backend
     std::unique_ptr<VZBackend> backend;
@@ -15,6 +15,13 @@ struct OffscreenBackend {
     std::function<VZString()> getErrors {}; // since the last time
     std::function<void()> finishShaders {}; // the ones that a window doesn't wait for
 };
+
+OffscreenBackend createSoftwareBackend()
+{
+    auto backend = std::make_unique<SoftwareBackend>();
+    auto* const software = backend.get();
+    return { nullptr, std::move(backend), [] { }, [] { }, [software](int, int) { return software->getImage(); } };
+}
 
 #if VEZEL_GL && JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
 // JUCE only makes a context for a window. It's as small as possible, because everything goes to a framebuffer

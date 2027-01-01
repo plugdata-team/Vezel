@@ -27,6 +27,8 @@
 #include "source/VZEffects.cpp"
 #include "source/VZBackend.cpp"
 #include "source/VZShaders.cpp"
+#include "source/VZRasterizer.cpp"
+#include "source/VZBackendSoftware.cpp"
 #include "source/VZShader.cpp"
 #include "source/VZShadow.cpp"
 #include "source/VZRenderer.cpp"
