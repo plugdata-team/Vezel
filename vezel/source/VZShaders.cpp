@@ -705,10 +705,20 @@ float getLineThickness()
 
 CUSTOM_FUNCTIONS
 
-// From 0 to 1
+// From 0 to 1. Only radial gradients have a radius
 float getGradientPosition()
 {
-    return clamp(sdRoundedRect(paintPos, uniforms.extent, uniforms.values.x) / uniforms.values.y + 0.5f, 0.0f, 1.0f);
+    float radius = uniforms.values.x;
+    float d = radius > 0.0f ? length(paintPos) - radius : paintPos.y - uniforms.extent.y;
+    return clamp(d / uniforms.values.y + 0.5f, 0.0f, 1.0f);
+}
+
+// Hides the steps between two colours that are almost the same. It adds up to half a step of noise. The GPU clamps colours before it
+// blends them, so what gets below 0 makes the alpha higher instead. Otherwise black shadows would still have steps
+vec4 dither(vec4 colour)
+{
+    float noise = (fract(dot(gl_FragCoord.xy, vec2(0.7548776662f, 0.5698402910f))) - 0.5f) / 255.0f;
+    return vec4(colour.rgb + noise, colour.a - min(colour.g + noise, 0.0f));
 }
 
 // Where the largest circle between the first and the last one goes through this pixel, or -1 if there is none
@@ -796,7 +806,7 @@ vec4 getPaintColour()
         return getColour(1) * (1.0f - dotColour.a) + dotColour;
     }
     case GRADIENT:
-        return mix(innerColour, getColour(1), getGradientPosition()) * strokeMask();
+        return dither(mix(innerColour, getColour(1), getGradientPosition())) * strokeMask();
     case IMAGE:
         if (uniforms.colours[3] != 0)
             return getRareColour(uniforms.colours[3], innerColour);

@@ -1975,7 +1975,7 @@ struct VZRenderer::Impl final {
             auto const [centre, radius] = getGradientCircle(gradient);
             paint.transform = VZTransform::translation(centre);
             paint.feather = std::max(1.0e-6f, radius);
-            paint.radius = paint.extent[0] = paint.extent[1] = radius * 0.5f;
+            paint.radius = paint.extent[0] = paint.extent[1] = paint.feather * 0.5f;
         } else {
             // A box that is so large that you only see one side of it, which has a soft edge between the two points
             auto const start = gradient.point1, end = gradient.point2;
