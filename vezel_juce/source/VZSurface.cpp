@@ -1082,16 +1082,13 @@ void VZComponentPainter::draw(VZGraphics& g)
         recordedRenderer = renderer;
 
         // Isn't affected by the current state
-        auto const newRecording = std::make_shared<VZGraphics>(g.context);
-        newRecording->canMove = true;
-        newRecording->saveState();
-        newRecording->setColour(Colours::black);
-        drawUncached(*newRecording);
-        newRecording->restoreState();
-        newRecording->states = {}; // only needed while drawing
+        auto newRecording = g.record([&](VZGraphics& target) {
+            target.setColour(Colours::black);
+            drawUncached(target);
+        });
         if (recording)
             g.context.replacedRecordings.push_back(std::move(recording));
-        recording = newRecording;
+        recording = std::move(newRecording);
     }
 
     g.addDraw(g.getClipBounds().toFloat(), VZGraphics::DrawCall::DrawRecording, recording);

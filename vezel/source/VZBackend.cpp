@@ -70,14 +70,46 @@ inline std::pair<VZPoint<float>, float> getGradientCircle(VZGradient const& grad
     return { gradient.point1, gradient.point1.getDistanceFrom(gradient.point2) };
 }
 
-// JUCE ignores the start circle if both have the same centre or size
+// SVG gradients can also have a nonzero start radius at the same centre
 inline bool hasStartCircle([[maybe_unused]] VZGradient const& gradient)
 {
 #if JUCE_MAJOR_VERSION != 8
-    return gradient.isRadial && gradient.endRadius >= 0.0f && gradient.point1.getDistanceFrom(gradient.point2) > 0.001f && std::abs(gradient.startRadius - gradient.endRadius) > 0.001f;
+    return gradient.isRadial && gradient.endRadius >= 0.0f && (gradient.point1.getDistanceFrom(gradient.point2) > 0.001f || gradient.startRadius > 0.0f) && std::abs(gradient.startRadius - gradient.endRadius) > 0.001f;
 #else
     return false;
 #endif
+}
+
+// JUCE can't repeat every gradient, so this adds the colours of all repetitions inside of the area
+inline VZGradient getRepeated(VZGradient const& gradient, VZRectangle<float> const& area, bool const isMirrored)
+{
+    auto const direction = gradient.point2 - gradient.point1;
+    auto const lengthSquared = direction.getDotProduct(direction);
+    if (lengthSquared <= 0.0f)
+        return gradient;
+
+    auto first = 0, last = 1;
+    for (auto const& corner : { area.getTopLeft(), area.getTopRight(), area.getBottomLeft(), area.getBottomRight() }) {
+        auto const offset = corner - gradient.point1;
+        auto const position = std::clamp(gradient.isRadial ? offset.getDistanceFromOrigin() / std::sqrt(lengthSquared) : offset.getDotProduct(direction) / lengthSquared, -500.0f, 500.0f);
+        first = std::min(first, static_cast<int>(std::floor(position)));
+        last = std::max(last, static_cast<int>(std::ceil(position)));
+    }
+
+    VZGradient result;
+    result.isRadial = gradient.isRadial;
+    result.point1 = gradient.point1 + direction * static_cast<float>(first);
+    result.point2 = gradient.point1 + direction * static_cast<float>(last);
+    auto const numColours = gradient.getNumColours();
+    for (int i = first; i < last; i++) {
+        auto const isReversed = isMirrored && i % 2 != 0;
+        for (int c = 0; c < numColours; c++) {
+            auto const index = isReversed ? numColours - 1 - c : c;
+            auto const position = gradient.getColourPosition(index);
+            result.addColour((i - first + (isReversed ? 1.0 - position : position)) / (last - first), gradient.getColour(index));
+        }
+    }
+    return result;
 }
 
 // These are also the values that the fragment shaders switch on
@@ -95,7 +127,7 @@ enum class VZPaintType : uint8_t {
     // The shaders get these as an image, with the actual type as the last colour
     GradientText,
     ColourRamp, // any other gradient, `ramp` is the row of its image
-    ConicalRamp, // the same, between two circles with different centres. The extent is from the first to the second centre
+    ConicalRamp, // the same, between two circles. The extent is from the first to the second centre
     PixelImage, // without smoothing
     Layer, // everything is in pixels
     Shadow, // the texture coordinates are a position in the image
@@ -125,7 +157,10 @@ struct VZPaint {
         VZColour outerColour {};
         uint32_t ramp;
     };
-    VZColour majorDotColour;
+    union {
+        VZColour majorDotColour {};
+        uint32_t spread; // what a colour ramp does outside of its area: 0 stays the same, 1 mirrors and 2 repeats
+    };
     int image = 0;
 
     static VZPaint colour(VZColour const c)
@@ -336,9 +371,9 @@ public:
     // Puts small images next to each other in a larger one
     struct Rows {
         // Returns nothing if there is no space
-        std::optional<VZPoint<int>> add(int const width, int const height, int const maxWidth, int const maxHeight)
+        std::optional<VZPoint<int>> add(int const itemWidth, int const height, int const maxWidth, int const maxHeight)
         {
-            if (next.x + width > maxWidth) {
+            if (next.x + itemWidth > maxWidth) {
                 next = { 0, getHeight() };
                 rowHeight = 0;
             }
@@ -346,7 +381,8 @@ public:
                 return std::nullopt;
 
             auto const position = next;
-            next.x += width;
+            next.x += itemWidth;
+            width = std::max(width, next.x);
             rowHeight = std::max(rowHeight, height);
             return position;
         }
@@ -357,7 +393,7 @@ public:
         }
 
         VZPoint<int> next;
-        int rowHeight = 0;
+        int rowHeight = 0, width = 0; // of the last row, and of the widest one
     };
 
     // Everything until endLayer() goes to a separate texture, but only what is inside of this area, in physical pixels
@@ -375,7 +411,7 @@ public:
             if (!position)
                 continue;
 
-            layers.push_back({ area, *position - area.getPosition(), calls.size(), index, ++numLayers, numOpaque });
+            layers.push_back({ area, *position - area.getPosition(), calls.size(), index, ++numLayers });
             return;
         }
     }
@@ -385,7 +421,7 @@ public:
     {
         auto const layer = layers.back();
         layers.pop_back();
-        if (layer.firstCall == calls.size() && layer.firstOpaque == numOpaque)
+        if (layer.isEmpty)
             return std::nullopt;
 
         return std::pair(getLayerPaint(layer.pass, layer.offset), (layer.area + layer.offset).toFloat());
@@ -402,7 +438,7 @@ public:
     {
         auto const position = passes[tilePass].rows.add(width, height, tilePassSize, passes[tilePass].height);
         if (position)
-            layers.push_back({ { width, height }, *position, calls.size(), tilePass, ++numLayers, numOpaque });
+            layers.push_back({ { width, height }, *position, calls.size(), tilePass, ++numLayers });
         else
             areTilesFull = true;
         return position;
@@ -413,6 +449,31 @@ public:
     int getTileGeneration() const
     {
         return tileGeneration;
+    }
+
+    struct EffectInput {
+        int image = 0;
+        VZRectangle<float> area { 1.0f, 1.0f }; // in the pixels of the effects
+        VZPoint<float> offset; // from there to the texture
+    };
+
+    // Fills an area of the current layer. The inputs have to be layers that are finished already, from inside of this one
+    void drawEffect(VZEffects::Pass const& pass, std::array<EffectInput, 2> const& inputs)
+    {
+        auto& effect = effects.emplace_back(Effect { .secondImage = inputs[1].image });
+        for (size_t i = 0; i < 2; i++) {
+            auto const area = inputs[i].area.reduced(0.5f);
+            effect.values[i] = { area.getX(), area.getY(), area.getRight(), area.getBottom() };
+        }
+        effect.values[2] = { inputs[0].offset.x, inputs[0].offset.y, inputs[1].offset.x, inputs[1].offset.y };
+        effect.values[3].x = static_cast<float>(pass.type);
+        effect.numValues = std::ranges::copy(pass.values, effect.values.begin() + 4).out - effect.values.begin();
+
+        VZPaint const paint { .transform = VZTransform::scale(getPixelWidth(), getPixelHeight()), .image = inputs[0].image };
+        auto const area = pass.area.toFloat().transformedBy(paint.transform);
+        VZGeometry geometry { .numParts = 1, .bounds = { area.getX(), area.getY(), area.getRight(), area.getBottom() } };
+        store(geometry, std::array { VZPathPoint { area.getX(), area.getY(), area.getRight(), area.getBottom() }, VZPathPoint {} });
+        draw({ .paint = paint, .scissor = {}, .blendMode = VZBlendMode::source, .effect = static_cast<int>(effects.size()) - 1 }, geometry, {});
     }
 
     // If this is false, a custom shader has no source for this backend or it doesn't compile. Safe to call from any thread
@@ -484,6 +545,8 @@ public:
         auto const add = [&](VZRectangle<int> const part) {
             if (part.isEmpty())
                 return;
+            if (!layers.empty())
+                layers.back().isEmpty = false;
             pass.opaqueAreas.push_back({ part + (layers.empty() ? VZPoint<int>() : layers.back().offset), colour, numOpaque, isOptional });
             pass.numOptionalPixels += isOptional ? getSize(part) : 0.0f;
         };
@@ -514,6 +577,7 @@ public:
         float lineLength = 0.0f; // only for custom shaders, how many line widths fit in one unit of the path
         float miterLimit = 0.0f;
         int lineStyle = 0; // VZLineStyle
+        int effect = -1;
     };
 
     void draw(Style const& style, VZGeometry const& geometry, VZTransform const& transform)
@@ -521,7 +585,7 @@ public:
         if (geometry.numParts == 0 || transform.isSingularity())
             return;
 
-        Batch newBatch { .image = style.paint.image, .blendMode = style.blendMode, .cut = style.scissor.cut, .parts = style.scissor.parts };
+        Batch newBatch { .effect = style.effect, .image = style.paint.image, .blendMode = style.blendMode, .cut = style.scissor.cut, .parts = style.scissor.parts };
         if (!layers.empty()) {
             newBatch.partsOffset = layers.back().offset;
             newBatch.cut = newBatch.cut.getIntersection(layers.back().area) + newBatch.partsOffset;
@@ -543,8 +607,9 @@ public:
             uniforms.scissorRadius = -1.0f; // the shader can skip it
 
         auto const isLarge = [&](float const size) { return size * std::abs(transform.getDeterminant()) > singleFillArea; };
-        auto isSingle = geometry.kind == VZGeometry::Kind::Quads && geometry.numParts <= 2 && isLarge((b.x2 - b.x1) * (b.y2 - b.y1))
-            && style.paint.type != VZPaintType::DashedLine; // which is long, but doesn't cover much
+        auto isSingle = style.effect >= 0
+            || (geometry.kind == VZGeometry::Kind::Quads && geometry.numParts <= 2 && isLarge((b.x2 - b.x1) * (b.y2 - b.y1))
+                && style.paint.type != VZPaintType::DashedLine); // which is long, but doesn't cover much
 
         // The inside of a large path doesn't need the shader for its edges. That one has to find the pixels of every cell if it's rotated
         auto rest = geometry;
@@ -604,6 +669,7 @@ protected:
     // One or more calls that can be drawn at once
     struct Batch {
         int singleCall = -1; // set if this is a single big fill
+        int effect = -1; // in the list of effects, those are always a single fill
         bool hasPaths = false; // if it draws cells
         bool isWideLine = false;
         bool isSimple = false; // if it only has colours, layers and tiles
@@ -657,6 +723,12 @@ protected:
         {
             return batches.empty() && opaqueAreas.empty();
         }
+    };
+
+    struct Effect {
+        int secondImage = 0;
+        std::array<VZEffects::vec4, VZEffects::maxValues> values;
+        ptrdiff_t numValues = 0;
     };
 
     // One draw call has the vertices of this many chunks, with space for 16 parts each. The last 16-bit index would be 0xFFFF, which Metal skips
@@ -720,7 +792,9 @@ protected:
             if (pass.isEmpty())
                 continue;
 
-            auto const width = framebufferBounds.getWidth(), height = pass.rows.getHeight();
+            // Effects can need more than what's on the screen
+            auto const width = pass.rows.width > framebufferBounds.getWidth() ? (pass.rows.width + 255) & ~255 : framebufferBounds.getWidth();
+            auto const height = pass.rows.getHeight();
             if (pass.width != width || pass.height < height) {
                 deleteImage(pass.image);
                 pass.width = width;
@@ -912,6 +986,7 @@ protected:
         }
         numOpaque = 0;
         calls.clear();
+        effects.clear();
         covers.clear();
         lastScissor.radius = std::numeric_limits<float>::quiet_NaN(); // the pixels can have another size in the next frame
         numLayers = 0;
@@ -948,6 +1023,7 @@ protected:
     float viewSize[2] {}; // of the framebuffer, in logical pixels
     int maxImageSize = 8192; // every GPU with Metal can do this, OpenGL tells us its own limit
     std::vector<Pass> passes { 2 }; // the second one has the tiles
+    std::vector<Effect> effects;
     static constexpr int tilePassSize = 2048;
     bool areTilesFull = false, clearTiles = false;
     int tileGeneration = 0, framesUntilTilesReset = 0;
@@ -982,7 +1058,7 @@ private:
         size_t firstCall;
         size_t pass;
         int id;
-        int firstOpaque;
+        bool isEmpty = true; // not about the layers inside of it
     };
 
     static int getIndex(uint64_t const address, int const capacity)
@@ -1222,6 +1298,8 @@ private:
         batch->numParts += call.geometry.numParts;
         batch->bounds.include(call.bounds);
         calls.push_back(call);
+        if (!layers.empty())
+            layers.back().isEmpty = false;
     }
 
     void writeUniforms(Uniforms& uniforms, Style const& style, VZTransform const& transform)

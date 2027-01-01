@@ -62,7 +62,7 @@ bool VZBackend::compileShaders(bool const useMetal, std::function<std::string(st
                 cases += "case " + std::to_string(static_cast<size_t>(VZPaintType::Custom) + i) + ": return " + sources[i].name + "();\n";
             }
         }
-        for (auto const& [name, code] : { std::pair<std::string, std::string&>("CUSTOM_FUNCTIONS\n", functions), { "CUSTOM_CASES\n", cases } })
+        for (auto const& [name, code] : { std::pair<std::string, std::string_view>("CUSTOM_FUNCTIONS\n", functions), { "CUSTOM_CASES\n", cases }, { "EFFECT_FUNCTIONS\n", effectShaderSource } })
             source.replace(source.find(name), name.size(), code);
         return compile(source);
     };

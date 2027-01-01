@@ -19,6 +19,7 @@ using VZPixelFormat = juce::Image::PixelFormat;
 using VZString = juce::String;
 using VZFont = juce::Font;
 using VZJustification = juce::Justification;
+using VZFile = juce::File;
 template<typename T> using VZPoint = juce::Point<T>;
 template<typename T> using VZRectangle = juce::Rectangle<T>;
 // clang-format on
@@ -31,6 +32,7 @@ template<typename T> using VZRectangle = juce::Rectangle<T>;
 #    include <cassert>
 #    include <cmath>
 #    include <cstdint>
+#    include <filesystem>
 #    include <memory>
 #    include <string>
 #    include <unordered_map>
@@ -46,6 +48,7 @@ template<typename T> using VZRectangle = juce::Rectangle<T>;
 #    endif
 
 using VZString = std::string; // UTF-8
+using VZFile = std::filesystem::path;
 
 enum class VZPixelFormat {
     ARGB, // premultiplied, with the bytes in the order blue, green, red, alpha
@@ -467,9 +470,13 @@ public:
     {
     }
 
+    // At 0, this replaces the first colour
     void addColour(double const proportion, VZColour const colour)
     {
-        stops.insert(std::ranges::upper_bound(stops, proportion, {}, &Stop::first), { proportion, colour });
+        if (proportion <= 0.0 && !stops.empty())
+            stops.front() = { 0.0, colour };
+        else
+            stops.insert(std::ranges::upper_bound(stops, proportion, {}, &Stop::first), { proportion, colour });
     }
 
     int getNumColours() const { return static_cast<int>(stops.size()); }
@@ -484,6 +491,12 @@ public:
     VZPoint<float> point1, point2;
     float startRadius = 0.0f, endRadius = -1.0f;
     bool isRadial = false;
+
+    enum class SpreadMethod {
+        pad,
+        reflect,
+        repeat
+    } spreadMethod = SpreadMethod::pad; // what it does after the last colour
 
 private:
     using Stop = std::pair<double, VZColour>;

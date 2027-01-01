@@ -263,6 +263,8 @@ public:
     explicit VZFallbackRenderer(Graphics& g, VZTextOutlines* outlines = nullptr)
         : graphics(g)
         , textOutlines(outlines)
+        , transforms(1, AffineTransform::scale(getPixelScale()))
+        , target(getVisiblePixels())
     {
     }
 
@@ -276,11 +278,13 @@ public:
     void save()
     {
         graphics.saveState();
+        transforms.push_back(transforms.back());
     }
 
     void restore()
     {
         graphics.restoreState();
+        transforms.pop_back();
     }
 
     void beginLayer(float const opacity, bool, Rectangle<float> const&)
@@ -296,6 +300,31 @@ public:
     void addTransform(AffineTransform const& transform)
     {
         graphics.addTransform(transform);
+        transforms.back() = transform.followedBy(transforms.back());
+    }
+
+    void drawEffects(std::shared_ptr<VZEffects const> const& effects)
+    {
+        auto const& toPixels = transforms.back();
+        auto const visible = getVisiblePixels().getIntersection(target).getSmallestIntegerContainer();
+        auto const [passes, sourceTransform] = effects->getPlan(toPixels, visible, 4096, std::max(int64_t(4000000), int64_t(4) * visible.getWidth() * visible.getHeight()));
+        if (passes.empty() || passes.back().area.isEmpty())
+            return;
+
+        auto const drawSource = [&](VZGraphics const& source, Rectangle<int> area) {
+            Image image(Image::ARGB, area.getWidth(), area.getHeight(), true, SoftwareImageType());
+            Graphics g(image);
+            g.addTransform(sourceTransform.translated(-area.getPosition()));
+            VZFallbackRenderer renderer(g, textOutlines);
+            source.replay(renderer);
+            return image;
+        };
+
+        Image const image(Image::ARGB, passes.back().area.getWidth(), passes.back().area.getHeight(), false, SoftwareImageType());
+        VZEffects::render(passes, drawSource, image);
+        Graphics::ScopedSaveState const state(graphics);
+        graphics.setOpacity(1.0f);
+        graphics.drawImageTransformed(image, AffineTransform::translation(passes.back().area.getPosition()).followedBy(toPixels.inverted()));
     }
 
     // Nothing can set one with JUCE 8
@@ -346,6 +375,12 @@ public:
 
     void setGradient(ColourGradient const& gradient, AffineTransform const& transform, float const opacity)
     {
+#if JUCE_MAJOR_VERSION >= 9
+        if (!gradient.isRadial && gradient.spreadMethod != ColourGradient::SpreadMethod::pad) {
+            setFill(getRepeated(gradient, graphics.getClipBounds().toFloat().transformedBy(transform.inverted()), gradient.spreadMethod == ColourGradient::SpreadMethod::reflect), transform, opacity);
+            return;
+        }
+#endif
         setFill(gradient, transform, opacity);
     }
 
@@ -526,6 +561,8 @@ public:
     }
 
 private:
+    Rectangle<float> getVisiblePixels() const { return graphics.getClipBounds().toFloat().transformedBy(transforms.back()); }
+
     // JUCE uses less memory and time for a shape if the clip region is small. Returns false if you can't see the shape at all
     bool clipToShape(Rectangle<float> const area)
     {
@@ -608,6 +645,8 @@ private:
     Graphics& graphics;
     VZTextOutlines* const textOutlines;
     SharedResourcePointer<VZShadowImages> const shadowImages;
+    std::vector<AffineTransform> transforms; // to pixels
+    Rectangle<float> const target; // everything that we can draw to, in pixels
 };
 
 // Draws with JUCE's software renderer on a few threads, in tiles that the message thread shows when all of them are finished

@@ -357,3 +357,22 @@ VZString VZGraphics::createSVG(VZRectangle<int> const area, DrawFunction const& 
     renderer.draw(g);
     return renderer.toString();
 }
+
+// The initial transform tells the drawing code its scale. The renderer supplies it on replay.
+std::shared_ptr<VZGraphics const> VZGraphics::record(DrawFunction const& draw, VZTransform const& transform)
+{
+    auto source = std::make_shared<VZGraphics>(context);
+    source->canMove = true;
+    source->state().transform = transform;
+    source->saveState();
+    draw(*source);
+    source->restoreState();
+    source->states = {};
+    return source;
+}
+
+void VZGraphics::drawEffects(VZEffects effects)
+{
+    auto const area = effects.area;
+    addDraw(area, DrawCall::DrawEffects, std::make_shared<VZEffects const>(std::move(effects)));
+}

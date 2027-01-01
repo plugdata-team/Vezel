@@ -22,6 +22,7 @@
 
 class VZGraphicsContext;
 class VZRenderer;
+struct VZEffects;
 
 // A copy of an image on the GPU. If there is no renderer, this only holds on to the image. Commands that draw it keep it alive, so you can let go of it at any time
 class VZTexture {
@@ -427,47 +428,65 @@ public:
     // draw its own line ends. It shares the path instead of copying it, because there can be thousands of these. The render thread can be the one that frees it
     void strokeWithShader(VZShader const& shader, std::shared_ptr<VZPath const> path, float thickness, VZShader::Parameters const& parameters);
 
+    struct SVGOptions {
+        VZFile folder; // the image can use other images and fonts that are inside of this
+        std::optional<double> time; // shows the animations at this number of seconds, without it they do nothing
+#if !JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
+        std::function<VZImage(std::string const& data)> loadImage; // from PNG and JPEG files, without this it leaves those out
+#endif
+    };
+
+    // Draws an SVG image at the current origin. This parses it every time, so use a VZComponentPainter that caches if it's large.
+    // It leaves out scripts, and only draws the text of HTML. Without JUCE it leaves out all HTML, and text without an embedded font
+    // uses the current one
+    void drawSVG(VZString const& svg, SVGOptions const& options = {});
+
     // Draws an image that only stays on the GPU, always at full opacity. The function loads it, if that didn't happen yet or if the texture is lost. Returns false if that fails
     bool drawTexture(VZTexture::Ptr& texture, VZPoint<float> position, std::function<VZImage()> const& loadImage);
 
+    // Each ordinary command has one renderer method. Keep the enum and the replay switch in sync.
+    // DrawRecording expands another command stream, so it has its own case.
+#define VEZEL_DRAW_CALLS(X) \
+    X(Save, save) \
+    X(Restore, restore) \
+    X(BeginLayer, beginLayer) \
+    X(EndLayer, endLayer) \
+    X(AddTransform, addTransform) \
+    X(ReduceClip, reduceClip) \
+    X(ClipToPath, clipToPath) \
+    X(ClipToRectangles, clipToRectangles) \
+    X(ExcludeClip, excludeClip) \
+    X(ClipToImage, clipToImage) \
+    X(SetBlendMode, setBlendMode) \
+    X(SetColour, setColour) \
+    X(SetGradient, setGradient) \
+    X(SetTiledImage, setTiledImage) \
+    X(FillPath, fillPath) \
+    X(StrokePath, strokePath) \
+    X(DrawLine, drawLine) \
+    X(DrawDashedLine, drawDashedLine) \
+    X(FillRect, fillRect) \
+    X(StrokeRect, strokeRect) \
+    X(FillRoundedRect, fillRoundedRect) \
+    X(StrokeRoundedRect, strokeRoundedRect) \
+    X(FillEllipse, fillEllipse) \
+    X(StrokeEllipse, strokeEllipse) \
+    X(DrawRoundedRect, drawRoundedRect) \
+    X(DrawShadow, drawShadow) \
+    X(DrawPathShadow, drawPathShadow) \
+    X(DrawDotGrid, drawDotGrid) \
+    X(FillWithShader, fillWithShader) \
+    X(StrokeWithShader, strokeWithShader) \
+    X(DrawTexture, drawTexture) \
+    X(DrawString, drawString) \
+    X(DrawGlyphRun, drawGlyphRun)
+
     enum class DrawCall : uint8_t {
-        Save,
-        Restore,
-        BeginLayer, // everything until the end of the layer gets this opacity. The other arguments tell if that needs a texture, and where it draws
-        EndLayer,
-        AddTransform,
-        ReduceClip,
-        ClipToPath,
-        ClipToRectangles,
-        ExcludeClip, // the other argument is what the clip region was before
-        ClipToImage,
-        SetBlendMode,
-
-        // Everything below uses the last one of these, unless it has its own colours
-        SetColour,
-        SetGradient,
-        SetTiledImage,
-
-        FillPath,
-        StrokePath,
-        DrawLine,
-        DrawDashedLine,
-        FillRect,
-        StrokeRect,
-        FillRoundedRect,
-        StrokeRoundedRect,
-        FillEllipse,
-        StrokeEllipse,
-        DrawRoundedRect,
-        DrawShadow,
-        DrawPathShadow,
-        DrawDotGrid,
-        FillWithShader,
-        StrokeWithShader,
-        DrawTexture, // images that only have an alpha channel get this colour, others only use its alpha
-        DrawString,
-        DrawGlyphRun,
+#define VEZEL_COMMAND(name, method) name,
+        VEZEL_DRAW_CALLS(VEZEL_COMMAND)
+#undef VEZEL_COMMAND
         DrawRecording,
+        DrawEffects,
         Data, // something that the next command uses
         Bounds // of the next command, only in recordings
     };
@@ -496,40 +515,12 @@ public:
                     continue;
 
                 switch (command.type) {
-                case DrawCall::Save: call(&Renderer::save); break;
-                case DrawCall::Restore: call(&Renderer::restore); break;
-                case DrawCall::BeginLayer: call(&Renderer::beginLayer); break;
-                case DrawCall::EndLayer: call(&Renderer::endLayer); break;
-                case DrawCall::AddTransform: call(&Renderer::addTransform); break;
-                case DrawCall::ReduceClip: call(&Renderer::reduceClip); break;
-                case DrawCall::ClipToPath: call(&Renderer::clipToPath); break;
-                case DrawCall::ClipToRectangles: call(&Renderer::clipToRectangles); break;
-                case DrawCall::ExcludeClip: call(&Renderer::excludeClip); break;
-                case DrawCall::ClipToImage: call(&Renderer::clipToImage); break;
-                case DrawCall::SetBlendMode: call(&Renderer::setBlendMode); break;
-                case DrawCall::SetColour: call(&Renderer::setColour); break;
-                case DrawCall::SetGradient: call(&Renderer::setGradient); break;
-                case DrawCall::SetTiledImage: call(&Renderer::setTiledImage); break;
-                case DrawCall::FillPath: call(&Renderer::fillPath); break;
-                case DrawCall::StrokePath: call(&Renderer::strokePath); break;
-                case DrawCall::DrawLine: call(&Renderer::drawLine); break;
-                case DrawCall::DrawDashedLine: call(&Renderer::drawDashedLine); break;
-                case DrawCall::FillRect: call(&Renderer::fillRect); break;
-                case DrawCall::StrokeRect: call(&Renderer::strokeRect); break;
-                case DrawCall::FillRoundedRect: call(&Renderer::fillRoundedRect); break;
-                case DrawCall::StrokeRoundedRect: call(&Renderer::strokeRoundedRect); break;
-                case DrawCall::FillEllipse: call(&Renderer::fillEllipse); break;
-                case DrawCall::StrokeEllipse: call(&Renderer::strokeEllipse); break;
-                case DrawCall::DrawRoundedRect: call(&Renderer::drawRoundedRect); break;
-                case DrawCall::DrawShadow: call(&Renderer::drawShadow); break;
-                case DrawCall::DrawPathShadow: call(&Renderer::drawPathShadow); break;
-                case DrawCall::DrawDotGrid: call(&Renderer::drawDotGrid); break;
-                case DrawCall::FillWithShader: call(&Renderer::fillWithShader); break;
-                case DrawCall::StrokeWithShader: call(&Renderer::strokeWithShader); break;
-                case DrawCall::DrawTexture: call(&Renderer::drawTexture); break;
-                case DrawCall::DrawString: call(&Renderer::drawString); break;
-                case DrawCall::DrawGlyphRun: call(&Renderer::drawGlyphRun); break;
+#define VEZEL_REPLAY(name, method) case DrawCall::name: call(&Renderer::method); break;
+                    VEZEL_DRAW_CALLS(VEZEL_REPLAY)
+#undef VEZEL_REPLAY
+#undef VEZEL_DRAW_CALLS
                 case DrawCall::DrawRecording: std::get<0>(getArguments<std::shared_ptr<VZGraphics const>>(command))->replay(renderer); break;
+                case DrawCall::DrawEffects: call(&Renderer::drawEffects); break;
                 case DrawCall::Data:
                 case DrawCall::Bounds: break;
                 }
@@ -574,6 +565,7 @@ private:
     friend class VZLowLevelGraphicsContext;
     friend class VZComponentPainter;
     friend class VZSurface;
+    friend class VZSVGPainter;
 
     struct State {
         VZRectangle<int> clip { -1'000'000, -1'000'000, 2'000'000, 2'000'000 };
@@ -605,6 +597,8 @@ private:
     }
 
     void drawFallback(VZShader const& shader, VZShader::Shape shape, VZShader::Parameters const& parameters);
+    std::shared_ptr<VZGraphics const> record(DrawFunction const& draw, VZTransform const& transform = {});
+    void drawEffects(VZEffects effects);
 
     VZRectangle<int> getTransformedBounds(VZRectangle<float> const& area) const
     {
@@ -704,7 +698,7 @@ private:
 #ifndef NDEBUG
         command->argumentTypes = &typeid(Arguments);
 #endif
-        if (type == DrawCall::DrawRecording || type == DrawCall::SetBlendMode)
+        if (type == DrawCall::DrawRecording || type == DrawCall::DrawEffects || type == DrawCall::SetBlendMode)
             for (auto& layer : layers)
                 layer.needsTexture = true;
         return arguments;

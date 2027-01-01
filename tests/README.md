@@ -5,7 +5,7 @@
 - `SharedTests.h` has the tests that are in both of them. Vezel has its own types without JUCE, so put a new test in here if it doesn't need JUCE
 - `Benchmarks.cpp` is about speed, the rest of this page explains how to use it
 - `TestBackend.h` lets all of them look at what goes to the GPU, without a GPU
-- `OffscreenBackend.h` lets the tests and benchmarks with JUCE draw with a real GPU without a window, and read the pixels. The tests skip this if there is no GPU
+- `OffscreenBackend.h` lets the tests and benchmarks draw with a real GPU without a window, and read the pixels. Without JUCE, that only works with Metal. The tests skip this if there is no GPU
 
 ## Building
 
@@ -136,7 +136,7 @@ benchmarks.add("common/circles", Benchmarks::Full, "100 moving circles", [] {
 });
 ```
 
-`g` is a `VZGraphics` for Vezel, and a `JUCECanvas` for JUCE. That one calls `juce::Graphics` directly, so nothing of Vezel is in the results. Use `addVezelOnly()` for things that JUCE can't do.
+`g` is a `VZGraphics` for Vezel, and a `JUCECanvas` for JUCE. That one calls `juce::Graphics` directly, so nothing of Vezel is in the results, except for SVG images. Use `addVezelOnly()` for things that JUCE can't do.
 
 ## Adding a JUCE renderer
 

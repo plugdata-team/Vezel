@@ -157,7 +157,7 @@ public:
 
     ~GLBackend() override
     {
-        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, simpleShaders[0].program, simpleShaders[1].program, simpleShaders[2].program, solidShader.program, opaqueShader.program, blitProgram })
+        for (auto const program : { normalShader.program, pathShader.program, singleShader.program, simpleShaders[0].program, simpleShaders[1].program, simpleShaders[2].program, solidShader.program, opaqueShader.program, effectShader.program, blitProgram })
             glDeleteProgram(program);
         for (auto const buffer : { indexBuffer, uniformBuffer.id, blitBuffer, pointBuffer })
             glDeleteBuffers(1, &buffer);
@@ -304,6 +304,8 @@ public:
             uploadPointTexture();
             glBindVertexArray(vertexArray);
 
+            if (!effects.empty() && !effectShader.program)
+                createEffectShader();
             drawLayers([&](Pass const& pass, bool const shouldClear) {
                 VZRectangle<int> const bounds(pass.width, pass.height);
                 bindLayerFramebuffer(findImage(pass.image)->texture);
@@ -322,6 +324,8 @@ public:
             glBlendEquation(GL_FUNC_ADD);
             glBindVertexArray(0);
             glUseProgram(0);
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, 0);
             glActiveTexture(GL_TEXTURE1);
             glBindTexture(pointTarget, 0);
             glActiveTexture(GL_TEXTURE0);
@@ -429,6 +433,19 @@ private:
 #endif
         }
         return "";
+    }
+
+    // Compiling this can take a while, so it only happens when something needs it
+    void createEffectShader()
+    {
+        std::string error;
+        effectShader = createShader(shaderSource, "#define EFFECTS\n", error);
+        if (!effectShader.program)
+            writeToLog("Vezel: failed to compile the OpenGL shader for effects: " + error);
+
+        glUseProgram(effectShader.program);
+        glUniform1i(glGetUniformLocation(effectShader.program, "tex2"), 2);
+        effectValues = glGetUniformLocation(effectShader.program, "values");
     }
 
     static GLuint createProgram(char const* source, std::string const& defines, std::initializer_list<char const*> attributes, std::string& error)
@@ -657,7 +674,7 @@ private:
     {
         auto const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
         glViewport(0, 0, bounds.getWidth(), bounds.getHeight());
-        for (auto const* shader : { &opaqueShader, &solidShader, &singleShader, &pathShader, &simpleShaders[0], &simpleShaders[1], &simpleShaders[2], &normalShader }) {
+        for (auto const* shader : { &effectShader, &opaqueShader, &solidShader, &singleShader, &pathShader, &simpleShaders[0], &simpleShaders[1], &simpleShaders[2], &normalShader }) {
             if (!shader->program)
                 continue;
 
@@ -798,6 +815,8 @@ private:
 
     Shader const& getShader(Batch const& batch) const
     {
+        if (batch.effect >= 0)
+            return effectShader;
         if (auto const index = getSimpleShader(batch); index >= 0 && simpleShaders[index].program)
             return simpleShaders[index];
         return batch.solidColour ? solidShader : batch.singleCall >= 0 ? singleShader : batch.hasPaths ? pathShader : normalShader;
@@ -806,10 +825,18 @@ private:
     void draw(Batch const& batch) override
     {
         auto const& shader = getShader(batch);
-        if (auto const& colour = batch.solidColour)
+        if (auto const& colour = batch.solidColour) {
             glUniform4fv(shader.colour, 1, getPremultiplied(*colour).data());
-        else if (batch.singleCall >= 0)
+        } else if (batch.effect >= 0) {
+            auto const& effect = effects[batch.effect];
+            auto const* secondImage = findImage(effect.secondImage);
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, secondImage ? secondImage->texture : emptyTexture.texture);
+            glActiveTexture(GL_TEXTURE0);
+            glUniform4fv(effectValues, static_cast<GLsizei>(effect.numValues), &effect.values[0].x);
+        } else if (batch.singleCall >= 0) {
             glUniform1i(shader.singleCall, batch.singleCall);
+        }
 
         for (int i = 0; i < batch.numChunks; i += chunksPerDraw) {
             auto const numIndices = std::min(batch.numChunks - i, chunksPerDraw) * batch.chunkSize * 6;
@@ -826,10 +853,11 @@ private:
 
     static constexpr int pointsPerRow = 2048; // every GPU supports textures that are this wide
 
-    Shader normalShader, pathShader, singleShader, solidShader, opaqueShader;
+    Shader normalShader, pathShader, singleShader, solidShader, opaqueShader, effectShader;
     Shader simpleShaders[3]; // faster versions of the first three, that can only draw colours, layers and tiles
     std::string shaderSource;
     bool hasDrawn = false;
+    GLint effectValues = -1;
     Buffer uniformBuffer;
     GLuint vertexArray = 0, indexBuffer = 0;
     GLenum pointTarget = GL_TEXTURE_2D; // or GL_TEXTURE_BUFFER, then the texture reads from pointBuffer

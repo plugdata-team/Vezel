@@ -24,6 +24,7 @@
 #endif
 
 // These aren't separate files to the compiler, so each of them can use everything above it
+#include "source/VZEffects.cpp"
 #include "source/VZBackend.cpp"
 #include "source/VZShaders.cpp"
 #include "source/VZShader.cpp"
@@ -31,6 +32,7 @@
 #include "source/VZRenderer.cpp"
 #include "source/VZSVGRenderer.cpp"
 #include "source/VZGraphics.cpp"
+#include "source/VZSVG.cpp"
 
 #if VEZEL_GL
 #    include "source/VZBackendGL.cpp"

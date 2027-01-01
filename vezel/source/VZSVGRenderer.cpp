@@ -11,6 +11,17 @@
 
 static std::string encodePNG(VZImage const& image);
 
+// Plugin hosts can have a locale with a comma. Without decimals, this has up to 6 digits
+static std::string toText(float const value, int const decimals = 0)
+{
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    if (decimals > 0)
+        stream << std::fixed << std::setprecision(decimals);
+    stream << value;
+    return stream.str();
+}
+
 // For renderers that draw with paths. The sizes come from the fragment shader. The dashes are in the middle of every period, including their round ends
 template<typename Renderer>
 static void drawDashes(Renderer& renderer, VZPoint<float> const start, VZPoint<float> const end, float const thickness, float const dashLength)
@@ -87,6 +98,47 @@ public:
     void endLayer()
     {
         restore();
+    }
+
+    void drawEffects(std::shared_ptr<VZEffects const> const& effects)
+    {
+        auto const drawSource = [&](size_t const index) {
+            save();
+            state().clip = { -1.0e9f, -1.0e9f, 2.0e9f, 2.0e9f };
+            effects->nodes[index].source->replay(*this);
+            restore();
+        };
+
+        auto const& output = effects->nodes[effects->output];
+        switch (effects->kind) {
+        case VZEffects::Kind::Filter: {
+            if (auto const& css = effects->css; !css.filter.empty()) {
+                add("<g" + attribute("filter", escape(css.filter)) + attribute("color", escape(css.colour)) + attribute("font-size", escape(css.fontSize)) + ">");
+                break;
+            }
+            auto const id = getId("filter");
+            addFilter(*effects, id);
+            add("<g" + attribute("filter", "url(#" + id + ")") + ">");
+            break;
+        }
+        case VZEffects::Kind::Mask: {
+            auto const id = getId("mask");
+            add("<mask" + attribute("id", id) + getArea(effects->area) + (output.values[0].w != 0.0f ? " style=\"mask-type:alpha\"" : "") + " maskUnits=\"userSpaceOnUse\">");
+            drawSource(1);
+            add("</mask>");
+            add("<g" + attribute("mask", "url(#" + id + ")") + ">");
+            break;
+        }
+        case VZEffects::Kind::Blend:
+            add("<g style=\"isolation:isolate\">");
+            drawSource(1);
+            add("<g style=\"mix-blend-mode:" + std::string(VZEffects::blendModes[static_cast<size_t>(output.values[0].x)]) + "\">");
+            break;
+        }
+        drawSource(0);
+        if (effects->kind == VZEffects::Kind::Blend)
+            add("</g>");
+        add("</g>");
     }
 
     void setBlendMode(VZBlendMode)
@@ -316,6 +368,164 @@ private:
         return type + std::to_string(++lastId);
     }
 
+    // A document in a data URI, which shows exactly this area
+    static std::string getImage(VZGraphics const& commands, VZRectangle<float> const& area)
+    {
+        auto const wholeArea = area.getSmallestIntegerContainer();
+        VZSVGRenderer renderer(wholeArea);
+        commands.replay(renderer);
+        auto const visible = area - wholeArea.getPosition().toFloat();
+        auto const viewBox = number(visible.getX()) + " " + number(visible.getY()) + " " + number(visible.getWidth()) + " " + number(visible.getHeight());
+        return "data:image/svg+xml;base64," + toBase64("<svg xmlns=\"http://www.w3.org/2000/svg\"" + attribute("width", number(area.getWidth())) + attribute("height", number(area.getHeight())) + attribute("viewBox", viewBox) + ">" + renderer.toString() + "</svg>");
+    }
+
+    // SVG uses the colour space of each primitive instead of separate conversion nodes.
+    void addFilter(VZEffects const& graph, std::string const& id)
+    {
+        using enum VZEffects::Type;
+        auto const& nodes = graph.nodes;
+        auto const original = [&](int index) {
+            while (index >= 0 && (nodes[index].type == TO_LINEAR || nodes[index].type == TO_SRGB))
+                index = nodes[index].inputs[0];
+            return index;
+        };
+        bool hasTransparent = false;
+        auto const inputName = [&](int index) {
+            index = original(index);
+            if (index < 0 && !hasTransparent) {
+                add("<feFlood flood-opacity=\"0\" result=\"r-1\"/>");
+                hasTransparent = true;
+            }
+            if (index >= 0 && index == graph.sourceAlpha) return std::string("SourceAlpha");
+            return index == 0 ? std::string("SourceGraphic") : "r" + std::to_string(index);
+        };
+
+        auto const areaOf = [&](int const index) { return index < 0 ? graph.area : nodes[index].area; };
+        add("<filter" + attribute("id", id) + getArea(graph.area, true) + " filterUnits=\"userSpaceOnUse\">");
+        auto const output = original(graph.output);
+        // Stop at the selected result, even if later primitives were recorded.
+        for (int i = 1; i <= output; ++i) {
+            auto const& node = nodes[i];
+            if (original(i) != i || i == graph.sourceAlpha) continue;
+            auto attributes = attribute("result", "r" + std::to_string(i));
+            if (!node.linear)
+                attributes += attribute("color-interpolation-filters", "sRGB");
+            // A primitive normally covers the union of its inputs. Tiles cover the full filter.
+            auto inherited = graph.area;
+            if (node.type != SOURCE && node.type != FLOOD && node.type != TURBULENCE) {
+                attributes += attribute("in", inputName(node.inputs[0]));
+                if (node.type != TILE) inherited = areaOf(node.inputs[0]);
+            }
+            if (node.type == BLEND || node.type == COMPOSITE || node.type == DISPLACEMENT) {
+                attributes += attribute("in2", inputName(node.inputs[1]));
+                inherited = inherited.getUnion(areaOf(node.inputs[1]));
+            }
+            if (node.area != inherited)
+                attributes += getArea(node.area, true);
+            add(getPrimitive(node, attributes));
+        }
+        if (output == 0 || output == graph.sourceAlpha)
+            add("<feOffset" + attribute("in", inputName(output)) + "/>");
+        add("</filter>");
+    }
+
+    static std::string getPrimitive(VZEffects::Effect const& node, std::string const& attributes)
+    {
+        using enum VZEffects::Type;
+        using vec4 = VZEffects::vec4;
+        auto const& v = node.values; // packed shader parameters
+        auto const p = v.empty() ? vec4() : v.front();
+        auto const pair = [&] { return toText(p.x) + " " + toText(p.y); };
+        auto const colour = [&](vec4 const& c) { return getHex(node.linear ? VZEffectMath::fromLinear(c) : VZEffectMath::toColour(c)); };
+        auto const toDegrees = [](float const radians) { return radians * (180.0f / std::numbers::pi_v<float>); };
+        auto const numbers = [](int const count, auto const& get) {
+            std::string result;
+            for (int i = 0; i < count; ++i)
+                result += (i ? " " : "") + toText(get(i));
+            return result;
+        };
+        auto const primitive = [&](std::string const& tag, std::string const& parameters = {}, std::string const& children = {}) {
+            auto const start = "<fe" + tag + attributes + parameters;
+            return children.empty() ? start + "/>" : start + ">" + children + "</fe" + tag + ">";
+        };
+
+        switch (node.type) {
+        case SOURCE: {
+            if (!node.image)
+                return primitive("Image", attribute("href", getImage(*node.source, node.area)));
+            auto image = attribute("href", escape(node.image->href));
+            if (!node.image->aspectRatio.empty())
+                image += attribute("preserveAspectRatio", escape(node.image->aspectRatio));
+            if (!node.image->rendering.empty())
+                image += attribute("image-rendering", escape(node.image->rendering));
+            return primitive("Image", image);
+        }
+        case TILE: return primitive("Tile");
+        case COPY: return primitive("Offset", attribute("dx", p.x) + attribute("dy", p.y));
+        case BLUR: return primitive("GaussianBlur", attribute("stdDeviation", pair()));
+        case BLEND: return primitive("Blend", attribute("mode", std::string(VZEffects::blendModes[static_cast<size_t>(p.x)])));
+        case FLOOD:
+            return primitive("Flood", attribute("flood-color", colour(VZEffectMath::EffectShader().unpremultiply(p))) + attribute("flood-opacity", p.w));
+        case COLOUR_MATRIX:
+            // Four rows and a separate bias vector in the shader, four rows of five in SVG.
+            return primitive("ColorMatrix", attribute("values", numbers(20, [&](int const i) { return i % 5 == 4 ? v[4][i / 5] : v[i / 5][i % 5]; })));
+        case COMPOSITE:
+            for (auto const& [op, weights] : VZEffects::composites)
+                if (p == weights && v[1] == vec4())
+                    return primitive("Composite", attribute("operator", op));
+            return primitive("Composite", attribute("operator", "arithmetic") + attribute("k1", v[1].x) + attribute("k2", p.x) + attribute("k3", p.z) + attribute("k4", v[1].y));
+        case MORPHOLOGY:
+            return primitive("Morphology", attribute("operator", p.z > 0.0f ? "dilate" : "erode") + attribute("radius", pair()));
+        case DISPLACEMENT: {
+            auto const channel = [](vec4 const& c) { return c.x != 0.0f ? "R" : c.y != 0.0f ? "G" : c.z != 0.0f ? "B" : "A"; };
+            return primitive("DisplacementMap", attribute("scale", p.x) + attribute("xChannelSelector", channel(v[1])) + attribute("yChannelSelector", channel(v[2])));
+        }
+        case TURBULENCE:
+            return primitive("Turbulence", attribute("baseFrequency", pair()) + attribute("numOctaves", p.z) + attribute("seed", std::to_string(node.seed))
+                + attribute("type", p.w != 0.0f ? "fractalNoise" : "turbulence") + attribute("stitchTiles", v[1].x != 0.0f || v[1].y != 0.0f ? "stitch" : "noStitch"));
+        case TRANSFER: {
+            std::string children;
+            for (int i = 0; i < 4; ++i) {
+                auto const f = v[i];
+                if (f.x == 0.0f) continue;
+                children += std::string("<feFunc") + "RGBA"[i];
+                if (f.x <= 2.0f)
+                    children += attribute("type", f.x == 1.0f ? "table" : "discrete") + attribute("tableValues", numbers(static_cast<int>(f.y), [&](int const j) { return v[4 + i * 12 + j / 4][j % 4]; }));
+                else if (f.x == 3.0f)
+                    children += attribute("type", "linear") + attribute("slope", f.y) + attribute("intercept", f.z);
+                else
+                    children += attribute("type", "gamma") + attribute("amplitude", f.y) + attribute("exponent", f.z) + attribute("offset", f.w);
+                children += "/>";
+            }
+            return primitive("ComponentTransfer", {}, children);
+        }
+        case CONVOLUTION: {
+            // The kernel is already divided by its divisor and packed in reverse order.
+            auto const count = static_cast<int>(p.x * p.y);
+            auto const kernel = numbers(count, [&](int const i) { return v[4 + (count - i - 1) / 4][(count - i - 1) % 4]; });
+            return primitive("ConvolveMatrix", attribute("order", pair()) + attribute("targetX", p.z) + attribute("targetY", p.w) + attribute("kernelMatrix", kernel) + attribute("divisor", "1") + attribute("bias", v[1].x)
+                + attribute("edgeMode", v[2].x == 0.0f ? "none" : v[2].x == 1.0f ? "duplicate" : "wrap") + attribute("preserveAlpha", v[2].y != 0.0f ? "true" : "false"));
+        }
+        case LIGHTING: {
+            auto const light = v[1];
+            std::string source;
+            if (light.w == 0.0f) {
+                source = "<feDistantLight" + attribute("azimuth", toDegrees(std::atan2(light.y, light.x))) + attribute("elevation", toDegrees(std::atan2(light.z, std::hypot(light.x, light.y))));
+            } else {
+                source = (light.w == 1.0f ? "<fePointLight" : "<feSpotLight") + attribute("x", light.x) + attribute("y", light.y) + attribute("z", light.z);
+                if (light.w == 2.0f)
+                    source += attribute("pointsAtX", v[2].x) + attribute("pointsAtY", v[2].y) + attribute("pointsAtZ", v[2].z)
+                        + attribute("specularExponent", v[3].w) + attribute("limitingConeAngle", toDegrees(std::acos(v[2].w)));
+            }
+            auto const params = attribute("lighting-color", colour(v[3])) + attribute("surfaceScale", p.x);
+            if (p.w != 0.0f)
+                return primitive("SpecularLighting", params + attribute("specularConstant", p.y) + attribute("specularExponent", p.z), source + "/>");
+            return primitive("DiffuseLighting", params + attribute("diffuseConstant", p.y), source + "/>");
+        }
+        default: return {};
+        }
+    }
+
     void addShadow(std::string const& shape, VZRectangle<float> const area, VZGraphics::ShadowLayer const& layer, VZColour const colour)
     {
         // This deviation blurs as much as the weights in VZShadowMask, at two pixels per point
@@ -368,6 +578,10 @@ private:
                 definition += attribute("cx", number(centre.x, 5)) + attribute("cy", number(centre.y, 5)) + attribute("r", number(radius, 5)) + attribute("fx", number(start.x, 5)) + attribute("fy", number(start.y, 5)) + getStartRadius(gradient);
             else
                 definition += attribute("x1", number(start.x, 5)) + attribute("y1", number(start.y, 5)) + attribute("x2", number(end.x, 5)) + attribute("y2", number(end.y, 5));
+#if JUCE_MAJOR_VERSION != 8
+            if (gradient.spreadMethod != VZGradient::SpreadMethod::pad)
+                definition += attribute("spreadMethod", gradient.spreadMethod == VZGradient::SpreadMethod::reflect ? "reflect" : "repeat");
+#endif
             definition += (fill.transform.isIdentity() ? "" : getTransform(fill.transform, "gradientTransform")) + ">";
             for (int i = 0; i < gradient.getNumColours(); i++) {
                 auto const colour = gradient.getColour(i).withMultipliedAlpha(fill.colour.getFloatAlpha());
@@ -480,10 +694,7 @@ private:
         if (decimals == 0)
             return std::to_string(std::lrint(value));
 
-        std::ostringstream stream;
-        stream.imbue(std::locale::classic()); // plugin hosts can have one with a comma
-        stream << std::fixed << std::setprecision(decimals) << value;
-        auto text = stream.str();
+        auto text = toText(value, decimals);
         text.erase(text.find_last_not_of('0') + 1);
         if (text.ends_with('.'))
             text.pop_back();
@@ -493,6 +704,21 @@ private:
     static std::string attribute(std::string const& name, std::string const& value)
     {
         return " " + name + "=\"" + value + "\"";
+    }
+
+    static std::string attribute(std::string const& name, float const value) { return attribute(name, toText(value)); }
+
+    static std::string escape(std::string_view const text)
+    {
+        std::string result;
+        for (auto const c : text) {
+            if (c == '&') result += "&amp;";
+            else if (c == '<') result += "&lt;";
+            else if (c == '>') result += "&gt;";
+            else if (c == '"') result += "&quot;";
+            else result += c;
+        }
+        return result;
     }
 
     static std::string getTransform(VZTransform const& t, std::string const& name = "transform")
@@ -507,9 +733,10 @@ private:
         return attribute(name, "matrix(" + values + ")");
     }
 
-    static std::string getArea(VZRectangle<float> const area)
+    static std::string getArea(VZRectangle<float> const area, bool const precise = false)
     {
-        return attribute("x", number(area.getX())) + attribute("y", number(area.getY())) + attribute("width", number(area.getWidth())) + attribute("height", number(area.getHeight()));
+        auto const format = [precise](float const value) { return precise ? toText(value) : number(value); };
+        return attribute("x", format(area.getX())) + attribute("y", format(area.getY())) + attribute("width", format(area.getWidth())) + attribute("height", format(area.getHeight()));
     }
 
     static std::string getRoundedArea(VZRectangle<float> const area, float const cornerSize)

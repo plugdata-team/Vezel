@@ -1,6 +1,6 @@
 #pragma once
 
-// Include vezel_juce.mm before this, because the internals of Vezel have no headers
+// Include vezel_juce.mm or vezel.cpp before this, because the internals of Vezel have no headers
 
 #include <functional>
 
@@ -11,11 +11,11 @@ struct OffscreenBackend {
     std::unique_ptr<VZBackend> backend;
     std::function<void()> activate; // has to happen before using it
     std::function<void()> finish; // waits for the GPU
-    std::function<Image(int width, int height)> capture;
-    std::function<String()> getErrors {}; // since the last time
+    std::function<VZImage(int width, int height)> capture;
+    std::function<VZString()> getErrors {}; // since the last time
 };
 
-#if VEZEL_GL
+#if VEZEL_GL && JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
 // JUCE only makes a context for a window. It's as small as possible, because everything goes to a framebuffer
 class GLWindow final : public Component
     , private OpenGLRenderer {
@@ -110,17 +110,17 @@ OffscreenBackend createGLBackend(bool const canUseBufferTexture = true)
 }
 #endif
 
-#if JUCE_MAC || JUCE_IOS
-String gpuName; // a part of it, or the default one if it's empty
+#if __APPLE__
+VZString gpuName; // a part of it, or the default one if it's empty
 
 id<MTLDevice> getMetalDevice()
 {
     static id<MTLDevice> const device = [] {
         id<MTLDevice> result = MTLCreateSystemDefaultDevice();
-#    if JUCE_MAC
+#    if TARGET_OS_OSX
         auto* const all = MTLCopyAllDevices();
         for (id<MTLDevice> other in all)
-            if (gpuName.isNotEmpty() && String::fromUTF8(other.name.UTF8String).containsIgnoreCase(gpuName))
+            if ([other.name localizedCaseInsensitiveContainsString:@(toStdString(gpuName).c_str())])
                 result = [other retain];
         [all release];
 #    endif
@@ -165,7 +165,7 @@ void withAutoreleasePool(std::function<void()> const& function)
 @end
 
 namespace {
-Image readTexture(id<MTLTexture> const texture)
+VZImage readTexture(id<MTLTexture> const texture)
 {
     auto const width = texture.width, height = texture.height, bytesPerRow = width * 4;
     auto* const buffer = [[texture.device newBufferWithLength:bytesPerRow * height options:MTLResourceStorageModeShared] autorelease];
@@ -178,8 +178,8 @@ Image readTexture(id<MTLTexture> const texture)
     [commands commit];
     [commands waitUntilCompleted];
 
-    Image image(Image::ARGB, static_cast<int>(width), static_cast<int>(height), false, SoftwareImageType());
-    Image::BitmapData const pixels(image, Image::BitmapData::writeOnly);
+    VZImage image(VZPixelFormat::ARGB, static_cast<int>(width), static_cast<int>(height), false);
+    VZImage::BitmapData const pixels(image, VZImage::BitmapData::writeOnly);
     for (size_t y = 0; y < height; y++)
         std::memcpy(pixels.getLinePointer(static_cast<int>(y)), static_cast<std::byte const*>(buffer.contents) + y * bytesPerRow, bytesPerRow);
     return image;
@@ -212,7 +212,7 @@ OffscreenBackend createMetalBackend()
                 @autoreleasepool {
                     target->present(width, height, 0.0f, {});
                     target->waitUntilIdle(); // readTexture() has a queue of its own, which doesn't wait for this one
-                    return layer.lastTexture ? readTexture(layer.lastTexture) : Image();
+                    return layer.lastTexture ? readTexture(layer.lastTexture) : VZImage();
                 }
             }
         };

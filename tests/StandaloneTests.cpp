@@ -1,10 +1,10 @@
 // The tests without JUCE. RenderingTests.cpp has the rest of them
 #include <vezel/vezel.cpp>
 
+#include "OffscreenBackend.h"
 #include "TestBackend.h"
 #include "SharedTests.h"
 
-#include <fstream>
 #include <iterator>
 
 namespace {
@@ -147,6 +147,68 @@ void testFonts()
     expect(missing.size() == 1 && missing[0].index == 0 && !fromFile->getGlyphs(U"a")[0].fallback, "A font uses its fallback for characters that it has");
 }
 #endif
+
+#if VEZEL_METAL
+void testSVGImages()
+{
+    auto offscreen = createMetalBackend();
+    if (!offscreen.backend) {
+        std::cerr << "Metal doesn't work here, so SVG images aren't tested\n";
+        return;
+    }
+
+    auto const renderer = std::make_shared<VZRenderer>(std::move(offscreen.backend));
+    VZGraphicsContext context(renderer);
+    VZGraphics graphics(context);
+    auto const drawImage = [&](int const width, int const height, std::function<void(VZGraphics&)> const& draw) {
+        VZImage image;
+        withAutoreleasePool([&] {
+            VZRectangle<int> const area(width, height);
+            renderer->getBackend().createFramebuffer(width, height);
+            context.beginFrame(graphics, 1.0f, { area });
+            draw(graphics);
+            renderer->runTasks();
+            renderer->beginFrame(static_cast<float>(width), static_cast<float>(height), 1.0f, true, { area });
+            renderer->draw(graphics);
+            renderer->endFrame();
+            image = offscreen.capture(width, height);
+        });
+        return [image](int const x, int const y) {
+            auto const* const pixel = VZImage::BitmapData(image, VZImage::BitmapData::readOnly).getPixelPointer(x, y);
+            auto const alpha = pixel[3];
+            auto const get = [&](int const channel) { return static_cast<uint8_t>(alpha == 0 ? 0 : std::min(255, (pixel[channel] * 255 + alpha / 2) / alpha)); };
+            return VZColour(get(2), get(1), get(0), alpha);
+        };
+    };
+    runSVGTests(drawImage, 2.5f); // the GPU rounds after every effect
+#    if VEZEL_FREETYPE
+    testSVGText(drawImage, VZFont(VZTypeface::createFromFile(FONT_FOLDER "Roboto-Regular.ttf"), 14.0f));
+#    endif
+}
+#endif
+
+void testSVGFiles()
+{
+    std::string loaded;
+    VZGraphics::SVGOptions options;
+    options.loadImage = [&](std::string const& data) {
+        loaded = data;
+        return VZImage(VZPixelFormat::ARGB, 10, 10, true);
+    };
+    auto const drawnImages = getBackend(drawFrame([&](VZGraphics& g) {
+        g.drawSVG("<svg><image width='10' height='10' href='data:image/png;base64,SGVs bG8h'/></svg>", options);
+    })).created;
+    expect(loaded == "Hello!" && drawnImages > getBackend(drawFrame([](VZGraphics&) {})).created, "An image in an SVG isn't loaded or drawn");
+
+#if VEZEL_FREETYPE
+    auto const getSize = [](char const* const family) {
+        return getBackend(drawFrame([&](VZGraphics& g) {
+            g.drawSVG("<svg><style>@font-face { font-family: Test; src: url(Roboto-Bold.ttf) }</style><text y='100' font-size='50' font-family='" + std::string(family) + "'>Hello</text></svg>", { .folder = FONT_FOLDER });
+        })).numVertices;
+    };
+    expect(getSize("Missing, test") > 0 && getSize("Missing") == 0, "An SVG doesn't use its embedded font");
+#endif
+}
 }
 
 int main()
@@ -157,5 +219,9 @@ int main()
 #if VEZEL_FREETYPE
     testFonts();
 #endif
+#if VEZEL_METAL
+    testSVGImages();
+#endif
+    testSVGFiles();
     return failures == 0 ? 0 : 1;
 }

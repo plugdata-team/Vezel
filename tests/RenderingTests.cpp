@@ -831,6 +831,32 @@ void testTextCache()
     expect(getNumDrawn(emoji + " " + emoji) == getNumDrawn(emoji) * 2, "An emoji after a space is missing");
 }
 
+void testSVGImages()
+{
+    auto const drawImage = [](int const width, int const height, std::function<void(VZGraphics&)> const& draw) {
+        Image const image(Image::ARGB, width, height, true, SoftwareImageType());
+        Graphics graphics(image);
+        VZGraphics::draw(graphics, draw);
+        return [image](int const x, int const y) { return image.getPixelAt(x, y); };
+    };
+    runSVGTests(drawImage, 1.5f);
+    testSVGText(drawImage, Font(FontOptions()));
+
+    // Every character that the font doesn't have can come with its own typeface, but they share one underline
+    auto const japanese = drawImage(120, 40, [](VZGraphics& g) {
+        g.drawSVG(R"svg(<svg width="120" height="40"><text x="3.3" y="28" font-size="24" fill="white" text-decoration="underline">&#x65e5;&#x672c;&#x65e5;&#x672c;</text></svg>)svg");
+    });
+    auto const getUnderline = [&](int const x) {
+        int alpha = 0;
+        for (int y = 29; y < 40; ++y)
+            alpha = std::max<int>(alpha, japanese(x, y).getAlpha());
+        return alpha;
+    };
+    expect(getUnderline(4) > 0, "Text from another font isn't underlined");
+    for (int x = 5; x < 95; ++x)
+        expect(getUnderline(x) >= getUnderline(4), "An underline has a seam between characters from another font");
+}
+
 void testRenderToImage()
 {
     struct Content final : Component {
@@ -926,6 +952,7 @@ int runMain(ArgumentList const&)
     testPixels();
     testFonts();
     testTextCache();
+    testSVGImages();
     testRenderToImage();
     testShadows();
     return failures == 0 ? 0 : 1;

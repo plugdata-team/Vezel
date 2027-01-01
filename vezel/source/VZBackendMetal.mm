@@ -80,6 +80,7 @@ public:
         solidFragmentFunction = getFunction(@"solidFragmentShader");
         opaqueVertexFunction = getFunction(@"opaqueVertexShader");
         opaqueFragmentFunction = getFunction(@"opaqueFragmentShader");
+        effectFunction = getFunction(@"effectShader");
         if (@available(macOS 10.15, iOS 13.0, *))
             isAppleGPU = [device supportsFamily:MTLGPUFamilyApple1];
         testDepth = createDepthState(false);
@@ -259,7 +260,7 @@ private:
         Calls,
         Points,
         FirstChunk,
-        SingleCall = FirstChunk // or its colour, only for the fragment shader
+        SingleCall = FirstChunk // or its colour or the values of an effect, only for the fragment shader
     };
 
     using Function = Owned<id<MTLFunction>>;
@@ -456,6 +457,15 @@ private:
         return depthTexture;
     }
 
+    MTLRenderPipelineDescriptor* createPipelineDescriptor() const
+    {
+        auto* descriptor = [[MTLRenderPipelineDescriptor new] autorelease];
+        descriptor.vertexFunction = vertexFunction;
+        descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        descriptor.depthAttachmentPixelFormat = usesDepth ? depthFormat : MTLPixelFormatInvalid;
+        return descriptor;
+    }
+
     Pipeline createPipeline(MTLRenderPipelineDescriptor* descriptor)
     {
         NSError* error = nil;
@@ -472,12 +482,8 @@ private:
             return result;
 
         auto const [source, destination] = getBlendFactors(mode);
-        auto* descriptor = [[MTLRenderPipelineDescriptor new] autorelease];
-        descriptor.vertexFunction = vertexFunction;
-        descriptor.depthAttachmentPixelFormat = usesDepth ? depthFormat : MTLPixelFormatInvalid;
-
+        auto* descriptor = createPipelineDescriptor();
         auto* colour = descriptor.colorAttachments[0];
-        colour.pixelFormat = MTLPixelFormatBGRA8Unorm;
         colour.blendingEnabled = mode != VZBlendMode::source; // so the GPU can skip what is behind it
         colour.sourceRGBBlendFactor = colour.sourceAlphaBlendFactor = source;
         colour.destinationRGBBlendFactor = colour.destinationAlphaBlendFactor = destination;
@@ -598,6 +604,18 @@ private:
             auto const colour = getPremultiplied(*c);
             [encoder setRenderPipelineState:activePipelines->solid];
             [encoder setFragmentBytes:colour.data() length:sizeof(colour) atIndex:SingleCall];
+        } else if (batch.effect >= 0) {
+            auto& effectPipeline = effectPipelines[usesDepth];
+            if (!effectPipeline) {
+                auto* descriptor = createPipelineDescriptor();
+                descriptor.fragmentFunction = effectFunction;
+                effectPipeline = createPipeline(descriptor);
+            }
+            auto const& effect = effects[batch.effect];
+            auto const* secondImage = findImage(effect.secondImage);
+            [encoder setRenderPipelineState:effectPipeline];
+            [encoder setFragmentTexture:(secondImage ? *secondImage : emptyTexture).texture atIndex:1];
+            [encoder setFragmentBytes:effect.values.data() length:effect.numValues * sizeof(effect.values[0]) atIndex:SingleCall];
         } else if (batch.singleCall >= 0) {
             [encoder setRenderPipelineState:batch.isSimple ? activePipelines->simpleSingle : activePipelines->single];
             [encoder setFragmentBytes:frame->uniforms.data + batch.singleCall length:sizeof(Uniforms) atIndex:SingleCall];
@@ -617,8 +635,10 @@ private:
     Owned<id<MTLDevice>> const device;
     Owned<id<MTLCommandQueue>> const commandQueue;
     Function vertexFunction, fragmentFunction, pathFragmentFunction, singleFragmentFunction, simpleFragmentFunction, simplePathFragmentFunction, simpleSingleFragmentFunction, solidFragmentFunction, opaqueVertexFunction, opaqueFragmentFunction;
+    Function effectFunction;
     Owned<id<MTLBuffer>> pointBuffer, indexBuffer;
     Pipelines pipelines[2][static_cast<size_t>(VZBlendMode::maximum) + 1]; // without and with a depth buffer
+    Pipeline effectPipelines[2]; // compiling these can take a while, so it only happens when something needs them
     static constexpr auto depthFormat = MTLPixelFormatDepth32Float;
     Owned<id<MTLDepthStencilState>> testDepth, writeDepth;
     Owned<id<MTLTexture>> depthTexture;

@@ -5,6 +5,8 @@
  */
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <zlib.h>
 
 // What VZTypes.h needs without JUCE
@@ -215,4 +217,53 @@ static std::string encodePNG(VZImage const& image)
     };
     auto const header = getBytes(static_cast<uint32_t>(pixels.width)) + getBytes(static_cast<uint32_t>(pixels.height)) + std::string("\x08\x06\0\0\0", 5); // RGBA with 8 bits per channel
     return "\x89PNG\r\n\x1a\n" + getChunk("IHDR", header) + getChunk("IDAT", compressed) + getChunk("IEND", {});
+}
+
+// For VZSVG.cpp
+std::optional<std::string> VZSVGPainter::loadFile(std::string const& path) const
+{
+    auto const folder = options.folder.lexically_normal(), file = (folder / std::u8string(path.begin(), path.end())).lexically_normal();
+    auto const relative = file.lexically_relative(folder);
+    if (folder.empty() || relative.empty() || *relative.begin() == "..")
+        return std::nullopt;
+
+    std::ifstream stream(file, std::ios::binary);
+    return stream ? std::optional(std::string(std::istreambuf_iterator(stream), {})) : std::nullopt;
+}
+
+VZImage VZSVGPainter::loadImage(std::string const& data) const
+{
+    return options.loadImage ? options.loadImage(data) : VZImage();
+}
+
+// There's nothing that can draw it to an image, so this draws the tile again and again behind a mask
+void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform const& transform, float const opacity, DrawFunction const& drawTile, DrawFunction const& draw)
+{
+    auto const drawMask = [&](VZGraphics& target) {
+        target.setColour(VZColours::white);
+        draw(target);
+    };
+    auto const shape = recordSource(g, drawMask).area.getIntersection(g.getClipBounds().toFloat());
+    if (shape.isEmpty() || !isUsable(transform))
+        return;
+
+    auto const visible = (shape.transformedBy(transform.inverted()) - area.getPosition());
+    auto const left = std::floor(visible.getX() / area.getWidth()), right = std::ceil(visible.getRight() / area.getWidth());
+    auto const top = std::floor(visible.getY() / area.getHeight()), bottom = std::ceil(visible.getBottom() / area.getHeight());
+    if ((right - left) * (bottom - top) > 20000.0f)
+        return;
+
+    auto const tile = g.record(drawTile, transform.followedBy(g.state().transform));
+    drawMasked(g, [&](VZGraphics& target) {
+        target.addTransform(transform);
+        target.beginTransparencyLayer(opacity);
+        for (auto y = top; y < bottom; y++)
+            for (auto x = left; x < right; x++) {
+                VZGraphics::ScopedSaveState const state(target);
+                target.addTransform(Transform::translation(area.getX() + x * area.getWidth(), area.getY() + y * area.getHeight()));
+                target.reduceClipRegion(area.withZeroOrigin());
+                target.addDraw(area.withZeroOrigin(), VZGraphics::DrawCall::DrawRecording, tile);
+            }
+        target.endTransparencyLayer();
+    }, drawMask, shape, false);
 }

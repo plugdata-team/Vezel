@@ -22,8 +22,8 @@
 #include "TestMain.h"
 
 namespace {
-// Has the functions of VZGraphics, but calls JUCE directly without recording anything. If a benchmark uses something that is missing
-// here, it doesn't compile. Add it, or use addVezelOnly() if JUCE has nothing like it
+// Has the functions of VZGraphics, but calls JUCE directly without recording anything, except for SVG images. If a benchmark uses
+// something that is missing here, it doesn't compile. Add it, or use addVezelOnly() if JUCE has nothing like it
 struct JUCECanvas {
     explicit JUCECanvas(LowLevelGraphicsContext& context)
         : graphics(context)
@@ -63,6 +63,7 @@ struct JUCECanvas {
     void drawEllipse(Rectangle<float> const area, float const thickness) { graphics.drawEllipse(area, thickness); }
     void drawLine(Line<float> const line, float const thickness = 1.0f) { graphics.drawLine(line, thickness); }
     void fillPath(Path const& path, AffineTransform const& transform = {}) { graphics.fillPath(path, transform); }
+    void drawSVG(String const& svg) { VZGraphics::draw(graphics, [&](VZGraphics& g) { g.drawSVG(svg); }); }
     void strokePath(Path const& path, PathStrokeType const& type, AffineTransform const& transform = {}) { graphics.strokePath(path, type, transform); }
     void drawText(String const& text, Rectangle<float> const area, Justification const justification, bool const useEllipsis = true) { graphics.drawText(text, area, justification, useEllipsis); }
     void drawImage(Image const& image, Rectangle<float> const area) { graphics.drawImage(image, area); }
@@ -487,6 +488,38 @@ void addCommonBenchmarks(Benchmarks& b)
                     g.fillPath(wave);
                 }
             }
+        };
+    });
+
+    b.add("common/svg", Benchmarks::Full, "6 SVG images with filters, masks and blend modes, between opaque shapes", [] {
+        return [](auto& g, int const frame) {
+            fillBackground(g);
+            for (int i = 0; i < 6; i++) {
+                withState(g, [&] {
+                    g.addTransform(AffineTransform::translation(static_cast<float>(i % 3) * 450.0f + 20.0f, static_cast<float>(i / 3) * 440.0f + 20.0f));
+                    g.setColour(getHue(frame + i));
+                    g.fillRect(Rectangle<int>(0, 0, 400, 400));
+                    g.drawSVG(R"svg(<svg width="400" height="400">
+                        <mask id="a"><circle cx="200" cy="200" r="150" fill="white"/></mask><linearGradient id="b"><stop stop-color="red"/><stop offset=".3" stop-color="gold"/><stop offset="1" stop-color="blue"/></linearGradient>
+                        <g mask="url(#a)"><rect width="400" height="400" fill="url(#b)"/><path d="M0 200C100 0 300 400 400 200V400H0z" style="mix-blend-mode: multiply" fill="teal"/></g>
+                        <rect x="80" y="80" width="240" height="40" fill="#222"/><rect x="100" y="250" width="200" height="60" rx="20" fill="white" style="filter: drop-shadow(0 8px 12px black) hue-rotate(40deg)"/>
+                        <circle cx="200" cy="180" r="30" fill="lime" style="filter: blur(6px)"/></svg>)svg");
+                });
+            }
+        };
+    });
+
+    b.add("common/svg-text", Benchmarks::Full, "60 SVG labels with spans, anchoring and filters", [] {
+        String svg = "<svg width='1400' height='900' font-size='24' fill='white' text-anchor='middle'>";
+        for (int i = 0; i < 60; ++i) {
+            svg << "<text x='" << (i % 5 * 280 + 140) << "' y='" << (i / 5 * 75 + 50) << "'";
+            if (i % 5 == 0)
+                svg << " filter='contrast(90%) brightness(1.2) blur(1px)'";
+            svg << ">Level <tspan fill='gold'>" << i << "</tspan> dB</text>";
+        }
+        return [svg = svg + "</svg>"](auto& g, int const frame) {
+            fillBackground(g, getHue(frame));
+            g.drawSVG(svg);
         };
     });
 }

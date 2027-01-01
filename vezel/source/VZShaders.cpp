@@ -13,10 +13,12 @@
 // SOLID_COLOUR  for filling with one colour
 // OPAQUE_AREAS  for the rectangles from VZBackend::fillOpaque()
 // FLAT_CALLS    if the vertex shader has to pass on the uniforms, because it takes too long to read them for every pixel
+// EFFECTS       for the passes of VZEffects
 // POINT_BUFFER  if the points are in a buffer instead of a normal texture
 // VECTOR_CALLS  if the driver can't read single numbers from an array of structs
 // Metal compiles all of it at once, and has a function for each of the options
-// CUSTOM_FUNCTIONS and CUSTOM_CASES are where VZBackend::compileShaders() puts the source of every VZShader
+// CUSTOM_FUNCTIONS and CUSTOM_CASES are where VZBackend::compileShaders() puts the source of every VZShader, and EFFECT_FUNCTIONS
+// is for the one in VZEffects.cpp
 static constexpr auto shaderSource = R"(
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
@@ -509,7 +511,59 @@ void main()
 }
 #endif
 
-#if defined(FRAGMENT_SHADER) && !defined(SOLID_COLOUR) && !defined(OPAQUE_AREAS)
+#if defined(__METAL_VERSION__) || (defined(FRAGMENT_SHADER) && defined(EFFECTS))
+#    ifdef __METAL_VERSION__
+struct EffectShader {
+    constant vec4* values;
+    sampler2D tex, tex2;
+#    else
+uniform sampler2D tex, tex2;
+uniform vec4 values[64];
+noperspective in vec4 localPos;
+out vec4 outColour;
+#    endif
+
+// The first two values are the area of each input, from the middle of the first pixel to the middle of the last one. The third is
+// where they are in their texture, and the fourth has the type of the effect
+vec4 getInput(int index, vec2 pos)
+{
+    vec4 area = values[index];
+    pos = clamp(pos, area.xy, area.zw) + (index == 0 ? values[2].xy : values[2].zw);
+    vec2 size = index == 0 ? vec2(textureSize(tex, 0)) : vec2(textureSize(tex2, 0));
+#    ifndef __METAL_VERSION__
+    pos.y = size.y - pos.y; // OpenGL draws upside down
+#    endif
+    return index == 0 ? textureLod(tex, pos / size, 0.0f) : textureLod(tex2, pos / size, 0.0f);
+}
+
+vec4 getNoiseValue(float x, float y)
+{
+    return texelFetch(tex2, ivec2(int(x), int(y)), 0);
+}
+
+vec3 rgb(vec4 c)
+{
+    return c.rgb;
+}
+
+EFFECT_FUNCTIONS
+
+#    ifdef __METAL_VERSION__
+};
+
+fragment vec4 effectShader(VertexOutput in [[stage_in]], constant vec4* values [[buffer(3)]], texture2d<float> image [[texture(0)]], texture2d<float> image2 [[texture(1)]], sampler settings [[sampler(0)]])
+{
+    return EffectShader { values, { image, settings }, { image2, settings } }.getEffect(int(values[3].x), floor(in.localPos.zw) + 0.5f);
+}
+#    else
+void main()
+{
+    outColour = getEffect(int(values[3].x), floor(localPos.zw) + 0.5f);
+}
+#    endif
+#endif
+
+#if defined(FRAGMENT_SHADER) && !defined(SOLID_COLOUR) && !defined(OPAQUE_AREAS) && !defined(EFFECTS)
 #    ifdef __METAL_VERSION__
 // Inputs can't be global in Metal, so all functions are in a struct that has them
 struct FragmentShader {
@@ -727,12 +781,19 @@ float getLineThickness()
 
 CUSTOM_FUNCTIONS
 
-// From 0 to 1. Only radial gradients have a radius
+// Only radial gradients have a radius. A repeating ramp needs the unclamped position.
 float getGradientPosition()
 {
     float radius = uniforms.values.x;
     float d = radius > 0.0f ? length(paintPos) - radius : paintPos.y - uniforms.extent.y;
-    return clamp(d / uniforms.values.y + 0.5f, 0.0f, 1.0f);
+    return d / uniforms.values.y + 0.5f;
+}
+
+float getRampPosition(float t)
+{
+    if (uniforms.colours[2] == 1)
+        return abs(t - 2.0f * floor(t * 0.5f + 0.5f));
+    return uniforms.colours[2] == 2 ? t - floor(t) : clamp(t, 0.0f, 1.0f);
 }
 
 // Hides the steps between two colours that are almost the same. It adds up to half a step of noise. The GPU clamps colours before it
@@ -756,8 +817,8 @@ float getConicalPosition()
     vec2 t = abs(a) < 1e-4f * dot(d, d) ? vec2(c / (2.0f * b)) : vec2(b + root, b - root) / a;
     t = vec2(max(t.x, t.y), min(t.x, t.y));
     if (radius + t.x * growth >= 0.0f)
-        return clamp(t.x, 0.0f, 1.0f);
-    return radius + t.y * growth >= 0.0f ? clamp(t.y, 0.0f, 1.0f) : -1.0f;
+        return getRampPosition(t.x);
+    return radius + t.y * growth >= 0.0f ? getRampPosition(t.y) : -1.0f;
 }
 
 vec4 getLayerColour()
@@ -776,9 +837,9 @@ vec4 getRareColour(int type, vec4 innerColour)
 
     switch (type) {
     case GRADIENT_TEXT:
-        return mix(innerColour, getColour(1), getGradientPosition()) * sampleGlyph(fringeCoord);
+        return mix(innerColour, getColour(1), clamp(getGradientPosition(), 0.0f, 1.0f)) * sampleGlyph(fringeCoord);
     case COLOUR_RAMP: // the image has a size of 256x256
-        return textureLod(tex, vec2(getGradientPosition() * 255.0f + 0.5f, float(uniforms.colours[1]) + 0.5f) / 256.0f, 0.0f) * innerColour.a * strokeMask();
+        return textureLod(tex, vec2(getRampPosition(getGradientPosition()) * 255.0f + 0.5f, float(uniforms.colours[1]) + 0.5f) / 256.0f, 0.0f) * innerColour.a * strokeMask();
     case CONICAL_RAMP: {
         float position = getConicalPosition();
         return position < 0.0f ? vec4(0.0f) : textureLod(tex, vec2(position * 255.0f + 0.5f, float(uniforms.colours[1]) + 0.5f) / 256.0f, 0.0f) * innerColour.a * strokeMask();
@@ -793,6 +854,8 @@ vec4 getRareColour(int type, vec4 innerColour)
     return vec4(0.0f);
 }
 
+)" // MSVC can't have more than 16380 characters in one string
+R"(
 vec4 getPaintColour()
 {
     vec2 extent = uniforms.extent;
@@ -835,7 +898,7 @@ vec4 getPaintColour()
         return getColour(1) * (1.0f - dotColour.a) + dotColour;
     }
     case GRADIENT:
-        return dither(mix(innerColour, getColour(1), getGradientPosition())) * strokeMask();
+        return dither(mix(innerColour, getColour(1), clamp(getGradientPosition(), 0.0f, 1.0f))) * strokeMask();
     case IMAGE:
         if (uniforms.colours[3] != 0)
             return getRareColour(uniforms.colours[3], innerColour);
@@ -847,8 +910,6 @@ CUSTOM_CASES
     return vec4(0.0f);
 }
 
-)" // MSVC can't have more than 16380 characters in one string
-R"(
 // Where a curve that only goes in one direction reaches a position on one axis, from 0 to 1. The position is 0 in `c`
 float findPosition(float a, float b, float c, float direction, float fallback)
 {

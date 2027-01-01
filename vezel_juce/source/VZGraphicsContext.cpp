@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -770,4 +771,239 @@ static std::string encodePNG(Image const& image)
     MemoryOutputStream png;
     PNGImageFormat().writeImageToStream(image, png);
     return { static_cast<char const*>(png.getData()), png.getDataSize() };
+}
+
+// For VZSVG.cpp
+static String toString(std::string_view const text)
+{
+    return String::fromUTF8(text.data(), static_cast<int>(text.size()));
+}
+
+std::optional<std::string> VZSVGPainter::loadFile(std::string const& path) const
+{
+    MemoryBlock data;
+    auto const file = options.folder.getChildFile(toString(path));
+    if (options.folder == File() || !file.isAChildOf(options.folder) || !file.loadFileAsData(data))
+        return std::nullopt;
+    return std::string(static_cast<char const*>(data.getData()), data.getSize());
+}
+
+Image VZSVGPainter::loadImage(std::string const& data) const
+{
+    return ImageFileFormat::loadFrom(data.data(), data.size());
+}
+
+// Draws the tile to an image with the size that it has on the screen
+void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform const& transform, float const opacity, DrawFunction const& drawTile, DrawFunction const& draw)
+{
+    auto const t = transform.followedBy(g.state().transform).scaled(g.getPhysicalPixelScaleFactor());
+    auto const getSize = [](float const size) { return jlimit(1, 2048, roundToInt(size)); };
+    auto const width = getSize(area.getWidth() * std::hypot(t.mat00, t.mat10)), height = getSize(area.getHeight() * std::hypot(t.mat01, t.mat11));
+    Image image(Image::ARGB, width, height, true, SoftwareImageType());
+    auto const toImage = Transform::scale(static_cast<float>(width) / area.getWidth(), static_cast<float>(height) / area.getHeight());
+    {
+        Graphics graphics(image);
+        VZGraphics::draw(graphics, [&](VZGraphics& target) {
+            target.addTransform(toImage);
+            drawTile(target);
+        });
+    }
+    g.setImageFill(image, toImage.inverted().translated(area.getPosition()).followedBy(transform), opacity);
+    draw(g);
+}
+
+#if JUCE_MAJOR_VERSION >= 9
+// The public function also uses the font for the rest of the app, and crashes if the system can't read it. This is how you can call the private one
+template<auto Function>
+struct VZTypefaceLoader {
+    friend Typeface::Ptr createTypeface(Span<std::byte const> const data) { return Function(data); }
+};
+Typeface::Ptr createTypeface(Span<std::byte const> data);
+template struct VZTypefaceLoader<&Typeface::createFromDataImpl>;
+#else
+static Typeface::Ptr createTypeface(Span<std::byte const> const data) { return Typeface::createSystemTypefaceFor(data); }
+#endif
+
+// The typefaces of SVG images
+struct VZEmbeddedFonts final : DeletedAtShutdown {
+    static Typeface::Ptr get(size_t const hash, int const weight, auto const& create)
+    {
+        std::scoped_lock const guard(lock);
+        if (!instance)
+            instance = new VZEmbeddedFonts();
+        if (instance->typefaces.size() > 100)
+            instance->typefaces.clear();
+
+        auto [it, isNew] = instance->typefaces.try_emplace({ hash, weight });
+        if (isNew)
+            it->second = create();
+        return it->second;
+    }
+
+    ~VZEmbeddedFonts() override { instance = nullptr; }
+
+    static inline std::mutex lock;
+    static inline VZEmbeddedFonts* instance = nullptr;
+    std::map<std::pair<size_t, int>, Typeface::Ptr> typefaces;
+};
+
+void VZSVGPainter::loadTypeface(EmbeddedFont& font, std::string const& data)
+{
+    font.typeface = VZEmbeddedFonts::get(font.hash, 0, [&] { return createTypeface({ reinterpret_cast<std::byte const*>(data.data()), data.size() }); });
+}
+
+Font VZSVGPainter::getFont(Style const& style) const
+{
+    auto const size = jmax(0.01f, style.getFontSize());
+    auto const weight = getWeight(style.fontWeight);
+    auto const create = [&](String const& name) {
+        return Font(FontOptions(name, 16.0f, (weight >= 600 ? Font::bold : 0) | (isItalicStyle(style.fontStyle) ? Font::italic : 0)).withPointHeight(size));
+    };
+
+    for (auto const family : split(style.fontFamily, ",")) {
+        auto const name = toString(unquote(family));
+        if (auto const* embedded = findEmbeddedFont(unquote(family), style)) {
+            auto typeface = embedded->typeface;
+#if JUCE_MAJOR_VERSION >= 9
+            if (FontVariableSetting const setting("wght", static_cast<float>(weight)); typeface->getDefaultValueForVariable(setting.tag))
+                typeface = VZEmbeddedFonts::get(embedded->hash, weight, [&] { return typeface->cloneWithVariableSettings({ &setting, 1 }); });
+#endif
+            return Font(FontOptions(typeface).withPointHeight(size));
+        }
+
+        if (name == "serif") return create(Font::getDefaultSerifFontName());
+        if (name == "monospace" || name == "ui-monospace") return create(Font::getDefaultMonospacedFontName());
+        if (name == "sans-serif" || name == "system-ui") break;
+
+        // JUCE returns another font if it doesn't exist
+        auto const font = create(name);
+        if (auto const typeface = font.getTypefacePtr(); typeface && typeface->getName().equalsIgnoreCase(name))
+            return font;
+    }
+    for (auto const* name : { "Helvetica", "Arial" }) // what browsers use
+        if (auto const font = create(name); font.getTypefacePtr() && font.getTypefacePtr()->getName() == name)
+            return font;
+    return create(Font::getDefaultSansSerifFontName());
+}
+
+float VZSVGPainter::addGlyphs(std::vector<Glyph>& glyphs, Font const& font, std::string const& text)
+{
+    GlyphArrangement arrangement;
+    arrangement.addLineOfText(font, toString(text), 0.0f, 0.0f);
+    auto width = 0.0f;
+    for (auto const& glyph : arrangement) {
+        width = glyph.getRight();
+        auto glyphFont = getGlyphFont(glyph, font);
+
+        // Only equal fonts are drawn together, but JUCE can make a new typeface for every character that the font doesn't have
+        if (glyphFont != font && !glyphs.empty()) {
+            auto const& last = glyphs.back().font;
+            auto const typeface = glyphFont.getTypefacePtr(), lastTypeface = last.getTypefacePtr();
+            if (typeface && lastTypeface && getFontId(typeface) == getFontId(lastTypeface) && glyphFont.getHeightInPoints() == last.getHeightInPoints())
+                glyphFont = last;
+        }
+        glyphs.push_back({ nullptr, glyphFont, glyph.getGlyphIndex(), { glyph.getLeft(), glyph.getBaselineY() }, width - glyph.getLeft(), 0.0f, glyph.isWhitespace() });
+    }
+    return width;
+}
+
+void VZSVGPainter::drawHTML(VZGraphics& g, Element const& e, Style const& parentStyle)
+{
+    auto area = getArea(parentStyle);
+    VZGraphics::ScopedSaveState const state(g);
+    if (parentStyle.clipsOverflow())
+        g.reduceClipRegion(area);
+
+    // Follow single-child HTML containers to the text block.
+    auto const* box = &e;
+    auto style = parentStyle;
+    auto horizontal = static_cast<int>(Justification::left), vertical = static_cast<int>(Justification::top);
+    auto canWrap = true;
+    View lineHeight;
+    for (int i = 0; i < maxDepth; i++) {
+        for (auto const& [name, value] : box == &e ? Properties() : getDeclarations(box->get("style"))) {
+            auto const isWidth = name == "width" || name.ends_with("-left");
+            auto const length = value == "auto" || contains(value, "content") ? 0.0f : getLength(value, style.getFontSize(), isWidth ? area.getWidth() : area.getHeight());
+            if (name == "margin-left" || name == "padding-left")
+                area.setX(area.getX() + length);
+            else if (name == "margin-top" || name == "padding-top")
+                area.setY(area.getY() + length);
+            else if (name == "width" && length > 0.0f)
+                area.setWidth(length);
+            else if (name == "height" && length > 0.0f)
+                area.setHeight(length);
+            else if (name == "text-align" || name == "justify-content")
+                horizontal = contains(value, "center") ? Justification::horizontallyCentred : contains(value, "right") || contains(value, "end") ? Justification::right : Justification::left;
+            else if (name == "align-items" || name == "vertical-align")
+                vertical = contains(value, "center") || value == "middle" ? Justification::verticallyCentred : contains(value, "end") || value == "bottom" ? Justification::bottom : Justification::top;
+            else if (name == "white-space")
+                canWrap = !value.starts_with("nowrap");
+            else if (name == "line-height")
+                lineHeight = value;
+        }
+
+        auto children = box->children | std::views::filter([](Element const& child) { return !child.isText() || !trim(child.text).empty(); });
+        auto const first = children.begin();
+        if (first == children.end() || first->isText() || std::next(first) != children.end())
+            break;
+        box = &*first;
+        style = getStyle(*box, style);
+    }
+
+    AttributedString text;
+    auto needsLine = false;
+    auto const addText = [&](auto const& self, Element const& element, Style elementStyle) -> void {
+        if (!canContinue() || elementStyle.display == "none") return;
+        ScopedValue const scopedDepth(depth, depth + 1);
+
+        auto const& tag = element.tag;
+        auto const isBlock = isOneOf(tag, { "div", "p", "li", "ul", "ol", "tr", "table", "h1", "h2", "h3", "h4", "h5", "h6" });
+        if (isOneOf(tag, { "style", "script", "title", "head" })) return;
+        if (isOneOf(tag, { "b", "strong", "th" }) || (tag.size() == 2 && tag[0] == 'h' && isBlock))
+            elementStyle.fontWeight = "bold";
+        if (isOneOf(tag, { "i", "em" }))
+            elementStyle.fontStyle = "italic";
+
+        auto const font = getFont(elementStyle);
+        auto const colour = getColour(elementStyle.colour, "black");
+        needsLine = needsLine || isBlock;
+        if (tag == "br")
+            text.append("\n", font, colour);
+        for (auto const& child : element.children) {
+            if (!child.isText()) {
+                self(self, child, getStyle(child, elementStyle));
+                continue;
+            }
+
+            auto const& before = text.getText();
+            std::string line;
+            bool space = before.isEmpty() || before.endsWithChar(' ') || before.endsWithChar('\n') || needsLine;
+            forEachCharacter(replace(child.text, '\r', ' '), space, false, [&](View const c) { line += c; });
+            if (line.empty()) continue;
+            if (needsLine && before.isNotEmpty() && !before.endsWithChar('\n'))
+                text.append("\n", font, colour);
+            text.append(toString(line), font, colour);
+            needsLine = false;
+        }
+        needsLine = needsLine || isBlock;
+    };
+    addText(addText, *box, style);
+    if (text.getText().trim().isEmpty())
+        return;
+
+    if (!canWrap) {
+        auto const space = 1.0e4f;
+        area = area.withLeft(area.getX() - (horizontal == Justification::left ? 0.0f : space)).withRight(area.getRight() + (horizontal == Justification::right ? 0.0f : space));
+    }
+    auto const font = getFont(style);
+    auto const fontSize = font.getHeightInPoints();
+    auto const isDefault = lineHeight.empty() || lineHeight == "normal", isFactor = lineHeight.find_first_not_of("0123456789.") == lineHeight.npos;
+    auto const height = isDefault ? jmax(font.getHeight(), fontSize * 1.15f) : getLength(lineHeight, fontSize, fontSize) * (isFactor ? fontSize : 1.0f);
+    text.setLineSpacing(height - font.getHeight());
+    if (vertical == Justification::top)
+        area.translate(0.0f, (height - font.getHeight()) * 0.5f);
+    text.setJustification(horizontal | vertical);
+    juce::TextLayout layout;
+    layout.createLayout(text, jmax(1.0f, area.getWidth()));
+    g.drawTextLayout(layout, area, false);
 }

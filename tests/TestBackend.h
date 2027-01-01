@@ -19,6 +19,7 @@ inline void expect(bool condition, char const* message)
 struct TestBackend final : VZBackend {
     int created = 0, updated = 0, deleted = 0;
     int combinedLines = 0; // batches that keep the strongest colour of every pixel
+    int numEffects = 0;
     int layerPixels = 0; // in the textures of layers
     int solidBatches = 0; // that don't need blending
     int newTiles = 0;
@@ -89,6 +90,7 @@ struct TestBackend final : VZBackend {
             solidBatches += static_cast<int>(std::ranges::count_if(pass.batches, [](Batch const& b) { return b.solidColour.has_value(); }));
             drawBatches(pass, framebufferBounds);
         }
+        numEffects += static_cast<int>(effects.size());
         clearBatches();
     }
     void beginTimer() override { }

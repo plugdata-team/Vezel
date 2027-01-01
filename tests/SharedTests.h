@@ -2,12 +2,14 @@
 
 // The tests that work both with and without JUCE, so these only use the types of VZTypes.h. Include TestBackend.h before this
 
+#include <filesystem>
+#include <fstream>
 #include <numbers>
 #include <random>
 #include <sstream>
 
 namespace {
-VZColour const red { 0xffff0000 }, blue { 0xff0000ff };
+VZColour const red { 0xffff0000 }, lime { 0xff00ff00 }, blue { 0xff0000ff };
 
 // Clockwise from the top
 VZPoint<float> getPointOnCircle(VZPoint<float> const centre, float const radius, float const angle)
@@ -389,6 +391,10 @@ void testGradients()
     draw(1);
     expect(backend.created - backend.deleted == 1, "Unused gradient textures weren't released");
 
+    VZGradient gradient(blue, {}, blue, { 0.0f, 32.0f }, false);
+    gradient.addColour(0.0, red);
+    expect(gradient.getNumColours() == 2 && gradient.getColour(0) == red, "A gradient has two first colours");
+
 #if JUCE_MAJOR_VERSION != 8
     // How JUCE loads a radial gradient from an SVG image
     auto const radial = drawFrame([](VZGraphics& g) {
@@ -565,6 +571,17 @@ void testOpaqueAreas()
         renderer->endFrame();
     }
     expect(backend.opaqueAreas == std::vector { marker }, "An opaque rectangle moved when the point buffer grew");
+
+    // The texture of an empty layer doesn't get cleared, so nothing should draw it
+    auto const hidden = drawFrame([](VZGraphics& g) {
+        g.beginTransparencyLayer(0.5f);
+        g.excludeClipRegion({ 40, 40, 100, 100 });
+        g.setColour(red);
+        g.fillRect(VZRectangle<int>(50, 50, 30, 30));
+        g.fillRect(VZRectangle<int>(60, 60, 30, 30));
+        g.endTransparencyLayer();
+    });
+    expect(getBackend(hidden).numDraws == 0, "A layer is drawn if everything in it is in the hole of its clip region");
 }
 
 void testThinOutlines()
@@ -588,6 +605,386 @@ void testClipsToPaths()
     };
     for (auto const& transform : { VZTransform(), VZTransform::translation(20.0f, 30.0f) })
         expect(!usesTexture(rectangle, transform) && !usesTexture(rounded, transform) && usesTexture(circle, transform), "Clipping to a path that is a rectangle needs a texture");
+}
+
+// How to draw an image, and look at its pixels
+using Pixels = std::function<VZColour(int x, int y)>;
+using DrawImage = std::function<Pixels(int width, int height, std::function<void(VZGraphics&)> const&)>;
+
+void testSVG(DrawImage const& drawImage)
+{
+    auto const draw = [&](std::string const& contents) {
+        return drawImage(100, 100, [&](VZGraphics& g) { g.drawSVG("<svg width=\"100\" height=\"100\" viewBox=\"0 0 50 50\">" + contents + "</svg>"); });
+    };
+    auto const isSimilar = [](VZColour const a, VZColour const b) {
+        return std::abs(a.getRed() - b.getRed()) < 12 && std::abs(a.getGreen() - b.getGreen()) < 12 && std::abs(a.getBlue() - b.getBlue()) < 12 && std::abs(a.getAlpha() - b.getAlpha()) < 12;
+    };
+
+    auto const hole = draw(R"svg(<path fill="#ff8000" fill-rule="evenodd" d="M5 5h40v40h-40z M15 15h20v20h-20z"/>)svg");
+    expect(hole(20, 20) == VZColour(0xffff8000) && hole(5, 5).isTransparent(), "An SVG shape has the wrong colour or size");
+    expect(hole(50, 50).isTransparent(), "An SVG shape ignores its fill rule");
+
+    // From top to bottom, in fractions of the size of the shape
+    auto const linear = draw(R"svg(<linearGradient id="a" x2="1" gradientTransform="rotate(90)"><stop offset="0" stop-color="red"/><stop offset="0.5" stop-color="lime"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="50" height="50" fill="url(#a)"/>)svg");
+    expect(isSimilar(linear(50, 0), red) && isSimilar(linear(50, 50), lime) && isSimilar(linear(50, 99), blue), "An SVG gradient has the wrong colours");
+
+    auto const radial = draw(R"svg(<radialGradient id="a" gradientUnits="userSpaceOnUse" cx="25" cy="25" r="10"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient><rect width="50" height="50" fill="url(#a)"/>)svg");
+    expect(isSimilar(radial(50, 50), red) && isSimilar(radial(60, 50), VZColour(127, 0, 127)) && isSimilar(radial(72, 50), blue), "An SVG radial gradient has the wrong size");
+
+    // The inner half of the line is on top of the fill
+    auto const transparent = draw(R"svg(<rect x="10" y="10" width="30" height="30" fill="red" stroke="blue" stroke-width="8" opacity="0.5"/>)svg");
+    expect(isSimilar(transparent(23, 50), blue.withAlpha(0.5f)), "The fill of a transparent SVG shape is visible through its outline");
+
+    // The same colours as in Chrome
+    for (auto const& [colour, expected] : { std::pair("oklch(0.8664 0.2948 142.5)", VZColour(0, 255, 0)), std::pair("oklch(60% 50% 0.5turn / 1)", VZColour(0, 163, 133)), std::pair("oklch(0.5 none none)", VZColour(99, 99, 99)),
+             std::pair("oklab(0.6 0.1 -0.15)", VZColour(152, 94, 214)), std::pair("color-mix(in srgb, red 25%, blue)", VZColour(64, 0, 191)), std::pair("color-mix(in oklab, red, blue)", VZColour(140, 83, 162)),
+             std::pair("color-mix(in oklch, red, blue)", VZColour(186, 0, 194)), std::pair("color-mix(in oklch, white, red)", VZColour(255, 161, 145)), std::pair("color-mix(in srgb-linear, red, lime)", VZColour(188, 188, 0)),
+             std::pair("color-mix(in srgb, currentColor, rgb(255 255 255))", VZColour(144, 160, 176)), std::pair("color-mix(in srgb, 30% red, transparent)", red.withAlpha(0.3f)),
+             std::pair("color-mix(in srgb, color-mix(in oklab, red, lime 30%), blue 10%)", VZColour(209, 114, 26)) }) {
+        auto const pixel = draw("<rect width=\"50\" height=\"50\" color=\"#204060\" fill=\"" + std::string(colour) + "\"/>")(50, 50);
+        expect(isSimilar(pixel, expected), (std::string("An SVG has the wrong colour for ") + colour).c_str());
+    }
+
+    auto const colours = draw(R"svg(<rect width="50" height="50" fill="#4080c0"
+        filter="brightness(50%) contrast(50%) invert(25%) opacity(50%)"/>)svg");
+    expect(isSimilar(colours(50, 50), VZColour(104, 112, 120).withAlpha(0.5f)), "CSS filters changed the colour or alpha");
+
+    auto const shadow = draw(R"svg(<rect x="5" y="5" width="10" height="10" color="blue" fill="red"
+        filter="drop-shadow(25px 0 currentColor)"/>)svg");
+    expect(shadow(20, 20) == red && shadow(70, 20) == blue, "An offset shadow lost its colour or got clipped");
+
+    auto const dashed = draw(R"svg(<path stroke="red" stroke-width="4" stroke-dasharray="10 5" d="M0 25h50"/>)svg");
+    expect(dashed(10, 50) == red && dashed(25, 50).isTransparent() && dashed(40, 50) == red, "An SVG line has no dashes");
+
+    auto const getDashes = [](std::string const& pattern) {
+        return VZGraphics::createSVG({ 180, 130 }, [&](VZGraphics& g) {
+            g.drawSVG("<svg><path d='M4 20 L120 21 v61 h-100 Z M50 6 A30 20 24 01 140 70' stroke-linecap='round' fill='none' stroke='green' stroke-width='3' stroke-dashoffset='28' stroke-dasharray='" + pattern + "'/></svg>");
+        });
+    };
+    std::string const pattern = "6.333333333333333 0 0.6666666666666666";
+    expect(getDashes(pattern) == getDashes(pattern + " " + pattern), "Repeating an odd SVG dash array changes the stroke");
+
+    auto const open = draw(R"svg(<path d="M5 5L45 45M45 5L5 45"/>)svg");
+    expect(open(50, 20).isTransparent(), "Two open lines in an SVG get filled as one shape");
+
+    draw("<path");
+    std::string start, end;
+    for (int i = 0; i < 120; i++) {
+        start += "<g>";
+        end += "</g>";
+    }
+    auto const deep = draw(start + "<rect width='50' height='50'/>" + end + "<rect width='10' height='10' fill='lime'/>");
+    expect(deep(10, 10) == lime && deep(50, 50).isTransparent(), "An SVG loses its place after skipping deeply nested elements");
+}
+
+// Without JUCE, SVG images use this font
+void testSVGText(DrawImage const& drawImage, VZFont const& font)
+{
+    // Measure the actual ink so these tests don't need a particular system font.
+    auto const draw = [&](std::string const& contents, bool roundTrip = false) {
+        auto const drawText = [&](VZString const& svg) {
+            return [&font, svg](VZGraphics& g) {
+                g.setFont(font);
+                g.drawSVG(svg);
+            };
+        };
+        VZString svg = "<svg width='240' height='100' font-family='sans-serif' font-size='32' fill='red'>" + contents + "</svg>";
+        if (roundTrip)
+            svg = VZGraphics::createSVG({ 240, 100 }, drawText(svg));
+        return drawImage(240, 100, drawText(svg));
+    };
+    auto const ink = [](Pixels const& pixels, VZColour const colour = red) {
+        VZRectangle<int> result;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 240; ++x) {
+                auto const pixel = pixels(x, y);
+                if (pixel.getAlpha() > 96 && pixel.withAlpha(1.0f) == colour)
+                    result = result.getUnion({ x, y, 1, 1 });
+            }
+        return result;
+    };
+
+    expect(ink(draw("<text x='20' y='60'>AVATAR</text>")) == ink(draw("<text transform='translate(20 60)'>AVATAR</text>")),
+        "A single SVG position split the first pair of glyphs");
+    auto const normal = ink(draw("<text x='20' y='60'>HH</text>"));
+    expect(normal.getWidth() > 20 && normal.getBottom() >= 58, "SVG text is missing or off its baseline");
+    auto const spaced = ink(draw("<text x='20' y='60' letter-spacing='10'>HH</text>"));
+    expect(std::abs(spaced.getWidth() - normal.getWidth() - 10) <= 1, "Letter spacing moved the wrong glyph");
+    auto const collapsed = ink(draw("<text x='20' y='60'>H  <tspan>  H</tspan></text>"));
+    expect(collapsed == ink(draw("<text x='20' y='60'>H H</text>")), "SVG whitespace didn't collapse across spans");
+    expect(ink(draw("<text x='20' y='60' xml:space='preserve'>H   H</text>")).getWidth() > collapsed.getWidth(), "SVG text lost preserved spaces");
+
+    for (bool const roundTrip : { false, true }) {
+        auto const spans = draw("<text x='120' y='60' text-anchor='middle'>H<tspan fill='blue' dy='-15'>H</tspan></text>", roundTrip);
+        auto const left = ink(spans), right = ink(spans, blue);
+        expect(!left.isEmpty() && !right.isEmpty() && std::abs(left.getUnion(right).getCentreX() - 120) <= 3, "The anchor didn't include the whole tspan");
+        expect(std::abs(left.getY() - right.getY() - 15) <= 2, "A tspan lost its relative position");
+
+        auto const nested = draw("<text x='20' y='60'>H<tspan fill='blue'>H<tspan fill='lime'>H</tspan>H</tspan>H</text>", roundTrip);
+        auto const green = ink(nested, lime);
+        expect(!green.isEmpty() && ink(nested, blue).contains(green.getCentre()) && ink(nested).contains(green.getCentre()),
+            "Nested text lost an enclosing span's style");
+
+        auto const rotated = ink(draw("<text x='20 150' y='60 20' rotate='0 90'>HH</text>", roundTrip));
+        expect(rotated.getRight() > 155 && rotated.getY() < 30 && rotated.getX() < 30, "SVG glyph positions or rotations are missing");
+        auto const onPath = ink(draw("<path id='p' d='M20 70H220' fill='none'/>"
+                                     "<text text-anchor='middle'><textPath href='#p' startOffset='50%'>HH</textPath></text>", roundTrip));
+        expect(std::abs(onPath.getCentreX() - 120) <= 3 && std::abs(onPath.getBottom() - 70) <= 2, "Text is misplaced along a path");
+        auto const clipped = ink(draw("<clipPath id='c'><text x='20' y='60'>HH</text></clipPath>"
+                                      "<rect width='240' height='100' clip-path='url(#c)'/>", roundTrip));
+        expect(std::abs(clipped.getWidth() - normal.getWidth()) <= 3, "An SVG text clip lost its outline");
+        auto const filtered = ink(draw("<text x='20' y='60' stroke='red' stroke-width='3' filter='blur(1px)'>HH</text>", roundTrip));
+        expect(filtered.getWidth() > normal.getWidth() && filtered.getHeight() > normal.getHeight(), "A filter cut off stroked text");
+    }
+}
+
+void testSVGDocuments(DrawImage const& drawImage)
+{
+    // Every one of these draws a green square in the middle, and nothing around it
+    std::pair<char const*, char const*> const documents[] {
+        { "a path with lines", R"svg(<path d="m15 15h20V35l-20-.0e9z m5 5" fill="lime"/>)svg" },
+        { "a path with arcs", R"svg(<path d="M15 25a10 10 0 1120 0A10 10 0 0115 25L15 15H35V35H15" fill="lime"/>)svg" },
+        { "a path with smooth curves", R"svg(<path d="M15 15h20q2 5 0 10t0 10h-20c1-3 1-7 0-10s-1-7 0-10" fill="lime"/>)svg" },
+        { "a mistake in a path", R"svg(<path d="M15 15h20v20h-20z M0 0h50v50h-50v" fill="none"/><path d="M15 15h20v20h-20 5 L0 0 0 x 50 50" fill="lime"/>)svg" },
+        { "a polygon", R"svg(<polygon points="15,15 35-0 35 35,15,35" transform="scale(1)" display="none"/><polygon points="15,15,35 15 35 35+15,35" fill="lime"/>)svg" },
+        { "a line without a length", R"svg(<path d="M25 25h0" stroke="lime" stroke-width="20" stroke-linecap="square"/>)svg" },
+        { "units", R"svg(<rect width="15pt" height="1.25em" fill="lime" style="transform: translateX(15px) translateY(.15625in) rotate(1turn)"/>)svg" },
+        { "markers on every part of a path", R"svg(<marker id="a" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="20" refX="10" refY="10"><rect width="20" height="20" fill="lime"/></marker><path d="M25 25h.1M0 0A1 1 0 0 1 0 1" marker-start="url(#a)"/>)svg" },
+        { "a marker from a variable", R"svg(<marker id="a" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="20" refX="10" refY="10"><rect width="20" height="20" fill="lime"/></marker><path d="M25 25h.1" style="--b: url(#a); marker: var(--b)"/>)svg" },
+        { "a group", R"svg(<g transform="translate(5 5)" fill="lime"><g transform="scale(2)"><path d="M5 5h10v10h-10z"/></g></g>)svg" },
+        { "use", R"svg(<defs><rect id="a" width="20" height="20"/></defs><use href="#a" x="15" y="15" fill="lime"/>)svg" },
+        { "a symbol", R"svg(<symbol id="a" viewBox="0 0 2 2"><rect x="-1" width="9" height="9"/></symbol><use xlink:href="#a" x="15" y="15" width="20" height="20" fill="lime"/>)svg" },
+        { "a style sheet", R"svg(<style>/* { */ @font-face { src: x } rect { fill: red } g > .a, #b { fill: lime }</style><g><rect class="b a" x="15" y="15" width="20" height="20"/></g>)svg" },
+        { "selectors", R"svg(<style>rect { fill: red } g rect:nth-child(2n):not([x="0"]):last-of-type, path + rect { fill: lime } rect:hover, rect:first-child, [x="16"] { fill: blue !important }</style><g><path/><rect x="15" y="15" width="20" height="20"/></g>)svg" },
+        { "sibling selectors", R"svg(<style>path ~ rect:nth-last-child(1) { fill: lime } path + rect { fill: red }</style><path/> <g/> <rect x="15" y="15" width="20" height="20"/> )svg" },
+        { "media queries", R"svg(<style>rect { fill: red } @media print { rect { fill: blue !important } } @media screen and (min-width: 100px) { rect { fill: lime } }</style><rect x="15" y="15" width="20" height="20"/>)svg" },
+        { "CSS variables", R"svg(<style>:root { --a: rgb(0, 255, 0); --b: red } g { --b: var(--c, var(--a)); fill: red } rect { fill: light-dark(var(--b), blue) }</style><g><rect x="15" y="15" width="20" height="20"/></g>)svg" },
+        { "sizes from CSS", R"svg(<style>rect { x: 15px; width: 20px } path { d: path("m15 15h10v20h-10z") }</style><rect x="9" y="9" width="50" height="50" style="y: 15; height: 10px" fill="lime"/><path d="M0 0h50v50z" fill="lime"/><path style="d: path('M20 20h15v15h-15z')" fill="lime"/>)svg" },
+        { "a circle from CSS", R"svg(<svg x="15" y="15" width="20" height="20" style="width: 50px"><circle style="cx: 50%; cy: 10px; r: 20px" fill="lime"/></svg>)svg" },
+        { "mixed translation units", R"svg(<rect width="20" height="20" fill="lime" style="transform: translate(30%, 15px)"/>)svg" },
+        { "a transform origin", R"svg(<rect x="20" y="20" width="10" height="10" fill="lime" style="transform: scale(2); transform-box: fill-box; transform-origin: center"/>)svg" },
+        { "a repeating gradient", R"svg(<linearGradient id="a" gradientUnits="userSpaceOnUse" x2="40" spreadMethod="reflect"><stop offset=".51" stop-color="lime"/><stop offset=".51" stop-color="red"/></linearGradient><rect x="60" y="15" width="20" height="20" fill="url(#a)" transform="translate(-45)"/>)svg" },
+        { "HTML", R"svg(<foreignObject x="15" y="15" width="20" height="20"><div style="width: 20px; padding-top: 5px; font-size: 5px">A<br/>B</div></foreignObject><rect x="15" y="15" width="20" height="20" fill="lime"/>)svg" },
+        { "currentColor", R"svg(<g color="lime" style="fill: red"><rect fill="currentColor" x="15" y="15" width="20" height="20"/></g>)svg" },
+        { "a clip path", R"svg(<clipPath id="a"><rect x="15" y="15" width="20" height="20"/></clipPath><rect width="50" height="50" fill="lime" clip-path="url(#a)"/>)svg" },
+        { "a clip path of two shapes", R"svg(<clipPath id="a" clipPathUnits="objectBoundingBox"><path d="M.3 .3h.2v.4h-.2z"/><path d="M.5 .3h.2v.4h-.2z"/></clipPath><rect width="50" height="50" fill="lime" clip-path="url(#a)"/>)svg" },
+        { "a mask", R"svg(<mask id="a"><rect width="50" height="50"/><rect x="15" y="15" width="20" height="20" fill="white"/></mask><rect width="50" height="50" fill="lime" mask="url(#a)"/>)svg" },
+        { "a pattern", R"svg(<pattern id="a" width="1" height="1"><path d="M0 0h20v20h-20z" fill="lime"/></pattern><rect x="15" y="15" width="20" height="20" fill="url(#a)"/>)svg" },
+        { "a marker", R"svg(<marker id="a" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="20" refX="10" refY="10"><rect width="20" height="20" fill="lime"/></marker><path d="M25 25h1" marker-start="url(#a)"/>)svg" },
+        { "a marker with colours that refer to each other", R"svg(<marker id="a" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="20" refX="10" refY="10"><rect width="20" height="20" fill="lime"/><rect width="20" height="20" fill="context-stroke"/></marker><g marker-start="url(#a)"><path d="M25 25h1" fill="context-stroke" stroke="context-fill"/><path d="M25 25h1" stroke="url(#b) context-stroke"/></g>)svg" },
+        { "a nested image", R"svg(<svg x="30%" y="30%" width="40%" height="40%" viewBox="0 0 1 1"><rect x="-1" y="-1" width="9" height="9" fill="lime"/></svg>)svg" },
+        { "an embedded image", R"svg(<image x="15" y="15" width="20" height="20" href="data:image/svg+xml,%3Csvg viewBox='0 0 1 1'%3E%3Crect width='1' height='1' fill='lime'/%3E%3C/svg%3E"/>)svg" },
+        { "a dash offset", R"svg(<path d="M0 25h50" stroke="lime" stroke-width="20" stroke-dasharray="20 30" stroke-dashoffset="-15"/>)svg" },
+        { "a blend mode", R"svg(<rect x="15" y="15" width="20" height="20" fill="yellow"/><rect x="15" y="15" width="20" height="20" fill="cyan" style="mix-blend-mode: multiply"/>)svg" },
+        { "feFlood", R"svg(<filter id="a"><feFlood x="15" y="15" width="20" height="20" flood-color="lime"/></filter><rect width="50" height="50" filter="url(#a)"/>)svg" },
+        { "feOffset", R"svg(<filter id="a" x="-1" y="-1" width="3" height="3"><feOffset dx="15" dy="15"/></filter><rect width="20" height="20" fill="lime" filter="url(#a)"/>)svg" },
+        { "feColorMatrix", R"svg(<filter id="a"><feColorMatrix values="0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0"/></filter><rect x="15" y="15" width="20" height="20" fill="red" filter="url(#a)"/>)svg" },
+        { "feMorphology", R"svg(<filter id="a" x="-1" y="-1" width="3" height="3"><feMorphology operator="dilate" radius="5"/></filter><rect x="20" y="20" width="10" height="10" fill="lime" filter="url(#a)"/>)svg" },
+        { "feComposite", R"svg(<filter id="a"><feFlood flood-color="lime"/><feComposite in2="SourceAlpha" operator="in"/></filter><rect x="15" y="15" width="20" height="20" filter="url(#a)"/>)svg" },
+        { "feImage", R"svg(<filter id="a" x="0" y="0" width="1" height="1"><feImage href="#b"/></filter><defs><rect id="b" width="20" height="20" fill="lime"/></defs><rect x="15" y="15" width="20" height="20" filter="url(#a)"/>)svg" },
+        { "an earlier filter result", R"svg(<filter id="a" color-interpolation-filters="sRGB">
+            <feFlood flood-color="red"/><feImage href="#b" x="15" y="15" width="20" height="20" result="image"/>
+            <feFlood flood-color="blue"/><feMerge><feMergeNode in="image"/></feMerge></filter>
+            <defs><rect id="b" width="20" height="20" fill="lime"/></defs><rect width="50" height="50" filter="url(#a)"/>)svg" },
+        { "CSS functions around a filter", R"svg(<filter id="a" filterUnits="userSpaceOnUse" x="0" y="0" width="50" height="50">
+            <feOffset dx="15" dy="15"/></filter>
+            <rect width="20" height="20" fill="lime" filter="invert(1) url(#a) invert(1)"/>)svg" },
+        { "a filter function", R"svg(<rect x="15" y="15" width="20" height="20" fill="magenta" style="filter: invert(1)"/>)svg" },
+        { "a shadow using inherited CSS units and colour", R"svg(<g font-size="10" color="lime">
+            <rect x="-15" y="15" width="20" height="20" filter="drop-shadow(3em 0 currentColor)"/></g>)svg" },
+        { "chained filter functions", R"svg(<rect x="15" y="15" width="20" height="20" fill="magenta" style="filter: brightness(1) invert(100%) opacity(1)"/>)svg" },
+        { "a mistake in a filter function", R"svg(<rect x="15" y="15" width="20" height="20" fill="lime" style="filter: drop-shadow(0 0 0 '&quot;&lt;)"/>)svg" },
+        { "comments, CDATA and entities", R"svg(<!DOCTYPE svg [<!ENTITY size "2&#48;">]><!-- <rect width="50" height="50"/> --><style><![CDATA[svg>rect { fill: lime }]]></style><rect x="&#49;5" y='&#x31;5' width="&size;" height='20'/>)svg" },
+        { "a namespaced forward reference", R"svg(<?editor test?><s:use xlink:href="#missing" href="#a&amp;b" x="15" y="15"/><defs><s:rect id="a&#38;b" width="20" height="20" fill="lime"/></defs>)svg" },
+        { "nested entities", R"svg(<!DOCTYPE svg [<!ENTITY digit '2'><!ENTITY size "&digit;&#x30;">]><rect x = "15" y = '15' width = '&size;' height="&size;" fill="lime"/>)svg" },
+        { "brackets inside quotes", R"svg(<style>rect<![CDATA[[data-label="a]};b"]]]><!-- gap --> { fill: lime }</style><rect data-label="a]};b" x="15" y="15" width="20" height="20"/>)svg" },
+        { "an unfinished attribute", R"svg(<rect x="15" y="15" width="20" height="20" fill="lime"/><rect width="50" height="50" fill='red)svg" },
+        { "a mistake in the XML", R"svg(<rect x="15" y="15" width="20" height="20" fill="lime"/><rect width="50" height="50" fill=red/>)svg" },
+        { "circular references", R"svg(<g id="a" fill="lime"><rect x="15" y="15" width="20" height="20" clip-path="url(#b)" mask="url(#c)"/><use href="#a"/></g><clipPath id="b" clip-path="url(#b)"><rect width="50" height="50"/></clipPath><mask id="c"><rect width="50" height="50" fill="white" mask="url(#c)"/></mask>)svg" },
+    };
+
+    for (auto const& [name, contents] : documents) {
+        auto const code = "<svg width=\"100\" height=\"100\" viewBox=\"0 0 50 50\">" + std::string(contents) + "</svg>";
+        auto const isCorrect = [&](VZString const& svg) {
+            auto const pixels = drawImage(100, 100, [&](VZGraphics& g) { g.drawSVG(svg); });
+            return pixels(33, 33) == lime && pixels(66, 66) == lime && pixels(26, 50).isTransparent() && pixels(50, 73).isTransparent();
+        };
+        expect(isCorrect(code), (std::string("An SVG with ") + name + " looks different").c_str());
+        expect(isCorrect(VZGraphics::createSVG({ 100, 100 }, [&](VZGraphics& g) { g.drawSVG(code); })), (std::string("An exported SVG with ") + name + " looks different").c_str());
+    }
+}
+
+void testSVGEffectReplay(DrawImage const& drawImage, float const maxError)
+{
+    // An ordinary recording can be exported later, after the document and its styles have gone away.
+    VZGraphicsContext context(nullptr);
+    VZGraphics recording(context);
+    context.beginFrame(recording, 1.0f, { { 100, 100 } });
+    recording.drawSVG(R"svg(<svg width="100" height="100">
+        <style>.green { flood-color: lime }</style>
+        <filter id="a" primitiveUnits="objectBoundingBox">
+            <feFlood class="green" result="paint"/>
+            <feComposite in="paint" in2="SourceAlpha" operator="in"/>
+            <feOffset dx=".5"/>
+        </filter>
+        <rect x="10" y="10" width="40" height="40" filter="url(#a) invert(100%)"/>
+    </svg>)svg");
+
+    VZSVGRenderer renderer({ 100, 100 });
+    renderer.draw(recording);
+    auto const svg = renderer.toString();
+    expect(svg.find("<feComposite") != svg.npos && svg.find("<feOffset") != svg.npos, "Replaying an ordinary recording lost its filter");
+    auto const render = [&](VZString const& code) {
+        return drawImage(100, 100, [&](VZGraphics& g) { g.drawSVG(code); });
+    };
+    auto const pixels = render(svg);
+    expect(pixels(20, 20).isTransparent() && pixels(40, 20) == VZColour(0xffff00ff),
+        "An exported recording lost its filter inputs, units or colour");
+
+    // Exercise parameters whose representation changes between SVG and the effect graph.
+    char const* const filters[] {
+        "<feFlood flood-color='red'/><feMerge><feMergeNode in='SourceAlpha'/></feMerge>",
+        "<feFlood flood-color='red'/><feMerge><feMergeNode in='SourceGraphic'/></feMerge>",
+        "<feImage x='10' y='15' width='40' height='60' href='data:image/svg+xml,%3Csvg viewBox=%220 0 1 1%22%3E"
+        "%3Ccircle cx=%22.5%22 cy=%22.5%22 r=%22.5%22 fill=%22red%22/%3E%3C/svg%3E'/>",
+        "<feComponentTransfer><feFuncR type='table' tableValues='.1 .3 .7 .8 .9'/>"
+        "<feFuncG type='gamma' amplitude='.8' exponent='2' offset='.1'/><feFuncB type='linear' slope='.5'/>"
+        "<feFuncA type='discrete' tableValues='0 .8'/></feComponentTransfer>",
+        "<feConvolveMatrix order='3 1' kernelMatrix='1 2 4' divisor='8' targetX='0' edgeMode='wrap' bias='.05'/>",
+        "<feDiffuseLighting lighting-color='orange'><feDistantLight azimuth='32' elevation='65'/></feDiffuseLighting>",
+        "<feSpecularLighting specularExponent='5'><feSpotLight x='45' y='30' z='18' pointsAtX='32' pointsAtY='45' "
+        "limitingConeAngle='50' specularExponent='2'/></feSpecularLighting>",
+        "<feDiffuseLighting><fePointLight x='40' y='15' z='25'/></feDiffuseLighting>",
+        "<feTurbulence baseFrequency='.04 .06' seed='7' numOctaves='3' stitchTiles='stitch' result='noise'/>"
+        "<feDisplacementMap in='SourceGraphic' in2='noise' scale='25' xChannelSelector='G' yChannelSelector='R'/>",
+        "<feFlood x='2' y='3' width='12' height='8' flood-color='teal' flood-opacity='.6'/><feTile result='tiles'/>"
+        "<feBlend in='SourceGraphic' in2='tiles' mode='screen'/>",
+        "<feComposite in='SourceGraphic' in2='BackgroundImage' operator='arithmetic' k1='.3' k2='.5' k3='.1' k4='.2'/>",
+        "<feDropShadow dx='8' dy='3' stdDeviation='1 2' flood-color='#48b' flood-opacity='.7'/>"
+    };
+    for (auto const* filter : filters) {
+        VZString const code = std::string("<svg width='100' height='100'><filter id='a' filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100'>")
+            + filter + "</filter><rect x='20' y='20' width='60' height='60' fill='#6030bc' filter='url(#a)'/></svg>";
+        auto const exported = VZGraphics::createSVG({ 100, 100 }, [&](VZGraphics& g) { g.drawSVG(code); });
+        auto const before = render(code), after = render(exported);
+        auto const getPremultiplied = [](VZColour const c) {
+            auto const alpha = c.getFloatAlpha();
+            return std::array { c.getRed() * alpha, c.getGreen() * alpha, c.getBlue() * alpha, alpha * 255.0f };
+        };
+        auto error = 0.0f;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x)
+                for (size_t i = 0; i < 4; ++i)
+                    error = std::max(error, std::abs(getPremultiplied(before(x, y))[i] - getPremultiplied(after(x, y))[i]));
+        expect(error <= maxError, ("Export changed a filter by " + std::to_string(error) + " levels: " + filter).c_str());
+    }
+}
+
+void testSVGOptions(DrawImage const& drawImage)
+{
+    // The square is only in the middle halfway through every animation
+    char const* const animations[] {
+        R"svg(<rect y="15" width="20" height="20" fill="lime"><animate attributeName="x" values="0;30" dur="4s"/></rect>)svg",
+        R"svg(<rect x="15" y="15" width="20" height="20"><set attributeName="fill" to="lime" begin="a.begin + 1s" dur="2s"/><set id="a" attributeName="y" to="15" begin=".5s"/></rect>)svg",
+        R"svg(<defs><rect id="target" width="20" height="20" fill="lime"/></defs><use x="15" y="15"><set attributeName="xlink:href" to="#target" begin="1s"/></use>)svg",
+        R"svg(<rect width="20" height="20" fill="lime"><animateMotion path="M0 15H30" dur="1s" begin="1.5s" repeatCount="3"/></rect>)svg",
+        R"svg(<rect x="-5" y="-5" width="10" height="10" fill="lime" transform="translate(25 25)"><animateTransform attributeName="transform" type="scale" from="0" to="4" dur="4s" additive="sum"/></rect>)svg",
+        R"svg(<mask id="a" maskUnits="userSpaceOnUse" y="15" width="20" height="20"><rect width="50" height="50" fill="white"/><animate attributeName="x" values="0;30" dur="4s"/></mask><rect width="50" height="50" fill="lime" mask="url(#a)"/>)svg",
+        R"svg(<style>@keyframes a { to { d: path("M30 15h20v20h-20z") } } path { animation: a 4s linear }</style><path d="M0 15h20v20h-20z" fill="lime"/>)svg",
+        R"svg(<style>@keyframes a { to { transform: translate(30px, 15px) } } rect { animation: a 4s linear }</style><rect y="7.5" width="20" height="20" fill="lime"/>)svg",
+    };
+    auto const isCorrect = [&](std::string const& contents, VZGraphics::SVGOptions const& options) {
+        auto const pixels = drawImage(50, 50, [&](VZGraphics& g) { g.drawSVG("<svg width=\"50\" height=\"50\">" + contents + "</svg>", options); });
+        return pixels(16, 16) == lime && pixels(33, 33) == lime && pixels(13, 25).isTransparent() && pixels(25, 36).isTransparent();
+    };
+    for (auto const* animation : animations) {
+        expect(isCorrect(animation, { .time = 2.0 }), (std::string("The wrong part of an animation: ") + animation).c_str());
+        expect(!isCorrect(animation, {}) && !isCorrect(animation, { .time = 0.1 }), (std::string("An animation that is always the same: ") + animation).c_str());
+    }
+
+    auto const folder = std::filesystem::temp_directory_path() / ("vezel-" + std::to_string(std::random_device()()));
+    std::filesystem::create_directories(folder / "images");
+    std::ofstream(folder / "images" / "a b.svg") << "<svg viewBox=\"0 0 1 1\"><rect width=\"1\" height=\"1\" fill=\"lime\"/></svg>";
+    auto const getFolder = [&](char const* const name) { return VZFile(VZString((folder / name).string())); };
+    auto const getImage = [](std::string const& path) { return "<image x=\"15\" y=\"15\" width=\"20\" height=\"20\" href=\"" + path + "\"/>"; };
+    expect(isCorrect(getImage("a%20b.svg"), { .folder = getFolder("images") }), "An SVG doesn't find an image in its folder");
+    expect(!isCorrect(getImage("images/a%20b.svg"), {}) && !isCorrect(getImage("../images/a b.svg"), { .folder = getFolder("other") }), "An SVG can read files outside of its folder");
+    std::filesystem::remove_all(folder);
+}
+
+void testEffects(DrawImage const& drawImage)
+{
+    // A blur on the GPU is one pass for each direction, on a smaller image if it's large
+    auto const getPasses = [](float const sigma, VZRectangle<int> const visible) {
+        VZRectangle<float> const area(1000.0f, 1000.0f);
+        VZEffects const effects {
+            .nodes = {
+                { .type = VZEffects::SOURCE, .area = area },
+                { VZEffects::BLUR, { 0, -1 }, area, { { sigma, sigma, 0.0f, 0.0f } } }
+            },
+            .output = 1,
+            .area = area
+        };
+        return effects.getPlan({}, visible, 8192, 16000000).passes;
+    };
+    auto const large = getPasses(40.0f, { 100, 100, 50, 50 });
+    expect(std::ranges::count(large, VZEffects::BLUR, &VZEffects::Pass::type) == 2 && std::ranges::count(large, VZEffects::SHRINK, &VZEffects::Pass::type) > 0, "A large blur isn't drawn at a smaller size");
+    expect(large.back().area == VZRectangle<int>(100, 100, 50, 50) && large.front().area.getWidth() < 400, "A blur draws a lot that isn't visible");
+    expect(std::ranges::count(getPasses(2.0f, { 0, 0, 100, 100 }), VZEffects::SHRINK, &VZEffects::Pass::type) == 0, "A small blur loses its details");
+
+    for (auto const sigma : { 1.5f, 3.0f, 5.0f, 8.0f, 8.5f, 20.0f, 33.0f }) {
+        auto const pixels = drawImage(500, 20, [&](VZGraphics& g) { g.drawSVG("<svg width=\"500\" height=\"20\"><rect x=\"200\" y=\"-300\" width=\"900\" height=\"600\" style=\"filter: blur(" + std::to_string(sigma) + "px)\"/></svg>"); });
+        auto largestError = 0.0f;
+        for (int x = 0; x < 500; x++) {
+            auto const exact = 0.5f + 0.5f * std::erf((static_cast<float>(x) + 0.5f - 200.0f) / (sigma * std::numbers::sqrt2_v<float>));
+            largestError = std::max(largestError, std::abs(pixels(x, 10).getFloatAlpha() - exact));
+        }
+        expect(largestError < 0.012f, ("A blur of " + std::to_string(sigma) + " pixels isn't smooth, it's " + std::to_string(largestError * 255.0f) + " steps off").c_str());
+    }
+
+    auto const blurred = drawFrame([](VZGraphics& g) { g.drawSVG(R"svg(<svg width="100" height="100"><rect x="20" y="20" width="50" height="50" style="filter: blur(4px)"/></svg>)svg"); });
+    expect(getBackend(blurred).numEffects == 2, "A blur isn't drawn on the GPU");
+
+    TestBackend backend;
+    backend.createFramebuffer(400, 400);
+    backend.beginFrame(400.0f, 400.0f, true);
+    backend.beginLayer({ 100, 100 });
+    backend.beginLayer({ 100, 100 });
+    backend.drawEffect({ .type = VZEffects::FLOOD, .values = { {} }, .area = { 100, 100 } }, {});
+    expect(backend.endLayer().has_value(), "A layer with an effect is empty");
+    expect(!backend.endLayer(), "A layer isn't empty if only a layer inside of it has contents");
+}
+
+void testManyNoises(DrawImage const& drawImage)
+{
+    auto const draw = [&](int const numFilters) {
+        std::string svg = "<svg width=\"50\" height=\"50\">";
+        for (int i = 0; i < numFilters; i++) {
+            auto const id = std::to_string(i);
+            svg += "<filter id=\"n" + id + "\" x=\"0\" y=\"0\" width=\"1\" height=\"1\"><feTurbulence baseFrequency=\".1\" seed=\"" + id + "\"/></filter><rect x=\"" + std::to_string(std::min(i, 1) * 25) + "\" width=\"25\" height=\"50\" filter=\"url(#n" + id + ")\"/>";
+        }
+        return drawImage(50, 50, [svg = svg + "</svg>"](VZGraphics& g) { g.drawSVG(svg); });
+    };
+    auto const one = draw(1), many = draw(40);
+    auto isSame = true, isEmpty = true;
+    for (int y = 0; y < 50; y++) {
+        for (int x = 0; x < 25; x++) {
+            isSame &= one(x, y) == many(x, y);
+            isEmpty &= one(x, y).isTransparent();
+        }
+    }
+    expect(isSame && !isEmpty, "Turbulence changes when there's a lot of it");
+}
+
+// The error is how much a filter can change when it gets exported
+void runSVGTests(DrawImage const& drawImage, float const maxError)
+{
+    testSVG(drawImage);
+    testSVGDocuments(drawImage);
+    testSVGEffectReplay(drawImage, maxError);
+    testSVGOptions(drawImage);
+    testEffects(drawImage);
+    testManyNoises(drawImage);
 }
 
 void runSharedTests()

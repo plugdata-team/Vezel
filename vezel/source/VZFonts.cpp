@@ -58,6 +58,7 @@ struct LaidOutLine {
         int index;
         VZPoint<float> position;
         VZFont font;
+        float width;
     };
 
     std::vector<Glyph> glyphs;
@@ -75,7 +76,7 @@ static LaidOutLine layOut(VZFont const& font, std::u32string const& text)
             glyphFont = VZFont(fallback, size * (fallback->ascent + fallback->descent)); // the same size in ems
             glyphFont.setHorizontalScale(font.getHorizontalScale());
         }
-        line.glyphs.push_back({ text[glyph.character], glyph.index, { line.width + glyph.x * width, -glyph.y * size }, glyphFont });
+        line.glyphs.push_back({ text[glyph.character], glyph.index, { line.width + glyph.x * width, -glyph.y * size }, glyphFont, glyph.advance * width });
         line.width += glyph.advance * width;
     }
     return line;
@@ -150,7 +151,7 @@ std::vector<VZGraphics::Glyph> VZGraphics::Text::layout(FindGlyph const& findGly
 {
     std::vector<Glyph> result;
     auto const line = layOut(*this).first;
-    for (auto const& [character, index, position, glyphFont] : line.glyphs) {
+    for (auto const& [character, index, position, glyphFont, width] : line.glyphs) {
         if (isSpace(character))
             continue;
         auto const size = glyphFont.getHeightInPoints();
@@ -203,6 +204,47 @@ VZGraphics::GlyphShape VZGraphics::getGlyphShape(VZFont const& font, int const g
     if (!shape.image.isValid())
         shape.outline = typeface.getOutline(glyph);
     return shape;
+}
+
+// For VZSVG.cpp
+void VZSVGPainter::loadTypeface([[maybe_unused]] EmbeddedFont& font, [[maybe_unused]] std::string const& data)
+{
+#if VEZEL_FREETYPE
+    static std::unordered_map<size_t, VZTypeface::Ptr> typefaces;
+    if (typefaces.size() > 100)
+        typefaces.clear();
+    auto const [typeface, isNew] = typefaces.try_emplace(font.hash);
+    if (isNew)
+        typeface->second = VZTypeface::createFromData(data.data(), data.size());
+    font.typeface = typeface->second;
+#endif
+}
+
+VZFont VZSVGPainter::getFont(Style const& style) const
+{
+    auto typeface = defaultFont.getTypefacePtr();
+    for (auto const family : split(style.fontFamily, ","))
+        if (auto const* embedded = findEmbeddedFont(unquote(family), style)) {
+            typeface = embedded->typeface;
+            break;
+        }
+    return typeface ? VZFont(typeface, std::max(0.01f, style.getFontSize()) * (typeface->ascent + typeface->descent)) : VZFont();
+}
+
+float VZSVGPainter::addGlyphs(std::vector<Glyph>& glyphs, VZFont const& font, std::string const& text)
+{
+    if (!font.getTypefacePtr())
+        return 0.0f;
+
+    auto const line = layOut(font, decode(text));
+    for (auto const& glyph : line.glyphs)
+        glyphs.push_back({ nullptr, glyph.font, glyph.index, glyph.position, glyph.width, 0.0f, ::isSpace(glyph.character) });
+    return line.width;
+}
+
+void VZSVGPainter::drawHTML(VZGraphics&, Element const&, Style const&)
+{
+    // This needs text on more than one line
 }
 
 #if VEZEL_FREETYPE

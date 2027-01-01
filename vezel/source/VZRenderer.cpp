@@ -259,6 +259,17 @@ public:
         }
     }
 
+    // Also with whether it's the first line of its subpath, and whether it closes that
+    void forEachLine(auto const& function) const
+    {
+        for (auto const& subpath : subpaths) {
+            auto const corners = getPoints(subpath);
+            auto const num = corners.size() - (subpath.closed ? 0 : 1);
+            for (size_t i = 0; i < num; i++)
+                function(corners[i], corners[(i + 1) % corners.size()], i == 0, subpath.closed && i + 1 == num);
+        }
+    }
+
 private:
     using Point = VZPoint<float>;
 
@@ -745,6 +756,37 @@ private:
     VZBounds bounds;
 };
 
+// Visit each segment as a cubic. Straight lines have their control points at their ends.
+static void forEachCurve(VZPath const& path, auto const& visit, float scale = 1.0f, float minStep = 0.0f)
+{
+    using Point = VZPoint<float>;
+    Point start, last;
+    bool first = true;
+    for (VZPath::Iterator i(path); i.next();) {
+        auto const a = Point(i.x1, i.y1) * scale, b = Point(i.x2, i.y2) * scale;
+        std::array points { last, last, a, a };
+        switch (i.elementType) {
+        case VZPath::Iterator::startNewSubPath:
+            start = last = a;
+            first = true;
+            continue;
+        case VZPath::Iterator::lineTo: break;
+        case VZPath::Iterator::quadraticTo:
+            points = { last, last + (a - last) * (2.0f / 3.0f), b + (a - b) * (2.0f / 3.0f), b };
+            break;
+        case VZPath::Iterator::cubicTo: points = { last, a, b, Point(i.x3, i.y3) * scale }; break;
+        case VZPath::Iterator::closePath: points = { last, last, start, start }; break;
+        }
+        // A series of tiny steps can still make a visible line. Accumulate from the last accepted endpoint.
+        auto const tiny = [minStep](Point p, Point q) { return p.getDistanceSquaredFrom(q) < minStep * minStep; };
+        if (minStep > 0.0f && tiny(last, points[3]) && tiny(last, points[1]) && tiny(points[2], points[3]))
+            continue;
+        visit(points, first, i.elementType == VZPath::Iterator::closePath);
+        last = points[3];
+        first = false;
+    }
+}
+
 // Splits the lines of custom shaders into curves, which the vertex shader follows. Every 16 parts of a curve have four points: two for its
 // start, control and end points, one for the directions of what is connected to its start and end (or 0), and then the length of the line
 // before this curve, the first of these parts, the number of parts in the curve, and the length of the whole line
@@ -757,29 +799,11 @@ public:
         miter = 1.0f;
         firstPoint = lastCurve = 0;
 
-        Point start;
-        for (VZPath::Iterator i(path); i.next();) {
-            auto const p1 = Point(i.x1, i.y1) * scale, p2 = Point(i.x2, i.y2) * scale, p3 = Point(i.x3, i.y3) * scale;
-            switch (i.elementType) {
-            case VZPath::Iterator::startNewSubPath:
+        forEachCurve(path, [&](auto const& p, bool first, bool) {
+            if (first)
                 finishLine();
-                start = last = p1;
-                break;
-            case VZPath::Iterator::lineTo:
-                addCurve(last, last, p1, p1);
-                break;
-            case VZPath::Iterator::quadraticTo:
-                addCurve(last, last + (p1 - last) * (2.0f / 3.0f), p2 + (p1 - p2) * (2.0f / 3.0f), p2);
-                break;
-            case VZPath::Iterator::cubicTo:
-                addCurve(last, p1, p2, p3);
-                break;
-            case VZPath::Iterator::closePath:
-                addCurve(last, last, start, start);
-                break;
-            }
-        }
-
+            addCurve(p[0], p[1], p[2], p[3]);
+        }, scale, minStep);
         finishLine();
     }
 
@@ -806,12 +830,12 @@ private:
         length = 0.0f;
     }
 
+    static constexpr float minStep = 0.01f;
+
     void addCurve(Point const a, Point b, Point c, Point const d)
     {
-        auto const isSame = [](Point const p1, Point const p2) { return p1.getDistanceSquaredFrom(p2) < 0.0001f; };
+        auto const isSame = [](Point const p1, Point const p2) { return p1.getDistanceSquaredFrom(p2) < minStep * minStep; };
         auto const isLine = isSame(a, b) && isSame(c, d);
-        if (isLine && isSame(a, d))
-            return;
 
         // It needs a direction at both ends
         auto const size = isLine ? 1.0f / 3.0f : 0.01f;
@@ -841,7 +865,6 @@ private:
         for (auto const p : { a, b, c, d })
             bounds.include({ p.x, p.y, p.x, p.y });
         length += getLength(b - a, c - b, d - c);
-        last = d;
     }
 
     // Gauss-Legendre quadrature, just like in the vertex shader
@@ -854,7 +877,7 @@ private:
 
     std::vector<VZPathPoint> points;
     VZBounds bounds;
-    Point last, lastDirection;
+    Point lastDirection;
     size_t firstPoint = 0, lastCurve = 0; // of the current line
     float length = 0.0f, miter = 1.0f;
 };
@@ -1655,19 +1678,24 @@ struct VZRenderer::Impl final {
         return VEZEL_ACCURATE_CLIPS && beginTexture(std::move(fill), std::move(finish));
     }
 
-    // Returns false if there's nothing to see. If you know where everything is, in physical pixels, the texture can be smaller
-    bool beginTexture(std::function<void()> fill = nullptr, std::function<void()> finish = nullptr, std::optional<VZRectangle<int>> const bounds = {})
+    // In physical pixels
+    VZRectangle<int> getVisibleArea() const
     {
         auto const& scissor = state().scissor;
         auto area = scissor.cut.getIntersection(layers.empty() ? backend->getFramebufferBounds() : layers.back().area);
-        if (bounds)
-            area = area.getIntersection(*bounds);
         if (layers.empty())
             area = area.getIntersection(std::accumulate(damage.begin(), damage.end(), VZRectangle<int>(), [](auto const& a, auto const& b) { return a.getUnion(b); }));
 
         auto const clip = VZRectangle<float>().expanded(std::max(0.0f, scissor.extent[0]), std::max(0.0f, scissor.extent[1]));
-        area = area.getIntersection((clip.transformedBy(scissor.transform) * pixelRatio).getSmallestIntegerContainer().expanded(1));
+        return area.getIntersection((clip.transformedBy(scissor.transform) * pixelRatio).getSmallestIntegerContainer().expanded(1));
+    }
 
+    // Returns false if there's nothing to see. If you know where everything is, in physical pixels, the texture can be smaller
+    bool beginTexture(std::function<void()> fill = nullptr, std::function<void()> finish = nullptr, std::optional<VZRectangle<int>> const bounds = {})
+    {
+        auto area = getVisibleArea();
+        if (bounds)
+            area = area.getIntersection(*bounds);
         if (area.isEmpty())
             return false;
 
@@ -1721,6 +1749,69 @@ struct VZRenderer::Impl final {
         auto const bounds = transformBounds(area, state().transform) * pixelRatio;
         auto const isInside = [&bounds](VZRectangle<int> const& visible) { return visible.toFloat().contains(bounds); };
         return isInside(scissor.cut) && (scissor.getBounds() * pixelRatio).expanded(2.0f).contains(bounds) && std::ranges::any_of(damage, isInside);
+    }
+
+    void drawEffects(std::shared_ptr<VZEffects const> const& effects)
+    {
+        auto const [passes, sourceTransform] = effects->getPlan(state().transform.scaled(pixelRatio), getVisibleArea(), std::min(8192, backend->getMaxImageSize()) - 2, 16000000);
+        if (passes.empty() || passes.back().area.isEmpty())
+            return;
+
+        // Every pass is a layer, with an empty pixel around it so that everything outside of it is transparent as well.
+        // The first one has to be the deepest, because all others can use it
+        for (auto const& pass : std::views::reverse(passes))
+            if (!pass.area.isEmpty())
+                backend->beginLayer(pass.area.expanded(1));
+
+        std::vector<std::optional<std::pair<VZPaint, VZRectangle<float>>>> results;
+        for (auto const& pass : passes) {
+            if (pass.area.isEmpty()) {
+                results.emplace_back();
+                continue;
+            }
+
+            if (pass.source) {
+                layers.push_back({ .area = pass.area });
+                states.push_back({ .scissor = { .cut = pass.area }, .transform = sourceTransform.scaled(1.0f / pixelRatio), .numLayers = layers.size() });
+                // A filter can need source pixels outside the damage on the screen.
+                auto const screenDamage = std::exchange(damage, { pass.area });
+                pass.source->replay(*this);
+                damage = screenDamage;
+                states.pop_back();
+                layers.pop_back();
+            } else {
+                std::array<VZBackend::EffectInput, 2> inputs;
+                for (size_t i = 0; i < 2; i++) {
+                    if (pass.inputs[i] < 0 || !results[pass.inputs[i]])
+                        continue;
+
+                    auto const& [paint, textureArea] = *results[pass.inputs[i]];
+                    auto const area = passes[pass.inputs[i]].area.expanded(1).toFloat();
+                    inputs[i] = { paint.image, area, textureArea.getPosition() - area.getPosition() };
+                }
+                if (pass.type == VZEffects::TURBULENCE)
+                    inputs[1].image = getNoise(pass.seed);
+                backend->drawEffect(pass, inputs);
+            }
+            results.push_back(backend->endLayer());
+        }
+
+        if (auto const& result = results.back()) {
+            save();
+            state().transform = result->first.transform;
+            drawRect(result->second, result->first);
+            restore();
+        }
+    }
+
+    int getNoise(int const seed)
+    {
+        auto const [it, isNew] = noises.try_emplace(seed);
+        if (isNew) {
+            it->second = backend->reserveImage();
+            backend->createImage(it->second, VZPixelFormat::ARGB, 256, 3, 0, VZEffects::getNoise(seed).data());
+        }
+        return it->second;
     }
 
     // With space for the antialiasing
@@ -1987,12 +2078,19 @@ struct VZRenderer::Impl final {
             paint.extent[0] = large;
             paint.extent[1] = large + length * 0.5f;
         }
+        auto const usesRamp = gradient.getNumColours() > 2 || gradient.getColourPosition(0) > 0.0 || gradient.getColourPosition(lastColour) < 1.0
+            || (paint.innerColour.getAlpha() != paint.outerColour.getAlpha() && paint.innerColour.withAlpha(1.0f) != paint.outerColour.withAlpha(1.0f));
+        uint32_t spread = 0;
+#if JUCE_MAJOR_VERSION != 8
+        spread = gradient.spreadMethod == VZGradient::SpreadMethod::reflect ? 1 : gradient.spreadMethod == VZGradient::SpreadMethod::repeat ? 2 : 0;
+#endif
         paint.transform = paint.transform.followedBy(transform);
-        if (isConical || gradient.getNumColours() > 2 || gradient.getColourPosition(0) > 0.0 || gradient.getColourPosition(lastColour) < 1.0) {
+        if (isConical || usesRamp || spread != 0) {
             paint.type = isConical ? VZPaintType::ConicalRamp : VZPaintType::ColourRamp;
             paint.innerColour = VZColours::white.withAlpha(opacity);
             auto const ramp = colourRamps.getRamp(gradient);
             paint.ramp = ramp.row;
+            paint.spread = spread;
             paint.image = ramp.image;
         }
         state().paint = paint;
@@ -2798,6 +2896,7 @@ struct VZRenderer::Impl final {
     VZTileCache tiles;
     VZGlyphAtlas glyphAtlas;
     VZColourRamps colourRamps;
+    std::unordered_map<int, int> noises; // the images for turbulence, by their seed
     VZShadowTextures shadows;
     std::vector<VZPathPoint> points; // of the geometry that we're making
 
@@ -2859,6 +2958,11 @@ void VZRenderer::beginFrame(float const width, float const height, float const p
         impl->numTextGlyphs = 0;
     }
     impl->tiles.beginFrame();
+    if (impl->noises.size() > 32) {
+        for (auto const& [_, image] : impl->noises)
+            impl->backend->deleteImage(image);
+        impl->noises.clear();
+    }
     impl->backend->beginFrame(width, height, clear);
 }
 
