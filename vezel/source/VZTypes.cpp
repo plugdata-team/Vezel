@@ -209,7 +209,7 @@ void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform co
         target.setColour(VZColours::white);
         draw(target);
     };
-    auto const shape = recordSource(g, drawMask).area.getIntersection(g.getClipBounds().toFloat());
+    auto const shape = VZEffectDrawing::recordSource(g, drawMask).area.getIntersection(g.getClipBounds().toFloat());
     if (shape.isEmpty() || !isUsable(transform))
         return;
 
@@ -220,7 +220,7 @@ void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform co
         return;
 
     auto const tile = g.record(drawTile, transform.followedBy(g.state().transform));
-    drawMasked(g, [&](VZGraphics& target) {
+    g.drawMasked([&](VZGraphics& target) {
         target.addTransform(transform);
         target.beginTransparencyLayer(opacity);
         for (auto y = top; y < bottom; y++)
@@ -231,5 +231,5 @@ void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform co
                 target.addDraw(area.withZeroOrigin(), VZGraphics::DrawCall::DrawRecording, tile);
             }
         target.endTransparencyLayer();
-    }, drawMask, shape, false);
+    }, drawMask, shape);
 }

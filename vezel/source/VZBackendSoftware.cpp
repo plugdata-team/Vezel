@@ -755,7 +755,7 @@ private:
     void drawEffect(Effect const& effect, int const image, Shade const& shade, VZBounds const& bounds)
     {
         using VZEffectMath::Buffer;
-        auto const type = static_cast<VZEffects::Type>(effect.values[3].x);
+        auto const type = static_cast<VZEffectDrawing::Type>(effect.values[3].x);
         std::array<Buffer, 2> inputs;
         uint32_t const* noise = nullptr;
         for (int i = 0; i < 2; i++) {
@@ -763,7 +763,7 @@ private:
             if (found == textures.end())
                 continue;
             auto const& source = found->second;
-            if (type == VZEffects::TURBULENCE) {
+            if (type == VZEffectDrawing::TURBULENCE) {
                 noise = reinterpret_cast<uint32_t const*>(source.pixels.data());
                 continue;
             }
@@ -773,14 +773,14 @@ private:
             auto const column = inside.getX() + static_cast<int>(std::lrint(effect.values[2][i * 2])), row = inside.getY() + static_cast<int>(std::lrint(effect.values[2][i * 2 + 1]));
             inputs[static_cast<size_t>(i)] = Buffer(inside, [&](int x, int y) {
                 VZColour const c(source.get(column + x, row + y));
-                return VZEffects::vec4(c.getFloatRed(), c.getFloatGreen(), c.getFloatBlue(), c.getFloatAlpha());
+                return VZEffectDrawing::vec4(c.getFloatRed(), c.getFloatGreen(), c.getFloatBlue(), c.getFloatAlpha());
             });
         }
 
         auto const pixels = VZRectangle<float>::leftTopRightBottom(bounds.x1, bounds.y1, bounds.x2, bounds.y2).transformedBy(shade.toPixels).toNearestInt().getIntersection(clip);
         auto const origin = Point(static_cast<float>(pixels.getX()), static_cast<float>(pixels.getY())).transformedBy(shade.paint);
-        auto const values = std::span<VZEffects::vec4 const>(effect.values).subspan(4, static_cast<size_t>(effect.numValues) - 4);
-        auto result = VZEffects::run(type, values, { &inputs[0], &inputs[1] }, noise, pixels.withPosition({ static_cast<int>(std::lrint(origin.x)), static_cast<int>(std::lrint(origin.y)) }));
+        auto const values = std::span<VZEffectDrawing::vec4 const>(effect.values).subspan(4, static_cast<size_t>(effect.numValues) - 4);
+        auto result = VZEffectDrawing::run(type, values, { &inputs[0], &inputs[1] }, noise, pixels.withPosition({ static_cast<int>(std::lrint(origin.x)), static_cast<int>(std::lrint(origin.y)) }));
         for (int y = 0; y < pixels.getHeight(); y++) {
             auto* out = target.get(pixels.getX(), pixels.getY() + y);
             auto const* row = result.getRow(y);

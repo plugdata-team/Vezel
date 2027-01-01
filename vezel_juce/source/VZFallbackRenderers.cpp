@@ -289,12 +289,14 @@ public:
 
     void beginLayer(float const opacity, bool, Rectangle<float> const&)
     {
+        save();
         graphics.beginTransparencyLayer(opacity);
     }
 
     void endLayer()
     {
         graphics.endTransparencyLayer();
+        restore();
     }
 
     void addTransform(AffineTransform const& transform)
@@ -303,11 +305,11 @@ public:
         transforms.back() = transform.followedBy(transforms.back());
     }
 
-    void drawEffects(std::shared_ptr<VZEffects const> const& effects)
+    void drawEffects(std::shared_ptr<VZEffectDrawing const> const& effects)
     {
         auto const& toPixels = transforms.back();
         auto const visible = getVisiblePixels().getIntersection(target).getSmallestIntegerContainer();
-        auto const [passes, sourceTransform] = effects->getPlan(toPixels, visible, 4096, std::max(int64_t(4000000), int64_t(4) * visible.getWidth() * visible.getHeight()));
+        auto const [passes, sourceTransform] = effects->getPlan(toPixels, visible, std::max({ 4096, 2 * visible.getWidth(), 2 * visible.getHeight() }), std::max(int64_t(4000000), int64_t(4) * visible.getWidth() * visible.getHeight()));
         if (passes.empty() || passes.back().area.isEmpty())
             return;
 
@@ -321,7 +323,7 @@ public:
         };
 
         Image const image(Image::ARGB, passes.back().area.getWidth(), passes.back().area.getHeight(), false, SoftwareImageType());
-        VZEffects::render(passes, drawSource, image);
+        VZEffectDrawing::render(passes, drawSource, image);
         Graphics::ScopedSaveState const state(graphics);
         graphics.setOpacity(1.0f);
         graphics.drawImageTransformed(image, AffineTransform::translation(passes.back().area.getPosition()).followedBy(toPixels.inverted()));

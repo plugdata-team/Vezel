@@ -1761,7 +1761,7 @@ struct VZRenderer::Impl final {
         return isInside(scissor.cut) && (scissor.getBounds() * pixelRatio).expanded(2.0f).contains(bounds) && std::ranges::any_of(damage, isInside);
     }
 
-    void drawEffects(std::shared_ptr<VZEffects const> const& effects)
+    void drawEffects(std::shared_ptr<VZEffectDrawing const> const& effects)
     {
         auto const [passes, sourceTransform] = effects->getPlan(state().transform.scaled(pixelRatio), getVisibleArea(), std::min(8192, backend->getMaxImageSize()) - 2, 16000000);
         if (passes.empty() || passes.back().area.isEmpty())
@@ -1799,7 +1799,7 @@ struct VZRenderer::Impl final {
                     auto const area = passes[pass.inputs[i]].area.expanded(1).toFloat();
                     inputs[i] = { paint.image, area, textureArea.getPosition() - area.getPosition() };
                 }
-                if (pass.type == VZEffects::TURBULENCE)
+                if (pass.type == VZEffectDrawing::TURBULENCE)
                     inputs[1].image = getNoise(pass.seed);
                 backend->drawEffect(pass, inputs);
             }
@@ -1819,7 +1819,7 @@ struct VZRenderer::Impl final {
         auto const [it, isNew] = noises.try_emplace(seed);
         if (isNew) {
             it->second = backend->reserveImage();
-            backend->createImage(it->second, VZPixelFormat::ARGB, 256, 3, 0, VZEffects::getNoise(seed).data());
+            backend->createImage(it->second, VZPixelFormat::ARGB, 256, 3, 0, VZEffectDrawing::getNoise(seed).data());
         }
         return it->second;
     }

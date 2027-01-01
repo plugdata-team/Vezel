@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numbers>
 #include <random>
 #include <sstream>
@@ -611,6 +612,21 @@ void testClipsToPaths()
 using Pixels = std::function<VZColour(int x, int y)>;
 using DrawImage = std::function<Pixels(int width, int height, std::function<void(VZGraphics&)> const&)>;
 
+// In levels of a premultiplied channel
+float getLargestDifference(Pixels const& first, Pixels const& second, int const size)
+{
+    auto const getPremultiplied = [](VZColour const c) {
+        auto const alpha = c.getFloatAlpha();
+        return std::array { c.getRed() * alpha, c.getGreen() * alpha, c.getBlue() * alpha, alpha * 255.0f };
+    };
+    auto result = 0.0f;
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x)
+            for (size_t i = 0; i < 4; ++i)
+                result = std::max(result, std::abs(getPremultiplied(first(x, y))[i] - getPremultiplied(second(x, y))[i]));
+    return result;
+}
+
 void testSVG(DrawImage const& drawImage)
 {
     auto const draw = [&](std::string const& contents) {
@@ -780,6 +796,8 @@ void testSVGDocuments(DrawImage const& drawImage)
         { "feOffset", R"svg(<filter id="a" x="-1" y="-1" width="3" height="3"><feOffset dx="15" dy="15"/></filter><rect width="20" height="20" fill="lime" filter="url(#a)"/>)svg" },
         { "feColorMatrix", R"svg(<filter id="a"><feColorMatrix values="0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0"/></filter><rect x="15" y="15" width="20" height="20" fill="red" filter="url(#a)"/>)svg" },
         { "feMorphology", R"svg(<filter id="a" x="-1" y="-1" width="3" height="3"><feMorphology operator="dilate" radius="5"/></filter><rect x="20" y="20" width="10" height="10" fill="lime" filter="url(#a)"/>)svg" },
+        { "feMerge", R"svg(<filter id="a" filterUnits="userSpaceOnUse" x="15" y="15" width="20" height="20"><feMerge><feMergeNode in="SourceGraphic"/></feMerge></filter><rect width="50" height="50" fill="lime" filter="url(#a)"/>)svg" },
+        { "feTile", R"svg(<filter id="a"><feTile x="15" y="15" width="20" height="20"/></filter><rect width="50" height="50" fill="lime" filter="url(#a)"/>)svg" },
         { "feComposite", R"svg(<filter id="a"><feFlood flood-color="lime"/><feComposite in2="SourceAlpha" operator="in"/></filter><rect x="15" y="15" width="20" height="20" filter="url(#a)"/>)svg" },
         { "feImage", R"svg(<filter id="a" x="0" y="0" width="1" height="1"><feImage href="#b"/></filter><defs><rect id="b" width="20" height="20" fill="lime"/></defs><rect x="15" y="15" width="20" height="20" filter="url(#a)"/>)svg" },
         { "an earlier filter result", R"svg(<filter id="a" color-interpolation-filters="sRGB">
@@ -841,7 +859,7 @@ void testSVGEffectReplay(DrawImage const& drawImage, float const maxError)
     expect(pixels(20, 20).isTransparent() && pixels(40, 20) == VZColour(0xffff00ff),
         "An exported recording lost its filter inputs, units or colour");
 
-    // Exercise parameters whose representation changes between SVG and the effect graph.
+    // Check the typed operations against their exported SVG, including earlier results.
     char const* const filters[] {
         "<feFlood flood-color='red'/><feMerge><feMergeNode in='SourceAlpha'/></feMerge>",
         "<feFlood flood-color='red'/><feMerge><feMergeNode in='SourceGraphic'/></feMerge>",
@@ -866,16 +884,12 @@ void testSVGEffectReplay(DrawImage const& drawImage, float const maxError)
         VZString const code = std::string("<svg width='100' height='100'><filter id='a' filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100'>")
             + filter + "</filter><rect x='20' y='20' width='60' height='60' fill='#6030bc' filter='url(#a)'/></svg>";
         auto const exported = VZGraphics::createSVG({ 100, 100 }, [&](VZGraphics& g) { g.drawSVG(code); });
-        auto const before = render(code), after = render(exported);
-        auto const getPremultiplied = [](VZColour const c) {
-            auto const alpha = c.getFloatAlpha();
-            return std::array { c.getRed() * alpha, c.getGreen() * alpha, c.getBlue() * alpha, alpha * 255.0f };
-        };
-        auto error = 0.0f;
-        for (int y = 0; y < 100; ++y)
-            for (int x = 0; x < 100; ++x)
-                for (size_t i = 0; i < 4; ++i)
-                    error = std::max(error, std::abs(getPremultiplied(before(x, y))[i] - getPremultiplied(after(x, y))[i]));
+        auto const exportedCode = (std::ostringstream() << exported).str();
+        if (std::string_view(filter).starts_with("<feDropShadow"))
+            expect(exportedCode.find("<feDropShadow") != std::string::npos, "Imported drop shadow was expanded on export");
+        if (std::string_view(filter).starts_with("<feConvolveMatrix"))
+            expect(exportedCode.find("kernelMatrix=\"1 2 4\"") != std::string::npos && exportedCode.find("divisor=\"8\"") != std::string::npos, "Convolution lost the original kernel");
+        auto const error = getLargestDifference(render(code), render(exported), 100);
         expect(error <= maxError, ("Export changed a filter by " + std::to_string(error) + " levels: " + filter).c_str());
     }
 }
@@ -912,25 +926,187 @@ void testSVGOptions(DrawImage const& drawImage)
     std::filesystem::remove_all(folder);
 }
 
+void testNativeEffects(DrawImage const& drawImage, float const maxError)
+{
+    auto const icon = [](VZGraphics& g) {
+        g.setColour(red);
+        g.fillRect(VZRectangle<float>(10.0f, 10.0f, 20.0f, 20.0f));
+    };
+    auto const getSVG = [](std::function<void(VZGraphics&)> const& draw) { return (std::ostringstream() << VZGraphics::createSVG({ 64, 64 }, draw)).str(); };
+    auto const contains = [](std::string const& svg, char const* const part) { return svg.find(part) != std::string::npos; };
+
+    VZEffects effects;
+    auto const shifted = effects.offset(effects.source(), { 12.0f, 0.0f });
+    auto const result = effects.blend(effects.source(), shifted, VZEffects::BlendMode::screen);
+    auto const drawResult = [&](VZGraphics& g) { g.drawWithEffects(effects, result, icon); };
+    auto const svg = getSVG(drawResult);
+    expect(contains(svg, "<feBlend") && contains(svg, "mode=\"screen\""), "A native blend lost its mode");
+    for (bool const replay : { false, true }) {
+        auto const pixels = drawImage(64, 64, [&](VZGraphics& g) {
+            if (replay)
+                g.drawSVG(VZString(svg));
+            else
+                drawResult(g);
+            g.addTransform(VZTransform::translation(0.0f, 30.0f));
+            g.drawWithEffects(effects, shifted, icon);
+        });
+        expect(pixels(12, 20) == red && pixels(38, 20) == red, "A native filter lost a branch or clipped its output");
+        expect(pixels(12, 50).isTransparent() && pixels(38, 50) == red, "Reusing an earlier result changed its bounds");
+    }
+
+    auto const afterLayer = drawImage(64, 64, [&](VZGraphics& g) {
+        g.beginTransparencyLayer(0.5f);
+        g.addTransform(VZTransform::translation(64.0f, 0.0f));
+        g.endTransparencyLayer();
+        g.drawWithEffects(effects, shifted, icon);
+    });
+    expect(afterLayer(30, 20) == red, "An effect still uses the transform of an earlier layer");
+
+    auto const panorama = drawImage(6000, 4, [](VZGraphics& g) {
+        g.drawWithEffects(VZEffects::blur(1.0f), [](VZGraphics& target) {
+            target.setColour(red);
+            target.fillRect(VZRectangle<float>(-10.0f, -10.0f, 6020.0f, 24.0f));
+        });
+    });
+    expect(panorama(10, 2).getAlpha() > 250 && panorama(5990, 2).getAlpha() > 250, "An effect on something wide is cut off at the sides");
+
+    for (auto const output : { effects.source(), shifted }) {
+        auto const drawInherited = [&](VZGraphics& g) {
+            g.setColour(lime);
+            g.drawWithEffects(effects, output, [](VZGraphics& target) { target.fillRect(VZRectangle<float>(10.0f, 10.0f, 30.0f, 20.0f)); });
+        };
+        auto const code = getSVG(drawInherited);
+        expect(drawImage(64, 64, drawInherited)(30, 20) == lime && drawImage(64, 64, [&](VZGraphics& g) { g.drawSVG(VZString(code)); })(30, 20) == lime, "An effect doesn't use the current colour");
+    }
+
+    auto const original = drawImage(64, 64, [&](VZGraphics& g) { g.drawWithEffects(effects, effects.source(), icon); });
+    expect(getLargestDifference(original, drawImage(64, 64, icon), 64) == 0.0f, "A drawing without an effect changed");
+    VZEffects opaque;
+    opaque.colourMatrix(opaque.blur(opaque.source(), 2.0f), { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+    auto const empty = drawImage(64, 64, [&](VZGraphics& g) {
+        g.addTransform(VZTransform::translation(30.0f, 30.0f));
+        g.drawWithEffects(opaque, [](VZGraphics&) { });
+    });
+    expect(getLargestDifference(empty, drawImage(64, 64, [](VZGraphics&) { }), 64) == 0.0f, "An empty drawing isn't empty with an effect");
+
+    auto const blurred = drawFrame([&](VZGraphics& g) { g.drawWithEffects(VZEffects::blur(2.0f), icon); });
+    expect(getBackend(blurred).numEffects == 2, "Native blur didn't use two GPU passes");
+
+    auto const drawCircle = [](VZGraphics& g) {
+        g.setColour(lime);
+        g.fillEllipse({ 20.0f, 20.0f, 30.0f, 30.0f });
+    };
+    for (bool const useLuminance : { false, true }) {
+        auto const masked = drawImage(64, 64, [&](VZGraphics& g) { g.drawMasked(icon, drawCircle, { 0.0f, 0.0f, 28.0f, 64.0f }, useLuminance); });
+        expect(masked(12, 12).isTransparent() && masked(29, 29).isTransparent(), "A mask doesn't hide what is outside of it");
+        expect(std::abs(masked(27, 29).getAlpha() - (useLuminance ? 182 : 255)) < 2, "A mask uses the wrong channel");
+    }
+    auto const blended = drawImage(64, 64, [&](VZGraphics& g) { g.drawBlended(icon, drawCircle, VZEffects::BlendMode::difference); });
+    expect(blended(12, 12) == red && blended(28, 28) == VZColour(0xffffff00) && blended(45, 35) == lime, "A blended drawing has the wrong colours");
+
+    auto const scale = VZTransform::scale(0.7f, 1.3f);
+    for (int i = 0; i < 4; i++) {
+        VZRectangle<int> const pixels(10 + i, 10 + i, 20, 20);
+        VZEffects flood;
+        flood.flood(lime, pixels.toFloat().transformedBy(scale.inverted()));
+        auto const filled = drawImage(64, 64, [&](VZGraphics& g) {
+            g.addTransform(scale);
+            g.drawWithEffects(flood, icon);
+        });
+        auto const expected = drawImage(64, 64, [&](VZGraphics& g) {
+            g.setColour(lime);
+            g.fillRect(pixels);
+        });
+        expect(getLargestDifference(filled, expected, 64) == 0.0f, "An effect draws more pixels than its area has");
+    }
+
+    VZEffects impossible;
+    auto const infinity = std::numeric_limits<float>::infinity();
+    auto const noise = impossible.turbulence({ { infinity, 0.1f } }, { 0.0f, 0.0f, 64.0f, 64.0f });
+    auto const moved = impossible.offset(impossible.displace(noise, noise, infinity), { 1.0e30f, 0.0f });
+    expect(drawImage(64, 64, [&](VZGraphics& g) { g.drawWithEffects(impossible, moved, icon); })(20, 20).isTransparent(), "An effect that's far away is visible");
+    for (auto const output : { noise, impossible.displace(noise, noise, infinity) }) // these can draw anything
+        drawImage(64, 64, [&](VZGraphics& g) { g.drawWithEffects(impossible, output, icon); });
+
+    auto const roundTrip = [&](VZEffects const& graph) {
+        auto const draw = [&](VZGraphics& g) { g.drawWithEffects(graph, icon); };
+        auto const code = getSVG(draw);
+        auto const error = getLargestDifference(drawImage(64, 64, draw), drawImage(64, 64, [&](VZGraphics& g) { g.drawSVG(VZString(code)); }), 64);
+        expect(error <= maxError, ("Export changed a native effect by " + std::to_string(error) + " levels: " + code).c_str());
+        return code;
+    };
+    VZEffects shadow;
+    shadow.dropShadow(shadow.source(), { { 8.0f, 3.0f }, { 1.0f, 2.0f }, blue });
+    auto const shadowCode = roundTrip(shadow);
+    expect(contains(shadowCode, "<feDropShadow") && !contains(shadowCode, "<feColorMatrix"), "A shadow was expanded before SVG export");
+
+    VZEffects tiles;
+    tiles.tile(tiles.source(), { 0.0f, 0.0f, 64.0f, 64.0f });
+    roundTrip(tiles);
+
+    VZEffects colour;
+    colour.setColourSpace(VZEffects::ColourSpace::linearRGB);
+    auto const paint = colour.flood(VZColour(0xffffa500), { 0.0f, 0.0f, 64.0f, 64.0f });
+    auto const tinted = colour.composite(paint, colour.sourceAlpha(), { VZEffects::Operator::in });
+    auto const dilated = colour.morphology(tinted, { 2.0f, 1.0f }, true);
+    colour.convolve(dilated, { 3, 1, { 1.0f, 2.0f, 4.0f }, 8.0f });
+    roundTrip(colour);
+    expect(!VZEffects::Convolution { 3, 1, { 1.0f, 2.0f } }.isValid(), "A kernel with the wrong size is valid");
+
+    VZEffects::Convolution kernel;
+    kernel.width = kernel.height = 3;
+    kernel.kernel = { 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    VZEffects unchanged;
+    unchanged.convolve(unchanged.source(), kernel);
+    expect(getLargestDifference(drawImage(64, 64, [&](VZGraphics& g) { g.drawWithEffects(unchanged, icon); }), original, 64) == 0.0f, "The target of a kernel isn't in the middle");
+
+    VZEffects spread;
+    spread.convolve(spread.source(), { 9, 1, std::vector<float>(9, 1.0f), 9.0f, 0.0f, 6 });
+    roundTrip(spread);
+    auto const wide = drawImage(64, 64, [&](VZGraphics& g) { g.drawWithEffects(spread, icon); });
+    expect(wide(7, 20).isTransparent() && !wide(8, 20).isTransparent() && !wide(35, 20).isTransparent() && wide(36, 20).isTransparent(), "A kernel gets cut off next to the drawing");
+
+    VZEffects lighting;
+    auto const map = lighting.turbulence({ { 0.1f, 0.1f }, 2, 3 }, { 0.0f, 0.0f, 64.0f, 64.0f });
+    auto const displaced = lighting.displace(lighting.source(), map, 8.0f, VZEffects::Channel::green);
+    lighting.lighting(displaced, { .azimuth = 43.0f, .elevation = 60.0f });
+    roundTrip(lighting);
+
+    VZEffects adjustments;
+    VZEffects::ComponentTransfer channels;
+    channels[1] = { .type = VZEffects::Transfer::Type::linear, .slope = 0.5f };
+    for (auto const type : { VZEffects::Transfer::Type::table, VZEffects::Transfer::Type::discrete }) {
+        channels[0] = { .type = type };
+        for (int i = 0; i < 256; i++)
+            channels[0].table.push_back(1.0f - static_cast<float>(i) / 255.0f);
+        VZEffects inverted;
+        inverted.transfer(inverted.source(), channels);
+        auto const pixel = drawImage(64, 64, [&](VZGraphics& g) {
+            g.drawWithEffects(inverted, [](VZGraphics& target) { target.setColour(VZColour(0xff400000)); target.fillRect(VZRectangle<float>(40.0f, 40.0f)); });
+        })(20, 20);
+        expect(std::abs(pixel.getRed() - 191) < 4, "A long transfer table gets cut off");
+    }
+    auto const green = adjustments.colourMatrix(adjustments.source(), { 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 });
+    adjustments.transfer(green, channels);
+    roundTrip(adjustments);
+}
+
 void testEffects(DrawImage const& drawImage)
 {
     // A blur on the GPU is one pass for each direction, on a smaller image if it's large
     auto const getPasses = [](float const sigma, VZRectangle<int> const visible) {
         VZRectangle<float> const area(1000.0f, 1000.0f);
-        VZEffects const effects {
-            .nodes = {
-                { .type = VZEffects::SOURCE, .area = area },
-                { VZEffects::BLUR, { 0, -1 }, area, { { sigma, sigma, 0.0f, 0.0f } } }
-            },
-            .output = 1,
-            .area = area
-        };
+        VZEffectDrawing effects(VZEffects::blur(sigma));
+        effects.area = area;
+        effects.output = 1;
+        for (auto& node : effects.nodes)
+            node.area = area;
         return effects.getPlan({}, visible, 8192, 16000000).passes;
     };
     auto const large = getPasses(40.0f, { 100, 100, 50, 50 });
-    expect(std::ranges::count(large, VZEffects::BLUR, &VZEffects::Pass::type) == 2 && std::ranges::count(large, VZEffects::SHRINK, &VZEffects::Pass::type) > 0, "A large blur isn't drawn at a smaller size");
+    expect(std::ranges::count(large, VZEffectDrawing::BLUR, &VZEffectDrawing::Pass::type) == 2 && std::ranges::count(large, VZEffectDrawing::SHRINK, &VZEffectDrawing::Pass::type) > 0, "A large blur isn't drawn at a smaller size");
     expect(large.back().area == VZRectangle<int>(100, 100, 50, 50) && large.front().area.getWidth() < 400, "A blur draws a lot that isn't visible");
-    expect(std::ranges::count(getPasses(2.0f, { 0, 0, 100, 100 }), VZEffects::SHRINK, &VZEffects::Pass::type) == 0, "A small blur loses its details");
+    expect(std::ranges::count(getPasses(2.0f, { 0, 0, 100, 100 }), VZEffectDrawing::SHRINK, &VZEffectDrawing::Pass::type) == 0, "A small blur loses its details");
 
     for (auto const sigma : { 1.5f, 3.0f, 5.0f, 8.0f, 8.5f, 20.0f, 33.0f }) {
         auto const pixels = drawImage(500, 20, [&](VZGraphics& g) { g.drawSVG("<svg width=\"500\" height=\"20\"><rect x=\"200\" y=\"-300\" width=\"900\" height=\"600\" style=\"filter: blur(" + std::to_string(sigma) + "px)\"/></svg>"); });
@@ -950,7 +1126,7 @@ void testEffects(DrawImage const& drawImage)
     backend.beginFrame(400.0f, 400.0f, true);
     backend.beginLayer({ 100, 100 });
     backend.beginLayer({ 100, 100 });
-    backend.drawEffect({ .type = VZEffects::FLOOD, .values = { {} }, .area = { 100, 100 } }, {});
+    backend.drawEffect({ .type = VZEffectDrawing::FLOOD, .values = { {} }, .area = { 100, 100 } }, {});
     expect(backend.endLayer().has_value(), "A layer with an effect is empty");
     expect(!backend.endLayer(), "A layer isn't empty if only a layer inside of it has contents");
 }
@@ -983,6 +1159,7 @@ void runSVGTests(DrawImage const& drawImage, float const maxError)
     testSVGDocuments(drawImage);
     testSVGEffectReplay(drawImage, maxError);
     testSVGOptions(drawImage);
+    testNativeEffects(drawImage, maxError);
     testEffects(drawImage);
     testManyNoises(drawImage);
 }

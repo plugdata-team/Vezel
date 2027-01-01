@@ -463,7 +463,7 @@ public:
     };
 
     // Fills an area of the current layer. The inputs have to be layers that are finished already, from inside of this one
-    void drawEffect(VZEffects::Pass const& pass, std::array<EffectInput, 2> const& inputs)
+    void drawEffect(VZEffectDrawing::Pass const& pass, std::array<EffectInput, 2> const& inputs)
     {
         auto& effect = effects.emplace_back(Effect { .secondImage = inputs[1].image });
         for (size_t i = 0; i < 2; i++) {
@@ -735,7 +735,7 @@ protected:
 
     struct Effect {
         int secondImage = 0;
-        std::array<VZEffects::vec4, VZEffects::maxValues> values;
+        std::array<VZEffectDrawing::vec4, VZEffectDrawing::maxValues> values;
         ptrdiff_t numValues = 0;
     };
 

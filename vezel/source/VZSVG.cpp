@@ -21,8 +21,8 @@ class VZSVGPainter final {
     using Rect = VZRectangle<float>;
     using Transform = VZTransform;
     using View = std::string_view; // part of the document, or of something in `strings`
-    using vec4 = VZEffects::vec4;
-    using Parameters = std::vector<vec4>;
+    using vec4 = VZEffectMath::vec4;
+    using Effect = VZEffectDrawing::Node;
     using DrawFunction = VZGraphics::DrawFunction;
     using BoundsFunction = std::function<Rect()>;
     using Properties = std::vector<std::pair<View, View>>;
@@ -1170,7 +1170,6 @@ private:
     static float getNumber(View const text) { return getLength(text, 0.0f, 1.0f); }
     static int getInteger(View const text) { return static_cast<int>(getNumber(text)); }
     static float getOpacity(View const text) { return std::clamp(getNumber(text), 0.0f, 1.0f); }
-    static float toRadians(float const degrees) { return degrees * (pi / 180.0f); }
 
     static Point getPair(View text, float const fallback = 0.0f)
     {
@@ -1222,7 +1221,7 @@ private:
                     amounts[i] = getOpacity(word);
                     continue;
                 }
-                auto& c = colours[i] = getLinearColour(getColour(word, currentColour, depth + 1), isLinear || !isRGB);
+                auto& c = colours[i] = VZEffectDrawing::getColour(getColour(word, currentColour, depth + 1), isLinear || !isRGB);
                 if (!isRGB)
                     c = getOklab(c);
                 if (isPolar)
@@ -1853,25 +1852,28 @@ private:
             drawItems(g, items);
     }
 
-    static int getBlendMode(View const name)
+    // The first one if there's no such name
+    template<typename T>
+    static T getEnum(auto const& names, View const name)
     {
-        auto const mode = std::ranges::find(VZEffects::blendModes, name);
-        return mode == VZEffects::blendModes.end() ? 0 : static_cast<int>(mode - VZEffects::blendModes.begin());
+        auto const it = std::ranges::find(names, name);
+        return static_cast<T>(it == names.end() ? 0 : it - names.begin());
     }
+
+    static VZEffects::BlendMode getBlendMode(View const name) { return getEnum<VZEffects::BlendMode>(VZSVGNames::blendModes, name); }
 
     void drawItems(VZGraphics& g, std::span<Item const> const items)
     {
         // The last blended element goes over everything before it.
         auto end = items.size();
-        while (end > 0 && getBlendMode(items[end - 1].style.blendMode) == 0)
+        while (end > 0 && getBlendMode(items[end - 1].style.blendMode) == VZEffects::BlendMode::normal)
             end--;
 
         if (end > 0) {
             auto const& item = items[end - 1];
-            auto const blend = vec4(static_cast<float>(getBlendMode(item.style.blendMode)), 0.0f, 0.0f, 0.0f);
-            drawComposite(g, VZEffects::BLEND, {}, blend,
+            g.drawBlended(
                 [&](VZGraphics& target) { drawElement(target, item.element, item.style, nullptr, item.transform); },
-                [&](VZGraphics& target) { drawItems(target, items.first(end - 1)); });
+                [&](VZGraphics& target) { drawItems(target, items.first(end - 1)); }, getBlendMode(item.style.blendMode));
         }
         for (auto const& item : items.subspan(end))
             drawElement(g, item.element, item.style, nullptr, item.transform);
@@ -2301,34 +2303,6 @@ private:
     // The tile starts at the origin, and repeats with the size of the area
     static void fillWithPattern(VZGraphics& g, Rect const& area, Transform const& transform, float opacity, DrawFunction const& drawTile, DrawFunction const& draw);
 
-    // Recordings track the painted bounds, including strokes, text overhang and nested filters.
-    static VZEffects::Effect recordSource(VZGraphics& g, DrawFunction const& draw)
-    {
-        auto const transform = g.state().transform;
-        auto source = g.record(draw, transform);
-        auto const area = source->drawnBounds.expanded(1.0f / g.getPhysicalPixelScaleFactor()).transformedBy(transform.inverted());
-        return { .type = VZEffects::SOURCE, .area = area, .source = std::move(source) };
-    }
-
-    static void drawComposite(VZGraphics& g, VZEffects::Type type, Rect area, vec4 parameters,
-        DrawFunction const& draw, DrawFunction const& backdrop)
-    {
-        EffectList list(recordSource(g, draw));
-        list.nodes.push_back(recordSource(g, backdrop));
-        auto const a = list.nodes[0].area, b = list.nodes[1].area;
-        auto const isMask = type == VZEffects::MASK;
-        list.area = isMask ? area.getIntersection(a).getIntersection(b) : a.getUnion(b);
-        list.kind = isMask ? VZEffects::Kind::Mask : VZEffects::Kind::Blend;
-        list.add(type, { 0, 1 }, list.area, { parameters }, false);
-        g.drawEffects(std::move(list));
-    }
-
-    static void drawMasked(VZGraphics& g, DrawFunction const& draw, DrawFunction const& drawMask, Rect area, bool usesLuminance)
-    {
-        auto const weights = usesLuminance ? vec4(0.2126f, 0.7152f, 0.0722f, 0.0f) : vec4(0, 0, 0, 1);
-        drawComposite(g, VZEffects::MASK, area, weights, draw, drawMask);
-    }
-
     // The outline of everything that an element draws, in the coordinates of its parent
     VZPath getOutline(Element const& e, Style const& style)
     {
@@ -2363,7 +2337,7 @@ private:
         auto const maskStyle = getStyle(*mask);
         auto const area = getEffectArea(*mask, maskStyle, "maskUnits", bounds);
         if (area.isEmpty()) return;
-        drawMasked(g, clipped, [&](VZGraphics& target) {
+        g.drawMasked(clipped, [&](VZGraphics& target) {
             drawClippedAndMasked(target, [&](VZGraphics& content) {
                 if (mask->get("maskContentUnits") == "objectBoundingBox")
                     content.addTransform(getFractionTransform(bounds()));
@@ -2403,7 +2377,7 @@ private:
                 target.reduceClipRegion(shapes.front().path);
                 return draw(target);
             }
-            drawMasked(target, draw, [&](VZGraphics& mask) {
+            target.drawMasked(draw, [&](VZGraphics& mask) {
                 for (auto const& shape : shapes) {
                     drawClipped(mask, [&](VZGraphics& fill) {
                         fill.setColour(VZColours::white);
@@ -2423,66 +2397,11 @@ private:
         return usesBounds ? area.transformedBy(getFractionTransform(bounds())) : area;
     }
 
-    struct EffectList : VZEffects {
-        explicit EffectList(Effect source)
-        {
-            area = source.area;
-            nodes.reserve(3);
-            nodes.push_back(std::move(source));
-        }
-
-        struct Result {
-            int index = -1; // in the numbering of VZEffects
-            Rect area;
-            std::optional<bool> isLinear; // nothing if it's black, then it's the same in every colour space
-        };
-
-        Result add(VZEffects::Type const type, std::array<int, 2> const inputs, Rect const& region, Parameters values, std::optional<bool> const isLinear)
-        {
-            nodes.push_back({ type, inputs, region, std::move(values), 0, isLinear.value_or(false) });
-            output = static_cast<int>(nodes.size()) - 1;
-            return { output, region, isLinear };
-        }
-
-        Result convert(Result const& input, bool const isLinear)
-        {
-            if (input.index < 0 || input.isLinear.value_or(isLinear) == isLinear)
-                return input;
-
-            auto [it, isNew] = converted.try_emplace(input.index);
-            if (isNew)
-                it->second = add(isLinear ? VZEffects::TO_LINEAR : VZEffects::TO_SRGB, { input.index, -1 }, input.area, {}, isLinear);
-            return it->second;
-        }
-
-        Result addOver(Result const& top, Result const& bottom, Rect const& region, bool const isLinear)
-        {
-            return add(VZEffects::COMPOSITE, { top.index, bottom.index }, region, { composites[0].second, {} }, isLinear);
-        }
-
-        Result shadow(Result input, Rect region, vec4 colour, vec4 radius, vec4 offset, bool linear)
-        {
-            auto const tint = add(COLOUR_MATRIX, { input.index, -1 }, input.area.getIntersection(region),
-                { {}, {}, {}, vec4(0, 0, 0, colour.w), vec4(rgb(colour), 0.0f) }, linear);
-            auto const blur = add(BLUR, { tint.index, -1 }, region, { radius }, linear);
-            auto const shadow = add(COPY, { blur.index, -1 }, region, { offset }, linear);
-            return addOver(input, shadow, region, linear);
-        }
-
-        std::unordered_map<int, Result> converted;
-    };
-
-    static vec4 getLinearColour(VZColour const c, bool const isLinear)
-    {
-        auto const convert = [isLinear](float const value) { return isLinear ? VZEffectMath::EffectShader().toLinear(value) : value; };
-        return { convert(c.getFloatRed()), convert(c.getFloatGreen()), convert(c.getFloatBlue()), c.getFloatAlpha() };
-    }
-
     // Each url() has its own SourceGraphic and filter region. Consecutive CSS functions
     // use one recording and one graph, in sRGB.
     void drawFiltered(VZGraphics& g, DrawFunction const& draw, Style const& style, BoundsFunction const& bounds)
     {
-        EffectList list(recordSource(g, draw));
+        VZEffectDrawing list(g, draw);
         bool previousWasURL = false;
         bool plainCSS = true;
         auto rest = style.filter;
@@ -2496,10 +2415,12 @@ private:
             take(rest, 1);
             auto const* filter = name == "url" ? find(argument, "filter") : nullptr;
 
-            if (list.nodes.size() > 1 && (filter || previousWasURL)) {
+            if (previousWasURL || (filter && list.nodes.size() > 1)) {
                 auto const area = list.area;
                 auto source = g.record([&](VZGraphics& target) { target.drawEffects(std::move(list)); }, g.state().transform);
-                list = EffectList({ .type = VZEffects::SOURCE, .area = area, .source = std::move(source) });
+                list = VZEffectDrawing();
+                list.area = area;
+                list.nodes.front() = { Effect::Source { std::move(source) }, -1, -1, area };
             }
             previousWasURL = filter != nullptr;
             if (filter) {
@@ -2514,21 +2435,24 @@ private:
         // Keep a plain CSS chain compact, including the context for em and currentColor.
         if (plainCSS)
             list.css = { std::string(style.filter), std::string(style.colour), std::string(style.fontSize) };
-        if (list.nodes.size() > 1)
+        if (previousWasURL || list.nodes.size() > 1)
             g.drawEffects(std::move(list));
         else
-            g.addDraw(list.area, VZGraphics::DrawCall::DrawRecording, list.nodes.front().source);
+            g.addDraw(list.area, VZGraphics::DrawCall::DrawRecording, list.drawing(0));
     }
 
-    static void addFunction(EffectList& list, View const name, View const argument, Style const& style)
+    static void addFunction(VZEffectDrawing& list, View const name, View const argument, Style const& style)
     {
         auto const fontSize = style.getFontSize();
         auto const input = list.output;
-        auto& area = list.area;
+        auto const apply = [&](Effect::Operation op) {
+            Effect node { std::move(op), input };
+            node.area = list.area = VZEffectDrawing::getBounds(node, list.area);
+            list.add(std::move(node));
+        };
         if (name == "blur") {
             auto const sigma = std::max(0.0f, getLength(argument, fontSize, 0.0f));
-            area = area.expanded(sigma * 3.0f);
-            list.add(VZEffects::BLUR, { input, -1 }, area, { vec4(sigma, sigma, 0, 0) }, false);
+            apply(Effect::Blur { { sigma, sigma } });
             return;
         }
         if (name == "drop-shadow") {
@@ -2543,38 +2467,34 @@ private:
             }
             lengths.resize(3);
             auto const sigma = std::max(0.0f, lengths[2]);
-            auto const shadowArea = area.expanded(sigma * 3.0f).translated(lengths[0], lengths[1]);
-            auto const tint = getLinearColour(getColour(colour, style.colour), false);
-            auto const result = list.shadow({ input, area, false }, area.getUnion(shadowArea), tint,
-                vec4(sigma, sigma, 0, 0), vec4(lengths[0], lengths[1], 0, 0), false);
-            area = result.area;
+            apply(VZEffects::DropShadow { { lengths[0], lengths[1] }, { sigma, sigma }, getColour(colour, style.colour) });
             return;
         }
 
         auto const amount = argument.empty() ? 1.0f : std::max(0.0f, getNumber(argument));
         auto const limited = std::min(1.0f, amount);
-        Parameters matrix;
+        using Matrix = Effect::Matrix;
+        Matrix matrix { Matrix::Type::matrix, {} };
         if (name == "saturate" || name == "grayscale")
-            matrix = getColourMatrix("saturate", { name == "saturate" ? amount : 1.0f - limited });
+            matrix = { Matrix::Type::saturate, { name == "saturate" ? amount : 1.0f - limited } };
         else if (name == "hue-rotate")
-            matrix = getColourMatrix("hueRotate", { getNumber(argument) });
+            matrix = { Matrix::Type::hueRotate, { getNumber(argument) } };
         else if (name == "sepia") {
-            matrix = { { 0.393f, 0.769f, 0.189f, 0 }, { 0.349f, 0.686f, 0.168f, 0 }, { 0.272f, 0.534f, 0.131f, 0 }, { 0, 0, 0, 1 }, {} };
-            auto const identity = getColourMatrix({}, {});
-            for (size_t i = 0; i < 3; ++i)
-                matrix[i] = mix(identity[i], matrix[i], limited);
+            matrix.values = { 0.393f, 0.769f, 0.189f, 0, 0, 0.349f, 0.686f, 0.168f, 0, 0, 0.272f, 0.534f, 0.131f, 0, 0, 0, 0, 0, 1, 0 };
+            for (size_t i = 0; i < 15; ++i)
+                matrix.values[i] = (i % 6 == 0 ? 1.0f - limited : 0.0f) + matrix.values[i] * limited;
         } else if (isOneOf(name, { "brightness", "contrast", "invert", "opacity" })) {
             auto const scale = name == "invert" ? 1.0f - 2.0f * limited : name == "opacity" ? 1.0f : amount;
             auto const bias = name == "invert" ? limited : name == "contrast" ? (1.0f - amount) * 0.5f : 0.0f;
             auto const alpha = name == "opacity" ? limited : 1.0f;
-            matrix = { { scale, 0, 0, 0 }, { 0, scale, 0, 0 }, { 0, 0, scale, 0 }, { 0, 0, 0, alpha }, { bias, bias, bias, 0 } };
+            matrix.values = { scale, 0, 0, 0, bias, 0, scale, 0, 0, bias, 0, 0, scale, 0, bias, 0, 0, 0, alpha, 0 };
         } else {
             return;
         }
-        list.add(VZEffects::COLOUR_MATRIX, { input, -1 }, area, std::move(matrix), false);
+        apply(std::move(matrix));
     }
 
-    bool addFilter(VZGraphics& g, EffectList& list, Element const& filter, BoundsFunction const& getElementBounds)
+    bool addFilter(VZGraphics& g, VZEffectDrawing& list, Element const& filter, BoundsFunction const& getElementBounds)
     {
         auto const filterStyle = getStyle(filter);
         auto const area = getEffectArea(filter, filterStyle, "filterUnits", getElementBounds);
@@ -2583,10 +2503,9 @@ private:
         auto const scaleX = bounds.getWidth(), scaleY = bounds.getHeight();
 
         list.area = list.nodes.front().area = area;
-        using Result = EffectList::Result;
-        Result const source { 0, area, false };
-        Result last = source;
-        std::unordered_map<View, Result> names;
+        int last = 0, alpha = -1;
+        bool isEmpty = true;
+        std::unordered_map<View, int> names;
 
         for (auto const& e : filter.children) {
             auto const& tag = e.tag;
@@ -2594,22 +2513,20 @@ private:
 
             auto const style = getStyle(e, filterStyle);
             auto const isLinear = style.colourInterpolation != "sRGB";
-            auto const floodColour = [&] { return getLinearColour(getColour(style.floodColour, style.colour).withMultipliedAlpha(getOpacity(style.floodOpacity)), isLinear); };
+            auto const floodColour = [&] { return getColour(style.floodColour, style.colour).withMultipliedAlpha(getOpacity(style.floodOpacity)); };
 
-            // Look up the original before converting to the primitive's colour space.
-            auto const findInput = [&](View const name) -> Result {
-                if (name == "SourceGraphic") return source;
+            auto const getInput = [&](View const name) {
+                if (name == "SourceGraphic") return 0;
                 if (name == "SourceAlpha") {
-                    if (list.sourceAlpha < 0)
-                        list.sourceAlpha = list.add(VZEffects::COLOUR_MATRIX, { 0, -1 }, area, { {}, {}, {}, vec4(0, 0, 0, 1), {} }, std::nullopt).index;
-                    return { list.sourceAlpha, area, std::nullopt };
+                    if (alpha < 0)
+                        alpha = list.add({ Effect::Alpha {}, 0, -1, area });
+                    return alpha;
                 }
                 if (name == "BackgroundImage" || name == "BackgroundAlpha" || name == "FillPaint" || name == "StrokePaint")
-                    return { -1, area, std::nullopt };
+                    return -1;
                 auto const named = names.find(name);
                 return named == names.end() ? last : named->second;
             };
-            auto const getInput = [&](View const name) { return list.convert(findInput(name), isLinear); };
 
             auto const getPartArea = [&](Rect const& defaultArea) {
                 auto const fontSize = style.getFontSize();
@@ -2621,10 +2538,9 @@ private:
                     get("width", defaultArea.getWidth(), 0.0f, viewport.x, bounds.getWidth()), get("height", defaultArea.getHeight(), 0.0f, viewport.y, bounds.getHeight()));
             };
 
-            Result result;
+            int result;
             if (tag == "feFlood") {
-                auto const colour = floodColour();
-                result = list.add(VZEffects::FLOOD, { -1, -1 }, getPartArea(area), { vec4(rgb(colour) * colour.w, colour.w) }, isLinear);
+                result = list.add({ Effect::Flood { floodColour() }, -1, -1, getPartArea(area), isLinear });
             } else if (tag == "feImage") {
                 auto const reference = e.get("href");
                 if (reference.empty()) continue;
@@ -2640,208 +2556,145 @@ private:
                             drawElement(targetGraphics, *target, getStyle(*target));
                     }
                 }, g.state().transform);
-                result = list.add(VZEffects::SOURCE, { -1, -1 }, imageArea, {}, false);
-                auto& node = list.nodes.back();
-                node.source = std::move(image);
-                if (!reference.starts_with('#'))
-                    node.image = std::make_shared<VZEffects::ImageReference const>(std::string(reference), std::string(e.get("preserveAspectRatio")), std::string(style.imageRendering));
-            } else if (tag == "feTurbulence") {
-                auto const partArea = getPartArea(area);
-                auto frequency = getPair(e.get("baseFrequency"));
-                vec4 stitch(0.0f);
-                if (e.get("stitchTiles") == "stitch") {
-                    // Changes the frequency so that a whole number of them fits
-                    auto const adjust = [](float const value, float const size) {
-                        if (value <= 0.0f || size <= 0.0f) return value;
-                        auto const low = std::floor(size * value) / size, high = std::ceil(size * value) / size;
-                        return low > 0.0f && value / low < high / value ? low : high;
-                    };
-                    frequency = { adjust(frequency.x, partArea.getWidth()), adjust(frequency.y, partArea.getHeight()) };
-                    auto const width = std::round(partArea.getWidth() * frequency.x), height = std::round(partArea.getHeight() * frequency.y);
-                    stitch = vec4(width, height, std::trunc(partArea.getX() * frequency.x) + width, std::trunc(partArea.getY() * frequency.y) + height);
+                Effect::Source source { std::move(image) };
+                if (!reference.starts_with('#')) {
+                    source.href = reference;
+                    source.aspectRatio = e.get("preserveAspectRatio");
+                    source.rendering = style.imageRendering;
                 }
-                auto const numOctaves = std::clamp(getInteger(e.get("numOctaves", "1")), 0, 9);
-                result = list.add(VZEffects::TURBULENCE, { -1, -1 }, partArea, { vec4(frequency.x, frequency.y, static_cast<float>(numOctaves), e.get("type") == "fractalNoise" ? 1.0f : 0.0f), stitch }, isLinear);
-                list.nodes.back().seed = static_cast<int>(std::trunc(e.number("seed")));
+                result = list.add({ std::move(source), -1, -1, imageArea });
+            } else if (tag == "feTurbulence") {
+                VZEffects::Turbulence const noise { getPair(e.get("baseFrequency")), std::clamp(getInteger(e.get("numOctaves", "1")), 0, 9), getInteger(e.get("seed")), e.get("type") == "fractalNoise", e.get("stitchTiles") == "stitch" };
+                result = list.add({ noise, -1, -1, getPartArea(area), isLinear });
             } else if (tag == "feMerge") {
-                std::optional<Result> merged;
+                std::optional<int> merged;
                 for (auto const& node : e.children) {
                     if (node.tag != "feMergeNode") continue;
                     auto const input = getInput(node.get("in"));
-                    merged = merged ? list.addOver(input, *merged, getPartArea(input.area.getUnion(merged->area)), isLinear) : input;
+                    merged = merged ? list.add({ VZEffects::Composite {}, input, *merged, getPartArea(list.areaOf(input).getUnion(list.areaOf(*merged))), isLinear }) : input;
                 }
                 if (!merged) continue;
                 result = *merged;
             } else {
-                // Offsets, tiling and the displaced image retain their input colour space.
-                auto const isDisplacement = tag == "feDisplacementMap";
-                auto const keepSpace = isDisplacement || tag == "feOffset" || tag == "feTile";
-                auto const name = e.get("in");
-                auto const input = keepSpace ? findInput(name) : getInput(name);
-                auto const hasSecond = isDisplacement || tag == "feBlend" || tag == "feComposite";
-                auto const second = hasSecond ? getInput(e.get("in2")) : Result {};
-                auto const partArea = getPartArea(tag == "feTile" ? area : hasSecond ? input.area.getUnion(second.area) : input.area);
+                auto const input = getInput(e.get("in"));
+                auto const hasSecond = tag == "feDisplacementMap" || tag == "feBlend" || tag == "feComposite";
+                auto const second = hasSecond ? getInput(e.get("in2")) : -1;
+                auto const partArea = getPartArea(tag == "feTile" ? area : hasSecond ? list.areaOf(input).getUnion(list.areaOf(second)) : list.areaOf(input));
                 result = input;
-                auto const apply = [&](VZEffects::Type const type, Parameters values, std::optional<bool> const space) {
-                    result = list.add(type, { result.index, second.index }, partArea, std::move(values), space);
-                };
-                auto const offset = [&](float const fallback) { return vec4(e.number("dx", fallback) * scaleX, e.number("dy", fallback) * scaleY, 0.0f, 0.0f); };
-                auto const radius = [&](Point const r, float const mode = 0.0f) { return vec4(std::max(0.0f, r.x * scaleX), std::max(0.0f, r.y * scaleY), mode, 0.0f); };
+                auto const apply = [&](Effect::Operation op) { result = list.add({ std::move(op), input, second, partArea, isLinear }); };
+                auto const offset = [&](float const fallback) { return Point(e.number("dx", fallback) * scaleX, e.number("dy", fallback) * scaleY); };
+                auto const radius = [&](Point const r) { return Point(std::max(0.0f, r.x * scaleX), std::max(0.0f, r.y * scaleY)); };
 
-                if (isDisplacement) {
-                    auto const getChannel = [&](View const name) {
-                        auto const c = e.get(name, "A");
-                        return vec4(c == "R", c == "G", c == "B", c == "A");
+                if (tag == "feDisplacementMap") {
+                    auto const channel = [&](View const name) {
+                        using enum VZEffects::Channel;
+                        auto const c = e.get(name);
+                        return c == "R" ? red : c == "G" ? green : c == "B" ? blue : VZEffects::Channel::alpha;
                     };
                     auto const scale = e.number("scale") * (usesBounds ? std::hypot(scaleX, scaleY) / std::numbers::sqrt2_v<float> : 1.0f);
-                    // Only the displacement map uses the primitive's colour space. The image retains its own.
-                    apply(VZEffects::DISPLACEMENT, { vec4(scale, 0, 0, 0), getChannel("xChannelSelector"), getChannel("yChannelSelector") }, isLinear);
-                    result.isLinear = input.isLinear;
+                    apply(Effect::Displacement { scale, channel("xChannelSelector"), channel("yChannelSelector") });
                 } else if (tag == "feBlend") {
-                    apply(VZEffects::BLEND, { vec4(static_cast<float>(getBlendMode(e.get("mode"))), 0.0f, 0.0f, 0.0f) }, isLinear);
+                    apply(getBlendMode(e.get("mode")));
                 } else if (tag == "feComposite") {
-                    apply(VZEffects::COMPOSITE, getComposite(e), isLinear);
+                    apply(VZEffects::Composite { getEnum<VZEffects::Operator>(VZSVGNames::operators, e.get("operator")), e.number("k1"), e.number("k2"), e.number("k3"), e.number("k4") });
                 } else if (tag == "feGaussianBlur") {
-                    apply(VZEffects::BLUR, { radius(getPair(e.get("stdDeviation"))) }, input.isLinear);
+                    apply(Effect::Blur { radius(getPair(e.get("stdDeviation"))) });
                 } else if (tag == "feOffset") {
-                    apply(VZEffects::COPY, { offset(0.0f) }, input.isLinear);
+                    apply(Effect::Offset { offset(0.0f) });
                 } else if (tag == "feDropShadow") {
-                    result = list.shadow(input, partArea, floodColour(), radius(getPair(e.get("stdDeviation"), 2.0f)), offset(2.0f), isLinear);
+                    apply(VZEffects::DropShadow { offset(2.0f), radius(getPair(e.get("stdDeviation"), 2.0f)), floodColour() });
                 } else if (tag == "feColorMatrix") {
-                    apply(VZEffects::COLOUR_MATRIX, getColourMatrix(e.get("type"), getNumbers(e.get("values"))), isLinear);
+                    apply(Effect::Matrix { getEnum<Effect::Matrix::Type>(VZSVGNames::matrixTypes, e.get("type")), getNumbers(e.get("values")) });
                 } else if (tag == "feComponentTransfer") {
-                    apply(VZEffects::TRANSFER, getTransfer(e), isLinear);
+                    apply(getTransfer(e));
                 } else if (tag == "feMorphology") {
-                    apply(VZEffects::MORPHOLOGY, { radius(getPair(e.get("radius")), e.get("operator") == "dilate" ? 1.0f : -1.0f) }, input.isLinear);
+                    apply(Effect::Morphology { radius(getPair(e.get("radius"))), e.get("operator") == "dilate" });
                 } else if (tag == "feTile") {
-                    if (input.index > 0)
-                        apply(VZEffects::TILE, {}, input.isLinear);
+                    apply(Effect::Tile {});
                 } else if (tag == "feConvolveMatrix") {
-                    if (auto kernel = getConvolution(e); !kernel.empty())
-                        apply(VZEffects::CONVOLUTION, std::move(kernel), isLinear);
+                    if (auto kernel = getConvolution(e); kernel.isValid())
+                        apply(std::move(kernel));
                 } else if (tag == "feDiffuseLighting" || tag == "feSpecularLighting") {
-                    if (auto light = getLighting(e, style, isLinear, bounds); !light.empty())
-                        apply(VZEffects::LIGHTING, std::move(light), isLinear);
+                    if (auto const light = getLighting(e, style, bounds))
+                        apply(*light);
                 } else {
                     continue;
                 }
             }
 
             last = result;
+            isEmpty = false;
             if (auto const* name = e.find("result"))
                 names[*name] = result;
         }
 
-        list.output = list.convert(last, false).index;
-        return list.output >= 0 && list.nodes.size() > 1;
+        list.output = last;
+        return last >= 0 && !isEmpty;
     }
 
-    static Parameters getComposite(Element const& e)
+    static Effect::Functions getTransfer(Element const& e)
     {
-        auto const op = e.get("operator");
-        if (op == "arithmetic")
-            return { { e.number("k2"), 0, e.number("k3"), 0 }, { e.number("k1"), e.number("k4"), 0, 0 } };
-
-        for (auto const& [name, factors] : VZEffects::composites)
-            if (op == name) return { factors, {} };
-        return { VZEffects::composites[0].second, {} };
-    }
-
-    static Parameters getColourMatrix(View const type, std::vector<float> const& numbers)
-    {
-        auto const first = numbers.empty() ? 0.0f : numbers.front();
-        vec4 const alpha(0.0f, 0.0f, 0.0f, 1.0f);
-        if (type == "luminanceToAlpha")
-            return { {}, {}, {}, vec4(0.2126f, 0.7152f, 0.0722f, 0.0f), {} };
-        if (type == "saturate" || type == "hueRotate") {
-            // The colour without its saturation, and what that and a rotation add to it
-            auto const angle = toRadians(first);
-            auto const c = type == "saturate" ? numbers.empty() ? 1.0f : first : std::cos(angle), s = type == "saturate" ? 0.0f : std::sin(angle);
-            return { vec4(0.213f + c * 0.787f - s * 0.213f, 0.715f - c * 0.715f - s * 0.715f, 0.072f - c * 0.072f + s * 0.928f, 0.0f),
-                vec4(0.213f - c * 0.213f + s * 0.143f, 0.715f + c * 0.285f + s * 0.140f, 0.072f - c * 0.072f - s * 0.283f, 0.0f),
-                vec4(0.213f - c * 0.213f - s * 0.787f, 0.715f - c * 0.715f + s * 0.715f, 0.072f + c * 0.928f + s * 0.072f, 0.0f), alpha, {} };
-        }
-        if (numbers.size() != 20)
-            return { vec4(1.0f, 0.0f, 0.0f, 0.0f), vec4(0.0f, 1.0f, 0.0f, 0.0f), vec4(0.0f, 0.0f, 1.0f, 0.0f), alpha, {} };
-
-        auto const getRow = [&](size_t const row) { return vec4(numbers[row * 5], numbers[row * 5 + 1], numbers[row * 5 + 2], numbers[row * 5 + 3]); };
-        return { getRow(0), getRow(1), getRow(2), getRow(3), vec4(numbers[4], numbers[9], numbers[14], numbers[19]) };
-    }
-
-    // Each channel has one descriptor and space for 48 table entries in the shader.
-    static Parameters getTransfer(Element const& e)
-    {
-        constexpr std::array tags { "feFuncR", "feFuncG", "feFuncB", "feFuncA" };
-        constexpr size_t tableSize = 48;
-        Parameters values(4 + tags.size() * tableSize / 4);
-        auto const children = std::views::reverse(e.children);
-        for (size_t i = 0; i < tags.size(); ++i) {
-            auto const it = std::ranges::find(children, tags[i], &Element::tag);
-            if (it == children.end()) continue;
-
-            auto const type = it->get("type");
-            if (type == "table" || type == "discrete") {
-                auto table = getNumbers(it->get("tableValues"));
-                if (table.empty()) continue;
-                values[i] = { type == "table" ? 1.0f : 2.0f, static_cast<float>(std::min(tableSize, table.size())), 0.0f, 0.0f };
-                table.resize(tableSize);
-                for (size_t j = 0; j < tableSize; j += 4)
-                    values[4 + (i * tableSize + j) / 4] = { table[j], table[j + 1], table[j + 2], table[j + 3] };
-            } else if (type == "linear") {
-                values[i] = { 3.0f, it->number("slope", 1.0f), it->number("intercept"), 0.0f };
-            } else if (type == "gamma") {
-                values[i] = { 4.0f, it->number("amplitude", 1.0f), it->number("exponent", 1.0f), it->number("offset") };
+        constexpr std::array<View, 4> tags { "feFuncR", "feFuncG", "feFuncB", "feFuncA" };
+        auto functions = std::make_shared<VZEffects::ComponentTransfer>();
+        for (auto const& child : e.children) {
+            auto const it = std::ranges::find(tags, child.tag);
+            if (it == tags.end())
+                continue;
+            using Type = VZEffects::Transfer::Type;
+            auto& f = (*functions)[static_cast<size_t>(it - tags.begin())];
+            f.type = getEnum<Type>(VZSVGNames::transferTypes, child.get("type"));
+            if (f.type == Type::table || f.type == Type::discrete) {
+                f.table = getNumbers(child.get("tableValues"));
+            } else if (f.type == Type::linear) {
+                f.slope = child.number("slope", 1.0f);
+                f.intercept = child.number("intercept");
+            } else if (f.type == Type::gamma) {
+                f.amplitude = child.number("amplitude", 1.0f);
+                f.exponent = child.number("exponent", 1.0f);
+                f.offset = child.number("offset");
             }
         }
-        return values;
+        return functions;
     }
 
-    static Parameters getConvolution(Element const& e)
+    static VZEffects::Convolution getConvolution(Element const& e)
     {
         auto const order = getPair(e.get("order", "3"));
-        auto const width = static_cast<int>(order.x), height = static_cast<int>(order.y);
-        auto kernel = getNumbers(e.get("kernelMatrix"));
-        if (width < 1 || height < 1 || width > 224 || height > 224 || width * height > 224 || kernel.size() != static_cast<size_t>(width * height))
-            return {};
-
-        auto divisor = e.number("divisor");
-        if (divisor == 0.0f)
-            divisor = std::accumulate(kernel.begin(), kernel.end(), 0.0f);
-        if (divisor == 0.0f)
-            divisor = 1.0f;
-
-        auto const edgeMode = e.get("edgeMode");
-        Parameters values { vec4(static_cast<float>(width), static_cast<float>(height), std::trunc(e.number("targetX", static_cast<float>(width / 2))), std::trunc(e.number("targetY", static_cast<float>(height / 2)))),
-            vec4(e.number("bias"), 0.0f, 0.0f, 0.0f), vec4(edgeMode == "none" ? 0.0f : edgeMode == "wrap" ? 2.0f : 1.0f, e.get("preserveAlpha") == "true" ? 1.0f : 0.0f, 0.0f, 0.0f), {} };
-
-        // Convolution reads the kernel in reverse order.
-        std::ranges::reverse(kernel);
-        kernel.resize((kernel.size() + 3) / 4 * 4);
-        for (size_t i = 0; i < kernel.size(); i += 4)
-            values.push_back(vec4(kernel[i], kernel[i + 1], kernel[i + 2], kernel[i + 3]) / divisor);
-        return values;
+        VZEffects::Convolution result { static_cast<int>(order.x), static_cast<int>(order.y), getNumbers(e.get("kernelMatrix")), e.number("divisor"), e.number("bias") };
+        result.targetX = static_cast<int>(e.number("targetX", static_cast<float>(result.width / 2)));
+        result.targetY = static_cast<int>(e.number("targetY", static_cast<float>(result.height / 2)));
+        auto const mode = e.get("edgeMode");
+        using enum VZEffects::EdgeMode;
+        result.edges = mode == "none" ? none : mode == "wrap" ? wrap : duplicate;
+        result.preserveAlpha = e.get("preserveAlpha") == "true";
+        return result;
     }
 
-    static Parameters getLighting(Element const& e, Style const& style, bool const isLinear, Rect const& units)
+    static std::optional<VZEffects::Lighting> getLighting(Element const& e, Style const& style, Rect const& units)
     {
-        auto const isSpecular = e.tag == "feSpecularLighting";
-        Parameters values { vec4(e.number("surfaceScale", 1.0f), e.number(isSpecular ? "specularConstant" : "diffuseConstant", 1.0f), e.number("specularExponent", 1.0f), isSpecular ? 1.0f : 0.0f), {}, {},
-            vec4(rgb(getLinearColour(getColour(style.lightingColour, style.colour), isLinear)), 1.0f) };
-
+        VZEffects::Lighting result;
+        result.specular = e.tag == "feSpecularLighting";
+        result.surfaceScale = e.number("surfaceScale", 1.0f);
+        result.constant = e.number(result.specular ? "specularConstant" : "diffuseConstant", 1.0f);
+        result.specularExponent = e.number("specularExponent", 1.0f);
+        result.colour = getColour(style.lightingColour, style.colour);
         for (auto const& light : e.children) {
-            auto const getPosition = [&](View const x, View const y, View const z, float const kind) {
-                return vec4(units.getX() * (units.getWidth() == 1.0f ? 0.0f : 1.0f) + light.number(x) * units.getWidth(), units.getY() * (units.getHeight() == 1.0f ? 0.0f : 1.0f) + light.number(y) * units.getHeight(), light.number(z), kind);
-            };
+            using enum VZEffects::Lighting::Light;
             if (light.tag == "feDistantLight") {
-                auto const azimuth = toRadians(light.number("azimuth")), elevation = toRadians(light.number("elevation"));
-                values[1] = vec4(std::cos(azimuth) * std::cos(elevation), std::sin(azimuth) * std::cos(elevation), std::sin(elevation), 0.0f);
-                return values;
+                result.azimuth = light.number("azimuth");
+                result.elevation = light.number("elevation");
+                return result;
             }
             if (light.tag == "fePointLight" || light.tag == "feSpotLight") {
-                values[1] = getPosition("x", "y", "z", light.tag == "fePointLight" ? 1.0f : 2.0f);
-                values[2] = getPosition("pointsAtX", "pointsAtY", "pointsAtZ", light.has("limitingConeAngle") ? std::cos(toRadians(std::abs(light.number("limitingConeAngle")))) : 0.0f);
-                values[3].w = light.number("specularExponent", 1.0f);
-                return values;
+                auto const getPosition = [&](View const x, View const y, View const z) {
+                    return std::array { units.getX() + light.number(x) * units.getWidth(), units.getY() + light.number(y) * units.getHeight(), light.number(z) };
+                };
+                result.light = light.tag == "fePointLight" ? point : spot;
+                result.position = getPosition("x", "y", "z");
+                result.pointsAt = getPosition("pointsAtX", "pointsAtY", "pointsAtZ");
+                result.coneAngle = std::abs(light.number("limitingConeAngle", 90.0f));
+                result.focus = light.number("specularExponent", 1.0f);
+                return result;
             }
         }
         return {};

@@ -9,9 +9,16 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <numbers>
+#include <numeric>
+#include <optional>
 #include <ranges>
 #include <span>
+#include <string>
+#include <variant>
 #include <vector>
+
+static float toRadians(float const degrees) { return degrees * (std::numbers::pi_v<float> / 180.0f); }
 
 // Just enough of GLSL to run the shader of the effects on the CPU
 namespace VZEffectMath {
@@ -39,7 +46,6 @@ struct vec4 {
     vec4(float const v1, float const v2, float const v3, float const v4) : x(v1), y(v2), z(v3), w(v4) { }
     vec4(vec3 const& v, float const v4) : x(v.x), y(v.y), z(v.z), w(v4) { }
     static vec4 map(auto const& f, auto const&... v) { return { f(v.x...), f(v.y...), f(v.z...), f(v.w...) }; }
-    bool operator==(vec4 const&) const = default;
     float operator[](int const i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; }
 
     float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
@@ -110,8 +116,9 @@ struct ShaderInputs {
             return {};
 
         auto const width = buffer->area.getWidth(), height = buffer->area.getHeight();
-        auto const x = std::clamp(pos.x - 0.5f - static_cast<float>(buffer->area.getX()), 0.0f, static_cast<float>(width - 1));
-        auto const y = std::clamp(pos.y - 0.5f - static_cast<float>(buffer->area.getY()), 0.0f, static_cast<float>(height - 1));
+        auto const limit = [](float const value, int const size) { return std::max(0.0f, std::min(static_cast<float>(size - 1), value)); }; // also if it isn't a number
+        auto const x = limit(pos.x - 0.5f - static_cast<float>(buffer->area.getX()), width);
+        auto const y = limit(pos.y - 0.5f - static_cast<float>(buffer->area.getY()), height);
         auto const column = static_cast<int>(x), row = static_cast<int>(y);
         auto const* pixel = buffer->pixels.data() + static_cast<ptrdiff_t>(row) * width + column;
         auto const right = x - static_cast<float>(column), down = y - static_cast<float>(row);
@@ -121,7 +128,7 @@ struct ShaderInputs {
 
     vec4 getNoiseValue(float const x, float const y) const
     {
-        VZColour const c(noise[static_cast<size_t>(y) * 256 + static_cast<size_t>(x)]);
+        VZColour const c(noise[static_cast<size_t>(y) * 256 + static_cast<size_t>(std::max(0.0f, x))]);
         return { c.getFloatRed(), c.getFloatGreen(), c.getFloatBlue(), c.getFloatAlpha() };
     }
 
@@ -131,8 +138,57 @@ struct ShaderInputs {
 };
 }
 
-// In drawing order. Each node is a recording or an operation on earlier nodes.
-struct VZEffects {
+// A snapshot of a graph with its sources and regions resolved for this drawing.
+struct VZEffectDrawing : VZEffects {
+    using VZEffects::Node;
+    using VZEffects::nodes;
+
+    int output = 0;
+    VZRectangle<float> area;
+    enum class Kind { Filter, Mask, Blend } kind = Kind::Filter;
+    // Preserve compact CSS spelling for imported chains. Execution uses only the typed operations.
+    struct CSS {
+        std::string filter, colour, fontSize;
+    } css;
+
+    explicit VZEffectDrawing(VZEffects effects = {})
+        : VZEffects(std::move(effects))
+    {
+    }
+
+    VZEffectDrawing(VZGraphics& g, VZGraphics::DrawFunction const& draw, VZEffects effects = {});
+    static Node recordSource(VZGraphics& g, VZGraphics::DrawFunction const& draw);
+
+    int add(Node node)
+    {
+        nodes.push_back(std::move(node));
+        output = static_cast<int>(nodes.size()) - 1;
+        return output;
+    }
+
+    // Default output bounds for native drawings and CSS functions. SVG primitives can supply their own.
+    static VZRectangle<float> getBounds(Node const& node, VZRectangle<float> const inputArea)
+    {
+        if (inputArea.isEmpty())
+            return inputArea;
+        if (auto* b = std::get_if<Node::Blur>(&node.op))
+            return inputArea.expanded(3 * b->sigma.x, 3 * b->sigma.y);
+        if (auto* move = std::get_if<Node::Offset>(&node.op))
+            return inputArea + move->distance;
+        if (auto* shadow = std::get_if<DropShadow>(&node.op))
+            return inputArea.getUnion(inputArea.expanded(3 * shadow->sigma.x, 3 * shadow->sigma.y) + shadow->offset);
+        if (auto* m = std::get_if<Node::Morphology>(&node.op); m && m->dilate)
+            return inputArea.expanded(m->radius.x, m->radius.y);
+        if (auto* d = std::get_if<Node::Displacement>(&node.op))
+            return inputArea.expanded(std::abs(d->scale) * 0.5f);
+        if (auto* c = std::get_if<Convolution>(&node.op); c && c->edges == EdgeMode::none && !c->preserveAlpha)
+            return { inputArea.getX() + c->targetX - c->width + 1, inputArea.getY() + c->targetY - c->height + 1, inputArea.getWidth() + c->width - 1, inputArea.getHeight() + c->height - 1 };
+        return inputArea;
+    }
+
+    VZRectangle<float> areaOf(int index) const { return index < 0 ? area : nodes[index].area; }
+    auto const& drawing(int index) const { return std::get<Node::Source>(nodes[index].op).drawing; }
+
     // The CPU and both shader languages switch on the same IDs.
 #define VEZEL_EFFECT_TYPES(X) \
     X(COPY, 0) \
@@ -164,40 +220,126 @@ struct VZEffects {
     static constexpr int maxValues = 64;
     using vec4 = VZEffectMath::vec4;
 
-    struct ImageReference {
-        std::string href, aspectRatio, rendering;
-    };
+    static vec4 getColour(VZColour colour, bool linear);
 
-    // Lengths use the coordinate system of the element.
-    struct Effect {
-        Type type;
-        std::array<int, 2> inputs { -1, -1 }; // -1 is transparent
-        VZRectangle<float> area; // the result is transparent outside of this
-        std::vector<vec4> values {}; // the shader has them from values[4]
-        int seed = 0; // for TURBULENCE
-        bool linear = false;
-        std::shared_ptr<VZGraphics const> source;
-        std::shared_ptr<ImageReference const> image;
-    };
+    static std::vector<vec4> getMatrix(Node::Matrix const& m)
+    {
+        using enum Node::Matrix::Type;
+        auto const& [type, numbers] = m;
+        auto const first = numbers.empty() ? 0.0f : numbers.front();
+        vec4 const alpha(0.0f, 0.0f, 0.0f, 1.0f);
+        if (type == luminanceToAlpha)
+            return { {}, {}, {}, vec4(0.2126f, 0.7152f, 0.0722f, 0.0f), {} };
+        if (type == saturate || type == hueRotate) {
+            // The colour without its saturation, and what that and a rotation add to it
+            auto const angle = toRadians(first);
+            auto const c = type == saturate ? (numbers.empty() ? 1.0f : first) : std::cos(angle);
+            auto const s = type == saturate ? 0.0f : std::sin(angle);
+            return { vec4(0.213f + c * 0.787f - s * 0.213f, 0.715f - c * 0.715f - s * 0.715f, 0.072f - c * 0.072f + s * 0.928f, 0.0f),
+                vec4(0.213f - c * 0.213f + s * 0.143f, 0.715f + c * 0.285f + s * 0.140f, 0.072f - c * 0.072f - s * 0.283f, 0.0f),
+                vec4(0.213f - c * 0.213f - s * 0.787f, 0.715f - c * 0.715f + s * 0.715f, 0.072f + c * 0.928f + s * 0.072f, 0.0f), alpha, {} };
+        }
+        if (numbers.size() != 20)
+            return { vec4(1.0f, 0.0f, 0.0f, 0.0f), vec4(0.0f, 1.0f, 0.0f, 0.0f), vec4(0.0f, 0.0f, 1.0f, 0.0f), alpha, {} };
 
-    std::vector<Effect> nodes;
-    int output = 0; // the final primitive can select an earlier named result
-    VZRectangle<float> area; // cuts off the sources as well
+        auto const getRow = [&](size_t const row) { return vec4(numbers[row * 5], numbers[row * 5 + 1], numbers[row * 5 + 2], numbers[row * 5 + 3]); };
+        return { getRow(0), getRow(1), getRow(2), getRow(3), vec4(numbers[4], numbers[9], numbers[14], numbers[19]) };
+    }
 
-    enum class Kind { Filter, Mask, Blend } kind = Kind::Filter;
-    int sourceAlpha = -1;
-    struct CSS {
-        std::string filter, colour, fontSize;
-    } css;
+    static std::vector<vec4> getTransfer(ComponentTransfer const& functions)
+    {
+        constexpr size_t limit = 48;
+        std::vector<vec4> values(4 + limit);
+        for (size_t i = 0; i < functions.size(); ++i) {
+            auto const& f = functions[i];
+            using enum Transfer::Type;
+            if ((f.type == table || f.type == discrete) && !f.table.empty()) {
+                auto const size = f.table.size(), count = std::min(limit, size);
+                values[i] = { f.type == table ? 1.0f : 2.0f, static_cast<float>(count), 0, 0 };
+                auto const entry = [&](size_t j) {
+                    if (j >= count)
+                        return 0.0f;
+                    if (f.type == discrete || size == count)
+                        return f.table[(j * 2 + 1) * size / (count * 2)];
+                    // Too many for the shader, so this samples them
+                    auto const position = static_cast<float>(j * (size - 1)) / static_cast<float>(count - 1);
+                    auto const first = std::min(static_cast<size_t>(position), size - 2);
+                    return std::lerp(f.table[first], f.table[first + 1], position - static_cast<float>(first));
+                };
+                for (size_t j = 0; j < count; j += 4)
+                    values[4 + (i * limit + j) / 4] = { entry(j), entry(j + 1), entry(j + 2), entry(j + 3) };
+            } else if (f.type == Transfer::Type::linear) {
+                values[i] = { 3, f.slope, f.intercept, 0 };
+            } else if (f.type == gamma) {
+                values[i] = { 4, f.amplitude, f.exponent, f.offset };
+            }
+        }
+        return values;
+    }
 
-    static constexpr std::array<std::string_view, 16> blendModes { "normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn",
-        "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity" };
+    static std::vector<vec4> getKernel(Convolution const& c)
+    {
+        auto divisor = c.divisor;
+        if (divisor == 0.0f)
+            divisor = std::accumulate(c.kernel.begin(), c.kernel.end(), 0.0f);
+        if (divisor == 0.0f)
+            divisor = 1.0f;
 
-    // The two weights for each input depend on the alpha of the other input.
-    static inline std::pair<char const*, vec4> const composites[] {
-        { "over", { 1, 0, 1, -1 } }, { "in", { 0, 1, 0, 0 } }, { "out", { 1, -1, 0, 0 } }, { "atop", { 0, 1, 1, -1 } },
-        { "xor", { 1, -1, 1, -1 } }, { "lighter", { 1, 0, 1, 0 } }
-    };
+        std::vector<vec4> values(4 + (c.kernel.size() + 3) / 4);
+        values[0] = vec4(c.width, c.height, c.targetX, c.targetY);
+        values[1].x = c.bias;
+        values[2] = vec4(static_cast<float>(c.edges), c.preserveAlpha, 0, 0);
+        auto const entry = [&](size_t i) { return i < c.kernel.size() ? c.kernel[c.kernel.size() - i - 1] / divisor : 0.0f; };
+        for (size_t i = 0; i < c.kernel.size(); i += 4)
+            values[4 + i / 4] = { entry(i), entry(i + 1), entry(i + 2), entry(i + 3) };
+        return values;
+    }
+
+    static std::vector<vec4> getLight(Lighting const& light, bool linear)
+    {
+        vec4 direction;
+        if (light.light == Lighting::Light::distant) {
+            auto const a = toRadians(light.azimuth), e = toRadians(light.elevation);
+            direction = { std::cos(a) * std::cos(e), std::sin(a) * std::cos(e), std::sin(e), 0 };
+        } else {
+            auto const& p = light.position;
+            direction = { p[0], p[1], p[2], static_cast<float>(light.light) };
+        }
+        auto const& p = light.pointsAt;
+        auto const cosine = light.coneAngle == 90 ? 0.0f : std::cos(toRadians(light.coneAngle));
+        return { vec4(light.surfaceScale, light.constant, light.specularExponent, light.specular), direction,
+            vec4(p[0], p[1], p[2], cosine), vec4(rgb(getColour(light.colour, linear)), light.focus) };
+    }
+
+    static std::vector<vec4> getTurbulence(Turbulence const& noise, VZRectangle<float> partArea)
+    {
+        auto frequency = noise.frequency;
+        vec4 stitch(0.0f);
+        if (noise.stitch) {
+            // Changes the frequency so that a whole number of them fits
+            auto const adjust = [](float const value, float const size) {
+                if (value <= 0.0f || size <= 0.0f)
+                    return value;
+                auto const low = std::floor(size * value) / size, high = std::ceil(size * value) / size;
+                return low > 0.0f && value / low < high / value ? low : high;
+            };
+            frequency = { adjust(frequency.x, partArea.getWidth()), adjust(frequency.y, partArea.getHeight()) };
+            auto const width = std::round(partArea.getWidth() * frequency.x), height = std::round(partArea.getHeight() * frequency.y);
+            stitch = vec4(width, height, std::trunc(partArea.getX() * frequency.x) + width, std::trunc(partArea.getY() * frequency.y) + height);
+        }
+        return { vec4(frequency.x, frequency.y, noise.octaves, noise.fractalNoise), stitch };
+    }
+
+    static std::vector<vec4> getComposite(Composite const& c)
+    {
+        if (c.op == Operator::arithmetic)
+            return { { c.k2, 0, c.k3, 0 }, { c.k1, c.k4, 0, 0 } };
+
+        // The two weights for each input depend on the alpha of the other input.
+        static vec4 const weights[] { { 1, 0, 1, -1 }, { 0, 1, 0, 0 }, { 1, -1, 0, 0 },
+            { 0, 1, 1, -1 }, { 1, -1, 1, -1 }, { 1, 0, 1, 0 } };
+        return { weights[static_cast<size_t>(c.op)], {} };
+    }
 
     // One draw, everything is in pixels now
     struct Pass {
@@ -226,7 +368,11 @@ struct VZEffects {
         auto const scaleX = std::hypot(toPixels.mat00, toPixels.mat10) * resolution, scaleY = std::hypot(toPixels.mat01, toPixels.mat11) * resolution;
         auto const t = needsTransform ? VZTransform::scale(scaleX, scaleY) : toPixels;
         auto const needed = visible.toFloat().transformedBy(toPixels.inverted()).transformedBy(t).expanded(static_cast<float>(maxSize));
-        auto const getRegion = [&](VZRectangle<float> const& userArea) { return userArea.transformedBy(t).getIntersection(needed).getSmallestIntegerContainer(); };
+        // The tolerance is for edges that are on whole pixels, apart from rounding errors
+        auto const getRegion = [&](VZRectangle<float> const& userArea) {
+            auto const region = userArea.transformedBy(t).getIntersection(needed);
+            return region.isEmpty() ? VZRectangle<int>() : region.reduced(0.01f).getSmallestIntegerContainer();
+        };
 
         Plan plan { .sourceTransform = t };
         auto& passes = plan.passes;
@@ -239,54 +385,100 @@ struct VZEffects {
         };
 
         auto const fullRegion = getRegion(area);
-        std::vector<int> results; // an effect can need several passes
+        struct Result {
+            int pass;
+            std::optional<bool> linear; // alpha alone is the same in both spaces
+            int converted = -1;
+        };
+        std::vector<Result> results;
         auto const required = std::span(nodes).first(static_cast<size_t>(output) + 1);
         results.reserve(required.size());
         passes.reserve(required.size());
-        for (auto const& effect : required) {
-            auto const getInput = [&](int const index) { return index < 0 ? -1 : results[static_cast<size_t>(index)]; };
-            Pass pass { .type = effect.type,
-                .inputs = { getInput(effect.inputs[0]), getInput(effect.inputs[1]) },
-                .region = getRegion(effect.area).getIntersection(fullRegion),
-                .values = effect.values, .seed = effect.seed, .source = effect.source };
+        // A shared input needs at most one conversion, even if several branches request it.
+        auto const getInput = [&](int index, std::optional<bool> linear) {
+            if (index < 0)
+                return -1;
+            auto& result = results[index];
+            if (result.pass < 0 || !linear || !result.linear || result.linear == linear)
+                return result.pass;
+            if (result.converted < 0)
+                result.converted = add({ *linear ? TO_LINEAR : TO_SRGB, { result.pass, -1 }, passes[result.pass].region });
+            return result.converted;
+        };
+        auto const blur = [&](int input, VZPoint<float> sigma, VZRectangle<int> region) {
+            auto const limit = 532.0f * resolution; // the same as in Chrome
+            return input < 0 ? -1 : addBlur(passes, input, std::clamp(sigma.x * scaleX, 0.0f, limit), std::clamp(sigma.y * scaleY, 0.0f, limit), region);
+        };
+        auto const offset = [&](int input, VZPoint<float> d, VZRectangle<int> region) {
+            return addCopy(input, region, VZTransform::translation(-d.x * t.mat00, -d.y * t.mat11));
+        };
+        // From the middle of the first pixel to the middle of the last one
+        auto const getEdges = [](VZRectangle<int> const& region) {
+            auto const r = region.toFloat().reduced(0.5f);
+            return vec4(r.getX(), r.getY(), r.getRight(), r.getBottom());
+        };
+
+        for (auto const& node : required) {
+            auto const& op = node.op;
+            // Displacement converts only the map. The displaced image stays in its own colour space.
+            auto const keepSpace = node.is<Node::Offset>() || node.is<Node::Tile>() || node.is<Node::Displacement>();
+            auto const input = getInput(node.input, keepSpace ? std::nullopt : std::optional(node.linear));
+            auto const second = getInput(node.second, node.linear);
+            auto const region = getRegion(node.area).getIntersection(fullRegion);
+            auto space = keepSpace && node.input >= 0 ? results[node.input].linear : std::optional(node.linear);
+            if ((node.is<Node::Blur>() || node.is<Node::Morphology>()) && node.input >= 0 && !results[node.input].linear)
+                space.reset();
+            Pass pass { .inputs = { input, second }, .region = region };
             auto& values = pass.values;
-            auto const input = pass.inputs[0];
 
-            // From the middle of the first pixel to the middle of the last one
-            auto const getEdges = [](VZRectangle<int> const& region) {
-                auto const r = region.toFloat().reduced(0.5f);
-                return vec4(r.getX(), r.getY(), r.getRight(), r.getBottom());
-            };
-
-            switch (effect.type) {
-            case COPY:
-                results.push_back(addCopy(input, pass.region, VZTransform::translation(-values[0].x * t.mat00, -values[0].y * t.mat11)));
+            if (auto* source = std::get_if<Node::Source>(&op)) {
+                pass.type = SOURCE;
+                pass.source = source->drawing;
+                space = false;
+            } else if (node.is<Node::Alpha>()) {
+                pass.type = COLOUR_MATRIX;
+                values = { {}, {}, {}, vec4(0, 0, 0, 1), {} };
+                space.reset();
+            } else if (auto* move = std::get_if<Node::Offset>(&op)) {
+                results.push_back({ offset(input, move->distance, region), space });
                 continue;
-            case BLUR: {
-                auto const limit = 532.0f * resolution; // the same as in Chrome
-                results.push_back(input < 0 ? -1 : addBlur(passes, input, std::min(limit, values[0].x * scaleX), std::min(limit, values[0].y * scaleY), pass.region));
+            } else if (auto* b = std::get_if<Node::Blur>(&op)) {
+                results.push_back({ blur(input, b->sigma, region), space });
                 continue;
-            }
-            case MORPHOLOGY: {
+            } else if (auto* shadow = std::get_if<DropShadow>(&op)) {
+                auto const c = getColour(shadow->colour, node.linear);
+                auto const tintArea = getRegion(areaOf(node.input).getIntersection(node.area)).getIntersection(fullRegion);
+                auto const tint = add({ COLOUR_MATRIX, { input, -1 }, tintArea, {}, {},
+                    { {}, {}, {}, vec4(0, 0, 0, c.w), vec4(rgb(c), 0.0f) } });
+                pass.type = COMPOSITE;
+                pass.inputs[1] = offset(blur(tint, shadow->sigma, region), shadow->offset, region);
+                values = getComposite({});
+            } else if (auto* m = std::get_if<Node::Morphology>(&op)) {
                 // Does one direction at a time
-                auto const isDilating = values[0].z > 0.0f;
-                auto const radiusX = std::min(100.0f, std::round(values[0].x * scaleX)), radiusY = std::min(100.0f, std::round(values[0].y * scaleY));
-                auto region = input < 0 ? VZRectangle<int>() : passes[static_cast<size_t>(input)].region;
-                region = isDilating ? region.expanded(static_cast<int>(radiusX), 0) : region;
-                auto const first = add({ MORPHOLOGY, { input, -1 }, region, {}, { radiusX, 0.0f }, { vec4(1.0f, 0.0f, radiusX, values[0].z) } });
-                results.push_back(add({ MORPHOLOGY, { first, -1 }, pass.region, {}, { 0.0f, radiusY }, { vec4(0.0f, 1.0f, radiusY, values[0].z) } }));
-                continue;
-            }
-            case DISPLACEMENT:
-                pass.reach = { std::abs(values[0].x * scaleX) * 0.5f + 1.0f, std::abs(values[0].x * scaleY) * 0.5f + 1.0f };
-                values[0] = vec4(values[0].x * t.mat00, values[0].x * t.mat11, 0.0f, 0.0f);
-                break;
-            case TURBULENCE: {
+                auto const direction = m->dilate ? 1.0f : -1.0f;
+                auto const radiusX = std::min(100.0f, std::round(m->radius.x * scaleX)), radiusY = std::min(100.0f, std::round(m->radius.y * scaleY));
+                auto rowArea = input < 0 ? VZRectangle<int>() : passes[static_cast<size_t>(input)].region;
+                if (m->dilate)
+                    rowArea = rowArea.expanded(static_cast<int>(radiusX), 0);
+                auto const first = add({ MORPHOLOGY, { input, -1 }, rowArea, {}, { radiusX, 0.0f }, { vec4(1.0f, 0.0f, radiusX, direction) } });
+                pass.type = MORPHOLOGY;
+                pass.inputs[0] = first;
+                pass.reach = { 0.0f, radiusY };
+                values = { vec4(0.0f, 1.0f, radiusY, direction) };
+            } else if (auto* d = std::get_if<Node::Displacement>(&op)) {
+                pass.type = DISPLACEMENT;
+                auto const channel = [](Channel c) { return vec4(c == Channel::red, c == Channel::green, c == Channel::blue, c == Channel::alpha); };
+                pass.reach = { std::abs(d->scale * scaleX) * 0.5f + 1.0f, std::abs(d->scale * scaleY) * 0.5f + 1.0f };
+                values = { vec4(d->scale * t.mat00, d->scale * t.mat11, 0, 0), channel(d->x), channel(d->y) };
+            } else if (auto* noise = std::get_if<Turbulence>(&op)) {
+                pass.type = TURBULENCE;
+                pass.seed = noise->seed;
+                values = getTurbulence(*noise, node.area);
                 auto const toUser = t.inverted();
                 values.push_back(vec4(toUser.mat00, toUser.mat11, toUser.mat02, toUser.mat12));
-                break;
-            }
-            case LIGHTING: {
+            } else if (auto* lighting = std::get_if<Lighting>(&op)) {
+                pass.type = LIGHTING;
+                values = getLight(*lighting, node.linear);
                 auto const scale = std::sqrt(scaleX * scaleY);
                 values[0].x *= scale;
                 if (values[1].w > 0.0f) {
@@ -297,27 +489,42 @@ struct VZEffects {
                 }
                 values.push_back(getEdges(input < 0 ? VZRectangle<int>() : passes[static_cast<size_t>(input)].region));
                 pass.reach = { 1.0f, 1.0f };
-                break;
-            }
-            case CONVOLUTION:
+            } else if (auto* kernel = std::get_if<Convolution>(&op)) {
+                pass.type = CONVOLUTION;
+                values = getKernel(*kernel);
                 values[1].z = t.mat00;
                 values[1].w = t.mat11;
                 values[3] = getEdges(input < 0 ? VZRectangle<int>() : passes[static_cast<size_t>(input)].region);
                 pass.reach = VZPoint<float>(values[0].x * scaleX, values[0].y * scaleY) + VZPoint<float>(1.0f, 1.0f);
-                break;
-            case TILE: {
-                auto const tile = getRegion(nodes[static_cast<size_t>(effect.inputs[0])].area).toFloat();
+            } else if (node.is<Node::Tile>()) {
+                pass.type = TILE;
+                auto const tile = getRegion(areaOf(node.input)).toFloat();
                 values = { vec4(tile.getX(), tile.getY(), std::max(1.0f, tile.getWidth()), std::max(1.0f, tile.getHeight())) };
                 pass.reach = { 1.0e6f, 1.0e6f };
-                break;
+            } else if (auto* colour = std::get_if<Node::Flood>(&op)) {
+                pass.type = FLOOD;
+                auto const c = getColour(colour->colour, node.linear);
+                values = { vec4(rgb(c) * c.w, c.w) };
+            } else if (auto* mode = std::get_if<BlendMode>(&op)) {
+                pass.type = BLEND;
+                values = { vec4(static_cast<float>(*mode), 0, 0, 0) };
+            } else if (auto* mask = std::get_if<Node::Mask>(&op)) {
+                pass.type = MASK;
+                values = { mask->luminance ? vec4(0.2126f, 0.7152f, 0.0722f, 0) : vec4(0, 0, 0, 1) };
+            } else if (auto* composite = std::get_if<Composite>(&op)) {
+                pass.type = COMPOSITE;
+                values = getComposite(*composite);
+            } else if (auto* matrix = std::get_if<Node::Matrix>(&op)) {
+                pass.type = COLOUR_MATRIX;
+                values = getMatrix(*matrix);
+            } else {
+                pass.type = TRANSFER;
+                values = getTransfer(*std::get<Node::Functions>(op));
             }
-            default:
-                break;
-            }
-            results.push_back(add(std::move(pass)));
+            results.push_back({ add(std::move(pass)), space });
         }
 
-        auto result = results.back();
+        auto result = getInput(output, false);
         if (needsTransform && result >= 0)
             result = addCopy(result, visible, toPixels.inverted().followedBy(t));
         if (result < 0)
@@ -333,8 +540,8 @@ struct VZEffects {
 
                 auto& other = passes[static_cast<size_t>(input)];
                 other.lastUse = std::max(other.lastUse, i);
-                auto const part = passes[i].area.toFloat().transformedBy(passes[i].toInput).expanded(passes[i].reach.x, passes[i].reach.y).getSmallestIntegerContainer();
-                other.area = other.area.getUnion(part.getIntersection(other.region));
+                auto const part = passes[i].area.toFloat().transformedBy(passes[i].toInput).expanded(passes[i].reach.x, passes[i].reach.y);
+                other.area = other.area.getUnion(part.getIntersection(other.region.toFloat()).getSmallestIntegerContainer());
                 if (other.area.getWidth() > maxSize || other.area.getHeight() > maxSize)
                     other.area = other.area.getIntersection(VZRectangle<int>(maxSize, maxSize) + (limit - VZPoint<int>(maxSize / 2, maxSize / 2)));
             }
@@ -457,7 +664,7 @@ private:
     inline constexpr auto effectShaderSource = VEZEL_EFFECT_TYPES(VEZEL_EFFECT_ID) #__VA_ARGS__; \
     namespace VZEffectMath {                                                                     \
     struct EffectShader : ShaderInputs {                                                         \
-        using enum VZEffects::Type;                                                              \
+        using enum VZEffectDrawing::Type;                                                              \
         __VA_ARGS__                                                                              \
     };                                                                                           \
     }
@@ -823,7 +1030,13 @@ inline VZColour fromLinear(vec4 const& c)
 }
 }
 
-inline void VZEffects::addRows(Type const type, std::span<vec4 const> const values, VZEffectMath::Buffer const& input, std::span<vec4> const target, VZPoint<int> const start)
+inline VZEffectMath::vec4 VZEffectDrawing::getColour(VZColour c, bool linear)
+{
+    auto const convert = [linear](float value) { return linear ? VZEffectMath::EffectShader().toLinear(value) : value; };
+    return { convert(c.getFloatRed()), convert(c.getFloatGreen()), convert(c.getFloatBlue()), c.getFloatAlpha() };
+}
+
+inline void VZEffectDrawing::addRows(Type const type, std::span<vec4 const> const values, VZEffectMath::Buffer const& input, std::span<vec4> const target, VZPoint<int> const start)
 {
     auto const add = [&](VZPoint<int> const position, float const weight) {
         auto const part = VZRectangle<int>(position.x, position.y, static_cast<int>(target.size()), 1).getIntersection(input.area);
@@ -857,7 +1070,7 @@ inline void VZEffects::addRows(Type const type, std::span<vec4 const> const valu
     }
 }
 
-inline VZEffectMath::Buffer VZEffects::run(Type const type, std::span<vec4 const> const values, std::array<VZEffectMath::Buffer const*, 2> const& inputs, uint32_t const* const noise, VZRectangle<int> const& area)
+inline VZEffectMath::Buffer VZEffectDrawing::run(Type const type, std::span<vec4 const> const values, std::array<VZEffectMath::Buffer const*, 2> const& inputs, uint32_t const* const noise, VZRectangle<int> const& area)
 {
     using namespace VZEffectMath;
     if (type == BLUR || (type == ENLARGE && values[0].y > 0.0f)) {
@@ -881,7 +1094,7 @@ inline VZEffectMath::Buffer VZEffects::run(Type const type, std::span<vec4 const
     });
 }
 
-void VZEffects::render(std::vector<Pass> const& passes, auto const& drawSource, VZImage const& target)
+void VZEffectDrawing::render(std::vector<Pass> const& passes, auto const& drawSource, VZImage const& target)
 {
     using namespace VZEffectMath;
 

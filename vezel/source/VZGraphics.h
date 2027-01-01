@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "VZEffects.h"
 #include "VZShader.h"
 
 #include <algorithm>
@@ -22,7 +23,7 @@
 
 class VZGraphicsContext;
 class VZRenderer;
-struct VZEffects;
+struct VZEffectDrawing;
 
 // A copy of an image on the GPU. If there is no renderer, this only holds on to the image. Commands that draw it keep it alive, so you can let go of it at any time
 class VZTexture {
@@ -428,6 +429,15 @@ public:
     // draw its own line ends. It shares the path instead of copying it, because there can be thousands of these. The render thread can be the one that frees it
     void strokeWithShader(VZShader const& shader, std::shared_ptr<VZPath const> path, float thickness, VZShader::Parameters const& parameters);
 
+    // Records draw once in local coordinates, with the current colour, font and image quality. A gradient or image isn't passed on.
+    // The last effect is the default output.
+    void drawWithEffects(VZEffects effects, DrawFunction const& draw);
+    void drawWithEffects(VZEffects effects, VZEffects::Result output, DrawFunction const& draw);
+
+    // Draws both functions in isolation, then combines their results.
+    void drawMasked(DrawFunction const& draw, DrawFunction const& mask, VZRectangle<float> area, bool useLuminance = false);
+    void drawBlended(DrawFunction const& draw, DrawFunction const& backdrop, VZEffects::BlendMode mode);
+
     struct SVGOptions {
         VZFile folder; // the image can use other images and fonts that are inside of this
         std::optional<double> time; // shows the animations at this number of seconds, without it they do nothing
@@ -566,6 +576,7 @@ private:
     friend class VZComponentPainter;
     friend class VZSurface;
     friend class VZSVGPainter;
+    friend struct VZEffectDrawing;
 
     struct State {
         VZRectangle<int> clip { -1'000'000, -1'000'000, 2'000'000, 2'000'000 };
@@ -598,7 +609,7 @@ private:
 
     void drawFallback(VZShader const& shader, VZShader::Shape shape, VZShader::Parameters const& parameters);
     std::shared_ptr<VZGraphics const> record(DrawFunction const& draw, VZTransform const& transform = {});
-    void drawEffects(VZEffects effects);
+    void drawEffects(VZEffectDrawing effects);
 
     VZRectangle<int> getTransformedBounds(VZRectangle<float> const& area) const
     {

@@ -371,8 +371,82 @@ std::shared_ptr<VZGraphics const> VZGraphics::record(DrawFunction const& draw, V
     return source;
 }
 
-void VZGraphics::drawEffects(VZEffects effects)
+// Recordings track the painted bounds, including strokes, text overhang and nested effects.
+VZEffectDrawing::Node VZEffectDrawing::recordSource(VZGraphics& g, VZGraphics::DrawFunction const& draw)
+{
+    auto const transform = g.state().transform;
+    auto source = g.record([&](VZGraphics& target) {
+        target.setFont(g.state().font);
+        target.setImageQuality(g.state().quality);
+        target.setColour(g.state().colour);
+        draw(target);
+    }, transform);
+    auto const& drawn = source->drawnBounds;
+    auto const bounds = drawn.isEmpty() ? VZRectangle<float>() : drawn.expanded(1.0f / g.getPhysicalPixelScaleFactor()).transformedBy(transform.inverted());
+    return { Node::Source { std::move(source) }, -1, -1, bounds };
+}
+
+VZEffectDrawing::VZEffectDrawing(VZGraphics& g, VZGraphics::DrawFunction const& draw, VZEffects effects)
+    : VZEffects(std::move(effects))
+{
+    nodes.front() = recordSource(g, draw);
+    area = nodes.front().area;
+}
+
+void VZGraphics::drawWithEffects(VZEffects effects, DrawFunction const& draw)
+{
+    auto const last = static_cast<int>(effects.nodes.size()) - 1;
+    drawWithEffects(std::move(effects), VZEffects::Result(last), draw);
+}
+
+void VZGraphics::drawWithEffects(VZEffects effects, VZEffects::Result const output, DrawFunction const& draw)
+{
+    if (output.index < 0 || output.index >= static_cast<int>(effects.nodes.size())) {
+        jassertfalse;
+        return;
+    }
+    VZEffectDrawing graph(*this, draw, std::move(effects));
+    if (output.index == 0) {
+        addDraw(graph.area, DrawCall::DrawRecording, graph.drawing(0));
+        return;
+    }
+    graph.output = output.index;
+    // The filter must also cover intermediate results, for instance the original pixels of an offset.
+    for (int i = 1; i <= graph.output; ++i) {
+        auto& node = graph.nodes[i];
+        if (node.input >= 0 && !node.is<VZEffectDrawing::Node::Tile>()) {
+            auto bounds = graph.areaOf(node.input);
+            if (node.second >= 0)
+                bounds = bounds.getUnion(graph.areaOf(node.second));
+            node.area = VZEffectDrawing::getBounds(node, bounds);
+        }
+        graph.area = graph.area.getUnion(node.area);
+    }
+    drawEffects(std::move(graph));
+}
+
+void VZGraphics::drawMasked(DrawFunction const& draw, DrawFunction const& mask, VZRectangle<float> const area, bool const useLuminance)
+{
+    VZEffectDrawing graph(*this, draw);
+    graph.add(VZEffectDrawing::recordSource(*this, mask));
+    graph.kind = VZEffectDrawing::Kind::Mask;
+    graph.area = graph.area.getIntersection(area).getIntersection(graph.areaOf(1));
+    graph.add({ VZEffectDrawing::Node::Mask { useLuminance }, 0, 1, graph.area });
+    drawEffects(std::move(graph));
+}
+
+void VZGraphics::drawBlended(DrawFunction const& draw, DrawFunction const& backdrop, VZEffects::BlendMode const mode)
+{
+    VZEffectDrawing graph(*this, draw);
+    graph.add(VZEffectDrawing::recordSource(*this, backdrop));
+    graph.kind = VZEffectDrawing::Kind::Blend;
+    graph.area = graph.area.getUnion(graph.areaOf(1));
+    graph.add({ mode, 0, 1, graph.area });
+    drawEffects(std::move(graph));
+}
+
+void VZGraphics::drawEffects(VZEffectDrawing effects)
 {
     auto const area = effects.area;
-    addDraw(area, DrawCall::DrawEffects, std::make_shared<VZEffects const>(std::move(effects)));
+    addDraw(area, DrawCall::DrawEffects, std::make_shared<VZEffectDrawing const>(std::move(effects)));
 }

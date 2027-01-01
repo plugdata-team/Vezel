@@ -87,6 +87,7 @@
 
 #include "source/VZTypes.h"
 #include "source/VZShader.h"
+#include "source/VZEffects.h"
 #include "source/VZGraphics.h"
 
 #if !JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
