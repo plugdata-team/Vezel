@@ -1298,14 +1298,14 @@ private:
 
     static size_t getSize(VZShadowMask const& mask)
     {
-        return static_cast<size_t>(mask.getWidth()) * mask.getHeight();
+        return static_cast<size_t>(mask.getBounds().getWidth()) * mask.getBounds().getHeight();
     }
 
     Shadow create(VZShadowMask mask)
     {
         // Most shadows are very transparent, so use the whole range of the image. Colours only have 256 levels, so this is one of those
-        auto const width = mask.getWidth(), height = mask.getHeight();
-        auto const& alpha = mask.getPixels();
+        auto const [bounds, alpha] = mask.render();
+        auto const width = bounds.getWidth(), height = bounds.getHeight();
         auto const opacity = std::ceil(std::ranges::max(alpha) * 255.0f - 0.001f) / 255.0f;
         auto const bytesPerRow = VZBackend::getBytesPerRow(VZPixelFormat::SingleChannel, width);
         std::vector<uint8_t> pixels(static_cast<size_t>(bytesPerRow) * height);
@@ -1315,7 +1315,6 @@ private:
 
         auto const image = backend.reserveImage();
         backend.createImage(image, VZPixelFormat::SingleChannel, width, height, 0, pixels.data());
-        mask.clearPixels();
         numPixels += getSize(mask);
         return { std::move(mask), image, opacity, frame };
     }
@@ -2676,14 +2675,12 @@ struct VZRenderer::Impl final {
 
         auto const& [mask, image, opacity, lastFrame] = shadows.get(layers, cornerSize, path, scale);
         auto const pixels = area * mask.getScale();
-        auto const width = static_cast<float>(mask.getWidth()), height = static_cast<float>(mask.getHeight());
-        auto const columns = mask.getColumns(pixels.getX(), pixels.getRight()), rows = mask.getRows(pixels.getY(), pixels.getBottom());
+        auto const width = static_cast<float>(mask.getBounds().getWidth()), height = static_cast<float>(mask.getBounds().getHeight());
         points.clear();
         VZGeometry geometry;
-        for (auto const& y : rows)
-            for (auto const& x : columns)
-                if (x.start < x.end && y.start < y.end && (&x != &columns[1] || &y != &rows[1])) // whatever is in the middle covers the shadow
-                    addQuad(geometry, { x.start, y.start, x.end, y.end }, { x.maskStart / width, y.maskStart / height, x.maskEnd / width, y.maskEnd / height });
+        mask.forEachPiece(pixels, [&](size_t, size_t, auto const& x, auto const& y) {
+            addQuad(geometry, { x.start, y.start, x.end, y.end }, { x.maskStart / width, y.maskStart / height, x.maskEnd / width, y.maskEnd / height });
+        });
         backend->store(geometry, points);
         auto const paint = getPaint({ .type = VZPaintType::Shadow, .innerColour = colour.withMultipliedAlpha(opacity), .image = image });
         backend->draw(getStyle(paint), geometry, VZTransform::scale(1.0f / mask.getScale()).followedBy(transform));

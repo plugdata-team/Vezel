@@ -755,7 +755,7 @@ void VZGraphics::draw(Graphics& target, DrawFunction const& draw)
     VZFallbackRenderer(target).draw(g);
 }
 
-// For VZShadow.cpp
+// For VZEffects.cpp
 static Image rasterize(Path const& path, AffineTransform const& transform, int const width, int const height)
 {
     Image image(Image::SingleChannel, width, height, true, SoftwareImageType());

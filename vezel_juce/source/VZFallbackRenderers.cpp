@@ -210,13 +210,10 @@ public:
             return *existing;
 
         auto const shadow = std::make_shared<Shadow>(Shadow { { layers, cornerSize, path, scale, false }, colour, type.getTypeID(), {} });
-        auto& mask = shadow->mask;
-        auto const columns = mask.getColumns(0.0f, static_cast<float>(mask.getWidth())), rows = mask.getRows(0.0f, static_cast<float>(mask.getHeight())); // large enough for all of it
-        for (size_t row = 0; row < rows.size(); row++)
-            for (size_t column = 0; column < columns.size(); column++)
-                if (row != 1 || column != 1)
-                    shadow->pieces[row][column] = createPiece(mask, columns[column], rows[row], colour, type);
-        mask.clearPixels();
+        auto const mask = shadow->mask.render();
+        shadow->mask.forEachPiece(mask.area.toFloat(), [&](size_t const row, size_t const column, auto const& x, auto const& y) { // large enough for all of it
+            shadow->pieces[row][column] = createPiece(mask, x, y, colour, type);
+        });
 
         auto const oldPixels = numPixels;
         for (auto const& row : shadow->pieces)
@@ -233,7 +230,7 @@ public:
 private:
     static constexpr size_t maxPixels = 1 << 22; // 16 MB
 
-    static Image createPiece(VZShadowMask const& mask, VZShadowMask::Part const& x, VZShadowMask::Part const& y, Colour const colour, ImageType const& type)
+    static Image createPiece(VZEffectMath::Buffer<float> const& mask, VZShadowMask::Part const& x, VZShadowMask::Part const& y, Colour const colour, ImageType const& type)
     {
         auto const getSize = [](VZShadowMask::Part const& part) { return part.maskStart != part.maskEnd ? static_cast<int>(part.maskEnd - part.maskStart) : part.start == part.end ? 0 : stretchedSize; };
         auto const getPixel = [](VZShadowMask::Part const& part, int const i) { return static_cast<int>(part.maskStart) + (part.maskStart == part.maskEnd ? 0 : i); };
@@ -244,7 +241,7 @@ private:
         Image image(Image::ARGB, width, height, false, type);
         Image::BitmapData const pixels(image, Image::BitmapData::writeOnly);
         for (int row = 0; row < height; row++) {
-            auto const* source = mask.getPixels().data() + static_cast<size_t>(getPixel(y, row)) * mask.getWidth();
+            auto const* source = mask.pixels.data() + static_cast<size_t>(getPixel(y, row)) * mask.area.getWidth();
             for (int column = 0; column < width; column++)
                 reinterpret_cast<PixelARGB*>(pixels.getPixelPointer(column, row))->set(colour.withAlpha(source[getPixel(x, column)]).getPixelARGB());
         }
@@ -592,25 +589,22 @@ private:
         graphics.setImageResamplingQuality(Graphics::lowResamplingQuality);
         graphics.setOpacity(colour.getFloatAlpha());
         auto const pixels = (area * mask.getScale()).toNearestIntEdges().toFloat();
-        auto const columns = mask.getColumns(pixels.getX(), pixels.getRight()), rows = mask.getRows(pixels.getY(), pixels.getBottom());
-        for (size_t row = 0; row < rows.size(); row++) {
-            for (size_t column = 0; column < columns.size(); column++) {
-                auto const target = Rectangle<float>::leftTopRightBottom(columns[column].start, rows[row].start, columns[column].end, rows[row].end).toNearestIntEdges();
-                auto const& piece = shadow->pieces[row][column];
-                if (piece.isNull() || target.isEmpty() || !graphics.clipRegionIntersects(target))
-                    continue;
+        mask.forEachPiece(pixels, [&](size_t const row, size_t const column, auto const& horizontal, auto const& vertical) {
+            auto const target = Rectangle<float>::leftTopRightBottom(horizontal.start, vertical.start, horizontal.end, vertical.end).toNearestIntEdges();
+            auto const& piece = shadow->pieces[row][column];
+            if (piece.isNull() || target.isEmpty() || !graphics.clipRegionIntersects(target))
+                return;
 
-                // If the last ones don't fit completely, their other side does
-                auto const x = column == 2 ? target.getRight() - piece.getWidth() : target.getX();
-                auto const y = row == 2 ? target.getBottom() - piece.getHeight() : target.getY();
-                for (int offsetY = y; offsetY < target.getBottom(); offsetY += piece.getHeight()) {
-                    for (int offsetX = x; offsetX < target.getRight(); offsetX += piece.getWidth()) {
-                        auto const visible = target.getIntersection(piece.getBounds() + Point<int>(offsetX, offsetY));
-                        graphics.drawImageAt(piece.getClippedImage(visible - Point<int>(offsetX, offsetY)), visible.getX(), visible.getY());
-                    }
+            // If the last ones don't fit completely, their other side does
+            auto const x = column == 2 ? target.getRight() - piece.getWidth() : target.getX();
+            auto const y = row == 2 ? target.getBottom() - piece.getHeight() : target.getY();
+            for (int offsetY = y; offsetY < target.getBottom(); offsetY += piece.getHeight()) {
+                for (int offsetX = x; offsetX < target.getRight(); offsetX += piece.getWidth()) {
+                    auto const visible = target.getIntersection(piece.getBounds() + Point<int>(offsetX, offsetY));
+                    graphics.drawImageAt(piece.getClippedImage(visible - Point<int>(offsetX, offsetY)), visible.getX(), visible.getY());
                 }
             }
-        }
+        });
     }
 
     void drawOutline(auto const& text, AffineTransform const& transform)

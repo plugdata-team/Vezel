@@ -30,7 +30,6 @@
 #include "source/VZRasterizer.cpp"
 #include "source/VZBackendSoftware.cpp"
 #include "source/VZShader.cpp"
-#include "source/VZShadow.cpp"
 #include "source/VZRenderer.cpp"
 #include "source/VZSVGRenderer.cpp"
 #include "source/VZGraphics.cpp"

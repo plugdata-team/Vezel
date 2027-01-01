@@ -754,7 +754,7 @@ private:
 
     void drawEffect(Effect const& effect, int const image, Shade const& shade, VZBounds const& bounds)
     {
-        using VZEffectMath::Buffer;
+        using Buffer = VZEffectMath::Buffer<VZEffectDrawing::vec4>;
         auto const type = static_cast<VZEffectDrawing::Type>(effect.values[3].x);
         std::array<Buffer, 2> inputs;
         uint32_t const* noise = nullptr;

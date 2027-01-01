@@ -85,27 +85,29 @@ inline float sqrt(float const x) { return std::sqrt(x); }
 
 inline vec3 rgb(vec4 const& c) { return { c.x, c.y, c.z }; }
 
-// The result of an effect. It has an empty pixel on every side, so that everything outside of it is transparent as well
+// An effect draws colours, and the mask of a shadow only needs opacity
+template<typename Pixel>
 struct Buffer {
     Buffer() = default;
-    explicit Buffer(VZRectangle<int> const& inside)
-        : area(inside.expanded(1))
+    explicit Buffer(VZRectangle<int> const& allPixels)
+        : area(allPixels)
         , pixels(static_cast<size_t>(area.getWidth()) * static_cast<size_t>(area.getHeight()))
     {
     }
 
+    // With an empty pixel on every side, so that everything outside of it is transparent as well
     Buffer(VZRectangle<int> const& inside, auto const& getPixel)
-        : Buffer(inside)
+        : Buffer(inside.expanded(1))
     {
         for (int y = 0; y < inside.getHeight(); y++)
             for (int x = 0; x < inside.getWidth(); x++)
                 getRow(y)[x] = getPixel(x, y);
     }
 
-    vec4* getRow(int const y) { return pixels.data() + static_cast<ptrdiff_t>(y + 1) * area.getWidth() + 1; }
+    Pixel* getRow(int const y) { return pixels.data() + static_cast<ptrdiff_t>(y + 1) * area.getWidth() + 1; }
 
     VZRectangle<int> area;
-    std::vector<vec4> pixels;
+    std::vector<Pixel> pixels;
 };
 
 struct ShaderInputs {
@@ -133,7 +135,7 @@ struct ShaderInputs {
     }
 
     vec4 const* values;
-    std::array<Buffer const*, 2> inputs;
+    std::array<Buffer<vec4> const*, 2> inputs;
     uint32_t const* noise = nullptr;
 };
 }
@@ -586,14 +588,14 @@ struct VZEffectDrawing : VZEffects {
     }
 
     // Runs one effect on the CPU. The noise is only for TURBULENCE
-    static VZEffectMath::Buffer run(Type type, std::span<vec4 const> values, std::array<VZEffectMath::Buffer const*, 2> const& inputs, uint32_t const* noise, VZRectangle<int> const& area);
+    static VZEffectMath::Buffer<vec4> run(Type type, std::span<vec4 const> values, std::array<VZEffectMath::Buffer<vec4> const*, 2> const& inputs, uint32_t const* noise, VZRectangle<int> const& area);
 
     // Draws on the CPU, to an image of the size of the last pass. Draw the sources only when their pixels are needed.
     static void render(std::vector<Pass> const& passes, auto const& drawSource, VZImage const& target);
 
 private:
     // Blurs or enlarges by adding whole rows, which is a lot faster than running the shader for every pixel
-    static void addRows(Type type, std::span<vec4 const> values, VZEffectMath::Buffer const& input, std::span<vec4> target, VZPoint<int> start);
+    static void addRows(Type type, std::span<vec4 const> values, VZEffectMath::Buffer<vec4> const& input, std::span<vec4> target, VZPoint<int> start);
 
     // A large blur works on a smaller image, that hardly makes a difference
     static int addBlur(std::vector<Pass>& passes, int input, float const sigmaX, float const sigmaY, VZRectangle<int> const& region)
@@ -1036,7 +1038,7 @@ inline VZEffectMath::vec4 VZEffectDrawing::getColour(VZColour c, bool linear)
     return { convert(c.getFloatRed()), convert(c.getFloatGreen()), convert(c.getFloatBlue()), c.getFloatAlpha() };
 }
 
-inline void VZEffectDrawing::addRows(Type const type, std::span<vec4 const> const values, VZEffectMath::Buffer const& input, std::span<vec4> const target, VZPoint<int> const start)
+inline void VZEffectDrawing::addRows(Type const type, std::span<vec4 const> const values, VZEffectMath::Buffer<vec4> const& input, std::span<vec4> const target, VZPoint<int> const start)
 {
     auto const add = [&](VZPoint<int> const position, float const weight) {
         auto const part = VZRectangle<int>(position.x, position.y, static_cast<int>(target.size()), 1).getIntersection(input.area);
@@ -1070,11 +1072,11 @@ inline void VZEffectDrawing::addRows(Type const type, std::span<vec4 const> cons
     }
 }
 
-inline VZEffectMath::Buffer VZEffectDrawing::run(Type const type, std::span<vec4 const> const values, std::array<VZEffectMath::Buffer const*, 2> const& inputs, uint32_t const* const noise, VZRectangle<int> const& area)
+inline VZEffectMath::Buffer<VZEffectMath::vec4> VZEffectDrawing::run(Type const type, std::span<vec4 const> const values, std::array<VZEffectMath::Buffer<vec4> const*, 2> const& inputs, uint32_t const* const noise, VZRectangle<int> const& area)
 {
     using namespace VZEffectMath;
     if (type == BLUR || (type == ENLARGE && values[0].y > 0.0f)) {
-        Buffer result(area);
+        Buffer<vec4> result(area.expanded(1));
         for (int y = 0; y < area.getHeight() && inputs[0]; y++)
             addRows(type, values, *inputs[0], { result.getRow(y), static_cast<size_t>(area.getWidth()) }, area.getPosition() + VZPoint<int>(0, y));
         return result;
@@ -1087,7 +1089,7 @@ inline VZEffectMath::Buffer VZEffectDrawing::run(Type const type, std::span<vec4
     shader.inputs = inputs;
     shader.noise = noise;
     auto const origin = area.getPosition().toFloat() + VZPoint<float>(0.5f, 0.5f);
-    return Buffer(area, [&](int const x, int const y) {
+    return Buffer<vec4>(area, [&](int const x, int const y) {
         auto const c = shader.getEffect(type, vec2(origin.x + static_cast<float>(x), origin.y + static_cast<float>(y)));
         auto const limit = [](float const value) { return value > 0.0f ? std::min(value, 1.0f) : 0.0f; }; // like a texture, also if it isn't a number
         return vec4(limit(c.x), limit(c.y), limit(c.z), limit(c.w));
@@ -1098,7 +1100,7 @@ void VZEffectDrawing::render(std::vector<Pass> const& passes, auto const& drawSo
 {
     using namespace VZEffectMath;
 
-    std::vector<Buffer> buffers(passes.size());
+    std::vector<Buffer<vec4>> buffers(passes.size());
     for (size_t i = 0; i < passes.size(); i++) {
         auto const& pass = passes[i];
         if (pass.area.isEmpty())
@@ -1107,7 +1109,7 @@ void VZEffectDrawing::render(std::vector<Pass> const& passes, auto const& drawSo
         if (pass.source) {
             auto const image = drawSource(*pass.source, pass.area);
             VZImage::BitmapData const source(image, VZImage::BitmapData::readOnly);
-            buffers[i] = Buffer(pass.area, [&](int const x, int const y) {
+            buffers[i] = Buffer<vec4>(pass.area, [&](int const x, int const y) {
                 auto const* p = source.getPixelPointer(x, y);
                 return vec4(p[2], p[1], p[0], p[3]) / 255.0f;
             });
@@ -1133,3 +1135,271 @@ void VZEffectDrawing::render(std::vector<Pass> const& passes, auto const& drawSo
         }
     }
 }
+
+static VZImage rasterize(VZPath const& path, VZTransform const& transform, int width, int height); // only the alpha channel
+
+// The opacity of a few shadows on top of each other, blurred on the CPU. Renderers keep these as an image, so drawing a shadow only copies pixels
+class VZShadowMask {
+public:
+    using Layer = VZGraphics::ShadowLayer;
+
+    // Without a path, it's for every rectangle with these corners. If the renderer can enlarge images for free, large shadows get fewer pixels
+    VZShadowMask(std::span<Layer const> const shadowLayers, float const corners, VZPath const& shape, float const newPixelScale, bool const canEnlarge)
+        : layers(shadowLayers.begin(), shadowLayers.end())
+        , cornerSize(corners)
+        , path(shape)
+        , pixelScale(newPixelScale)
+    {
+        constexpr float enoughPixels = 17.0f;
+        auto const smallest = std::ranges::min_element(layers, {}, &Layer::radius);
+        if (canEnlarge && smallest != layers.end())
+            scale *= std::min(1.0f, enoughPixels / static_cast<float>(getRadius(*smallest) + 1));
+
+        if (path.isEmpty())
+            setRectangleBounds();
+        else
+            setPathBounds();
+    }
+
+    bool isFor(std::span<Layer const> const otherLayers, float const otherCornerSize, VZPath const& otherPath, float const otherScale) const
+    {
+        auto const getPixelRadius = [this](Layer const& layer) { return static_cast<int>(std::lrint(layer.radius * pixelScale)); };
+        auto const isSameLayer = [&](Layer const& a, Layer const& b) { return getPixelRadius(a) == getPixelRadius(b) && a.opacity == b.opacity && a.offset == b.offset && a.spread == b.spread; };
+        return std::abs(pixelScale - otherScale) < pixelScale * 0.0001f && cornerSize == otherCornerSize && std::ranges::equal(layers, otherLayers, isSameLayer) && path == otherPath;
+    }
+
+    // The part of a shadow before the middle of the rectangle, the middle, and the part after it. The middle is one pixel that gets stretched
+    struct Part {
+        float start, end, maskStart, maskEnd;
+    };
+    using Parts = std::array<Part, 3>;
+
+    // Rectangles stretch a single pixel between the corners, and leave out the middle because whatever is there covers the shadow.
+    // Parts that don't fit get cut off halfway. Paths use the whole mask. The area and the positions are in pixels of the mask
+    void forEachPiece(VZRectangle<float> const& area, auto const& draw) const
+    {
+        if (!path.isEmpty()) {
+            auto const r = bounds.toFloat();
+            draw(0, 0, Part { r.getX(), r.getRight(), 0.0f, r.getWidth() }, Part { r.getY(), r.getBottom(), 0.0f, r.getHeight() });
+            return;
+        }
+
+        auto const columns = getParts(area.getX(), area.getRight(), outside.left, inside.left, inside.right, outside.right);
+        auto const rows = getParts(area.getY(), area.getBottom(), outside.top, inside.top, inside.bottom, outside.bottom);
+        for (size_t row = 0; row < rows.size(); row++)
+            for (size_t column = 0; column < columns.size(); column++)
+                if ((row != 1 || column != 1) && columns[column].start < columns[column].end && rows[row].start < rows[row].end)
+                    draw(row, column, columns[column], rows[row]);
+    }
+
+    float getScale() const { return pixelScale * scale; } // pixels per point
+
+    VZRectangle<int> const& getBounds() const { return bounds; }
+
+    // Only the geometry stays in the cache once the renderer has made its image
+    VZEffectMath::Buffer<float> render() const
+    {
+        VZEffectMath::Buffer<float> mask(bounds);
+        for (auto const& layer : layers) {
+            if (path.isEmpty())
+                addRectangle(mask.pixels, layer);
+            else
+                addPath(mask.pixels, layer);
+        }
+        return mask;
+    }
+
+private:
+    struct Border {
+        int top = 0, left = 0, bottom = 0, right = 0;
+    };
+
+    static Parts getParts(float const start, float const end, int const outsideStart, int const insideStart, int const insideEnd, int const outsideEnd)
+    {
+        auto const half = (end - start) * 0.5f, shift = static_cast<float>(insideStart - insideEnd) * 0.5f; // an offset makes one side longer
+        auto const middle = static_cast<float>(outsideStart + insideStart), size = middle + 1.0f + static_cast<float>(insideEnd + outsideEnd);
+        auto const depthStart = std::min(static_cast<float>(insideStart), half + shift), depthEnd = std::min(static_cast<float>(insideEnd), half - shift);
+        return { { { start - outsideStart, start + depthStart, 0.0f, outsideStart + depthStart },
+            { start + depthStart, end - depthEnd, middle + 0.5f, middle + 0.5f },
+            { end - depthEnd, end + outsideEnd, size - outsideEnd - depthEnd, size } } };
+    }
+
+    void setRectangleBounds()
+    {
+        auto const getLargest = [](int const current, float const size) { return std::max(current, static_cast<int>(std::ceil(size - 0.001f))); };
+
+        // The shape has to cover the middle, also next to its round corners and soft edges
+        auto const covered = getLargest(0, cornerSize * getScale() * 0.3f + 1.0f);
+        inside = { covered, covered, covered, covered };
+        for (auto const& layer : layers) {
+            auto const radius = static_cast<float>(getRadius(layer)), spread = layer.spread * getScale();
+            auto const depth = std::max(radius, getCornerSize(layer)) - spread;
+            auto const x = layer.offset.x * getScale(), y = layer.offset.y * getScale();
+            outside = { getLargest(outside.top, radius + spread - y), getLargest(outside.left, radius + spread - x), getLargest(outside.bottom, radius + spread + y), getLargest(outside.right, radius + spread + x) };
+            inside = { getLargest(inside.top, depth + y), getLargest(inside.left, depth + x), getLargest(inside.bottom, depth - y), getLargest(inside.right, depth - x) };
+        }
+
+        bounds = { outside.left + outside.right + inside.left + inside.right + 1, outside.top + outside.bottom + inside.top + inside.bottom + 1 };
+    }
+
+    void setPathBounds()
+    {
+        constexpr float maxSize = 2048.0f; // when zooming in, larger ones become blurry
+        auto const shape = path.getBounds();
+        scale = std::min(scale, maxSize / (std::max({ shape.getWidth(), shape.getHeight(), 1.0f }) * pixelScale));
+
+        VZRectangle<float> area;
+        for (auto const& layer : layers)
+            area = area.getUnion(((shape.expanded(layer.spread) + layer.offset) * getScale()).expanded(static_cast<float>(getRadius(layer) + 1)));
+        bounds = area.getSmallestIntegerContainer();
+    }
+
+    void addPath(std::span<float> const alpha, Layer const& layer) const
+    {
+        // The spread makes it larger from the middle
+        auto const shape = path.getBounds();
+        auto const stretch = [&](float const size) { return size > 0.0f ? std::max(0.0f, 1.0f + 2.0f * layer.spread / size) : 1.0f; };
+        auto const transform = VZTransform::scale(stretch(shape.getWidth()), stretch(shape.getHeight()), shape.getCentreX(), shape.getCentreY()).translated(layer.offset).scaled(getScale()).translated(-bounds.getPosition());
+        auto const pixels = getBlurred(path, transform, bounds.getWidth(), bounds.getHeight(), getRadius(layer));
+        for (size_t i = 0; i < pixels.size(); i++)
+            addLayer(alpha[i], pixels[i] * layer.opacity);
+    }
+
+    // The weights of the blur reach zero one pixel further, so with fewer pixels that has to stay in the same place
+    int getRadius(Layer const& layer) const
+    {
+        auto const radius = static_cast<int>(std::lrint(layer.radius * pixelScale));
+        return std::max(0, static_cast<int>(std::lrint(static_cast<float>(radius + 1) * scale)) - 1);
+    }
+
+    float getCornerSize(Layer const& layer) const
+    {
+        return std::max(0.0f, cornerSize + layer.spread) * getScale();
+    }
+
+    static void addLayer(float& alpha, float const added)
+    {
+        alpha += (1.0f - alpha) * added;
+    }
+
+    // Everything is the same as next to the corners, also further away from them, where a real shadow would become a bit darker
+    void addRectangle(std::span<float> const alpha, Layer const& layer) const
+    {
+        // One corner, that starts at this pixel. The other sides are outside of it
+        auto const radius = getRadius(layer);
+        auto const corner = getCornerSize(layer);
+        auto const start = radius + 1;
+        auto const lastPixel = start + std::max(radius, static_cast<int>(std::ceil(corner))) + 1;
+        auto const size = lastPixel + radius + 1;
+        VZPath shape;
+        shape.addRoundedRectangle(static_cast<float>(start), static_cast<float>(start), size + corner, size + corner, corner);
+        auto const pixels = getBlurred(shape, {}, size, size, radius);
+
+        // The distance to the closest side, as a position in the corner
+        struct Position {
+            int pixel;
+            float fraction;
+            bool isPastCorner;
+            float edge = 0.0f;
+        };
+        auto const getPosition = [&](float const distance) {
+            auto const position = std::clamp(distance + start, 0.0f, static_cast<float>(lastPixel - 1));
+            auto const pixel = static_cast<int>(position + 0.001f);
+            return Position { pixel, std::max(0.0f, position - pixel), distance > corner };
+        };
+        auto const pastCorner = getPosition(corner);
+        auto const getPositions = [&](int const length, int const before, int const after, float const offset) {
+            auto const first = before + (offset - layer.spread) * getScale(), last = length - after + (offset + layer.spread) * getScale();
+            std::vector<Position> positions;
+            positions.reserve(static_cast<size_t>(length));
+            for (int i = 0; i < length; i++)
+                positions.push_back(getPosition(std::min(i - first, last - i - 1)));
+            return positions;
+        };
+        std::vector<float> row(size);
+        auto const setRow = [&](Position const& y) {
+            auto const* line = pixels.data() + static_cast<size_t>(y.pixel) * size;
+            for (int x = 0; x < size; x++)
+                row[x] = VZEffectMath::mix(line[x], line[x + size], y.fraction);
+        };
+        auto const sample = [&](Position const& x) { return VZEffectMath::mix(row[x.pixel], row[x.pixel + 1], x.fraction); };
+
+        auto columns = getPositions(bounds.getWidth(), outside.left, outside.right, layer.offset.x);
+        setRow(pastCorner);
+        for (auto& x : columns) {
+            x.edge = sample(x);
+            if (x.isPastCorner)
+                x.pixel = pastCorner.pixel, x.fraction = pastCorner.fraction;
+        }
+
+        auto* result = alpha.data();
+        for (auto const& y : getPositions(bounds.getHeight(), outside.top, outside.bottom, layer.offset.y)) {
+            setRow(y);
+            auto const edge = sample(pastCorner);
+            for (auto const& x : columns) {
+                auto const shadow = !y.isPastCorner ? sample(x) : x.isPastCorner ? std::min(x.edge, edge) : x.edge;
+                addLayer(*result++, shadow * layer.opacity);
+            }
+        }
+    }
+
+    // Every pixel becomes the average of its surroundings, with weights that go down in a straight line
+    static std::vector<float> getBlurred(VZPath const& path, VZTransform const& transform, int width, int height, int const radius)
+    {
+        auto const image = rasterize(path, transform, width, height);
+
+        std::vector<float> pixels(static_cast<size_t>(width) * height), swapped(pixels.size());
+        auto const weight = static_cast<float>((radius + 1) * (radius + 1));
+        auto const scale = 1.0f / (255.0f * weight * weight);
+        VZImage::BitmapData const source(image, VZImage::BitmapData::readOnly);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+                pixels[static_cast<size_t>(y) * width + x] = source.getLinePointer(y)[x];
+
+        for (int direction = 0; radius > 0 && direction < 2; direction++) {
+            blurRows(pixels, width, height, radius);
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    swapped[static_cast<size_t>(x) * height + y] = pixels[static_cast<size_t>(y) * width + x];
+            pixels.swap(swapped);
+            std::swap(width, height);
+        }
+        for (auto& pixel : pixels)
+            pixel = std::clamp(pixel * scale, 0.0f, 1.0f);
+        return pixels;
+    }
+
+    // Adds the rows below to each row, and after that the rows above. Together that gives the right weights
+    static void blurRows(std::vector<float>& pixels, int const width, int const height, int const radius)
+    {
+        std::vector<float> sums(width);
+        std::vector<float> const empty(width);
+        for (bool const upwards : { false, true }) {
+            auto const getRow = [&](int const row) { return pixels.data() + static_cast<size_t>(upwards ? height - 1 - row : row) * width; };
+            std::ranges::fill(sums, 0.0f);
+            for (int row = 0; row < std::min(radius + 1, height); row++)
+                for (int x = 0; x < width; x++)
+                    sums[x] += getRow(row)[x];
+
+            for (int row = 0; row < height; row++) {
+                auto* current = getRow(row);
+                auto const* next = row + radius + 1 < height ? getRow(row + radius + 1) : empty.data();
+                for (int x = 0; x < width; x++) {
+                    auto const old = current[x];
+                    current[x] = sums[x];
+                    sums[x] += next[x] - old;
+                }
+            }
+        }
+    }
+
+    // Everything that it depends on
+    std::vector<Layer> layers;
+    float cornerSize;
+    VZPath path;
+    float pixelScale;
+
+    float scale = 1.0f; // relative to the pixels on the screen
+    VZRectangle<int> bounds;
+    Border outside, inside; // how far the shadow of a rectangle goes from every edge, on both sides of it
+};

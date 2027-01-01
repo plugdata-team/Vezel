@@ -11,7 +11,7 @@
 
 // What VZTypes.h needs without JUCE
 
-// For VZShadow.cpp
+// For VZEffects.cpp
 static VZImage rasterize(VZPath const& path, VZTransform const& transform, int const width, int const height)
 {
     VZImage image(VZPixelFormat::SingleChannel, width, height, true);
