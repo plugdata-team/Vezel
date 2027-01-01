@@ -73,3 +73,36 @@ private:
     struct Impl;
     std::unique_ptr<Impl> const impl;
 };
+
+// Draws a component with a function that uses VZGraphics, instead of with paint()
+class VZComponentPainter final : public juce::CachedComponentImage {
+public:
+    using DrawFunction = VZGraphics::DrawFunction;
+
+    enum Caching {
+        NoCaching,
+        CacheUntilRepaint
+    };
+
+    // Without a function, it paints the component as usual
+    explicit VZComponentPainter(juce::Component& componentToDraw, Caching cachingMode, DrawFunction draw = nullptr);
+
+    void draw(VZGraphics& g);
+
+    // JUCE calls this instead of painting the component
+    void paint(juce::Graphics& g) override;
+    bool invalidate(juce::Rectangle<int> const& area) override;
+    bool invalidateAll() override;
+    void releaseResources() override;
+
+private:
+    void drawUncached(VZGraphics& g);
+
+    juce::Component& component;
+    Caching const caching;
+    DrawFunction const drawFunction;
+
+    std::shared_ptr<VZGraphics const> recording;
+    std::weak_ptr<VZRenderer> recordedRenderer;
+    float recordedScale = 0.0f; // 0 if it needs to be drawn again, also if it got repainted while drawing
+};

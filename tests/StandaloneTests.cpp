@@ -1,0 +1,161 @@
+// The tests without JUCE. RenderingTests.cpp has the rest of them
+#include <vezel/vezel.cpp>
+
+#include "TestBackend.h"
+#include "SharedTests.h"
+
+#include <fstream>
+#include <iterator>
+
+namespace {
+void testImageUploads()
+{
+    auto const renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto const& backend = getBackend(renderer);
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    auto const draw = [&](VZImage const& image) {
+        context.beginFrame(g, 1.0f);
+        g.drawImageTransformed(image, {});
+    };
+    auto const fill = [](VZImage const& image, uint8_t const value) {
+        VZImage::BitmapData const pixels(image, VZImage::BitmapData::writeOnly);
+        std::memset(pixels.data, value, static_cast<size_t>(pixels.lineStride * pixels.height));
+    };
+    auto const getColour = [&] {
+        renderer->runTasks();
+        return backend.firstPixel.getRed();
+    };
+
+    VZImage const image(VZPixelFormat::ARGB, 30, 30, true);
+    fill(image, 100);
+    draw(image);
+    fill(image, 200);
+    expect(getColour() == 100, "An image changed after it was drawn");
+    draw(image);
+    expect(getColour() == 200, "A changed image has its old pixels");
+    auto const numImages = backend.created;
+    draw(image);
+    renderer->runTasks();
+    expect(backend.created == numImages, "An image that stays the same gets uploaded again");
+
+    auto const otherRenderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    VZGraphicsContext otherContext(otherRenderer);
+    VZGraphics other(otherContext);
+    auto const drawInBoth = [&] {
+        draw(image);
+        renderer->runTasks();
+        otherContext.beginFrame(other, 1.0f);
+        other.drawImageTransformed(image, {});
+        otherRenderer->runTasks();
+        return backend.created + getBackend(otherRenderer).created;
+    };
+    auto const numTextures = drawInBoth();
+    expect(drawInBoth() == numTextures, "Two windows with the same image upload it in every frame");
+}
+
+// Every character is a square of one em, apart from the ones that it doesn't have. The fallback has those, and they are half as wide
+struct TestTypeface final : VZTypeface {
+    explicit TestTypeface(Ptr fallbackToUse = nullptr)
+        : VZTypeface(0.75f, 0.25f)
+        , fallback(std::move(fallbackToUse))
+    {
+    }
+
+    VZPath getOutline(int) const override
+    {
+        VZPath square;
+        square.addRectangle(VZRectangle<float>(0.0f, -1.0f, 1.0f, 1.0f));
+        return square;
+    }
+
+    std::vector<Glyph> layOut(std::u32string const& text) const override
+    {
+        std::vector<Glyph> result;
+        for (size_t i = 0; i < text.size(); i++) {
+            if (text[i] == 0x301) // belongs to the character before it
+                continue;
+            auto const isMissing = text[i] >= 0x80;
+            result.push_back({ i, isMissing && !fallback ? 0 : static_cast<int>(text[i]), 0.0f, 0.0f, isMissing ? 0.5f : 1.0f, isMissing ? fallback : nullptr });
+        }
+        return result;
+    }
+
+    Ptr const fallback;
+};
+
+std::vector<VZGraphics::Glyph> layOut(VZFont const& font, VZString const& text, VZRectangle<float> const area, VZJustification const justification = VZJustification::centredLeft, bool const useEllipsis = true)
+{
+    return VZGraphics::Text { font, text, area, justification, useEllipsis, {} }.layout([](VZFont const&, uint32_t, int const glyph) { return glyph; });
+}
+
+std::u32string getCharacters(std::vector<VZGraphics::Glyph> const& glyphs)
+{
+    std::u32string result;
+    for (auto const& glyph : glyphs)
+        result += static_cast<char32_t>(glyph.index);
+    return result;
+}
+
+void testTextLayout()
+{
+    VZFont const font(std::make_shared<TestTypeface>(), 10.0f), withFallback(std::make_shared<TestTypeface>(std::make_shared<TestTypeface>()), 10.0f);
+    expect(font.getStringWidthFloat("abc") == 30.0f && withFallback.getStringWidthFloat("a\u00e9") == 15.0f, "Text has the wrong width");
+    expect(VZFont().getStringWidthFloat("abc") == 0.0f && layOut(VZFont(), "abc", { 100.0f, 20.0f }).empty(), "Text without a font is visible");
+
+    auto const centred = layOut(font, "a b", { 0.0f, 0.0f, 100.0f, 30.0f }, VZJustification::centred);
+    expect(centred.size() == 2 && centred[0].x == 35.0f && centred[1].x == 55.0f && centred[0].y == 17.5f && centred[0].scaleX == 10.0f, "Text is in the wrong place");
+
+    VZRectangle<float> const narrow(50.0f, 20.0f);
+    expect(getCharacters(layOut(font, "abcde", narrow)) == U"abcde" && getCharacters(layOut(font, "abcdef", narrow)) == U"ab...", "Text that doesn't fit has the wrong end");
+    expect(getCharacters(layOut(withFallback, "abcdef", narrow)) == U"abcd\u2026", "Text doesn't use the ellipsis of a fallback");
+    expect(getCharacters(layOut(font, "abcdef", narrow, VZJustification::centredLeft, false)) == U"abcde", "Text without an ellipsis has the wrong end");
+    expect(getCharacters(layOut(font, "a\u0301b\u0301c\u0301", { 20.0f, 20.0f }, VZJustification::centredLeft, false)) == U"ab", "Text ends in the middle of a character");
+
+    auto const draw = [&](bool const isUnderlined) {
+        return getBackend(drawFrame([&](VZGraphics& g) {
+            auto underlined = font;
+            underlined.setUnderline(isUnderlined);
+            g.setFont(underlined);
+            g.drawText("abc", { 10.0f, 10.0f, 100.0f, 20.0f }, VZJustification::centredLeft);
+        })).drawn.size();
+    };
+    expect(draw(false) > 0 && draw(true) > draw(false), "Text isn't drawn or underlined");
+}
+
+#if VEZEL_FREETYPE
+void testFonts()
+{
+    std::string const path = FONT_FOLDER "Roboto-Regular.ttf";
+    std::ifstream file(path, std::ios::binary);
+    std::string data { std::istreambuf_iterator(file), {} };
+    auto const fromFile = VZTypeface::createFromFile(path), fromData = VZTypeface::createFromData(data.data(), data.size()), bold = VZTypeface::createFromFile(FONT_FOLDER "Roboto-Bold.ttf");
+    std::ranges::fill(data, '\0'); // it has its own copy
+    if (!fromFile || !fromData || !bold) {
+        expect(false, "A font doesn't load");
+        return;
+    }
+    auto const getWidth = [](VZTypeface::Ptr const& typeface) { return VZFont(typeface, 14.0f).getStringWidthFloat("Hello World"); };
+    expect(getWidth(fromFile) > 0.0f && getWidth(fromFile) == getWidth(fromData) && getWidth(bold) != getWidth(fromFile), "Text has the wrong width with a font from memory");
+    auto const glyph = fromFile->getGlyphs(U"g")[0].index;
+    expect(!fromFile->getOutline(glyph).isEmpty() && fromFile->getOutline(glyph) == fromData->getOutline(glyph) && fromFile->getOutline(glyph).getBounds().getBottom() > 0.0f, "A glyph has the wrong outline");
+
+    expect(!VZTypeface::createFromFile("missing.ttf") && !VZTypeface::createFromData("text", 4) && !VZTypeface::createFromData(nullptr, 0), "Something that isn't a font loads");
+
+    auto const missing = fromFile->getGlyphs(U"\u65e5");
+    fromFile->addFallback(bold);
+    expect(missing.size() == 1 && missing[0].index == 0 && !fromFile->getGlyphs(U"a")[0].fallback, "A font uses its fallback for characters that it has");
+}
+#endif
+}
+
+int main()
+{
+    runSharedTests();
+    testImageUploads();
+    testTextLayout();
+#if VEZEL_FREETYPE
+    testFonts();
+#endif
+    return failures == 0 ? 0 : 1;
+}

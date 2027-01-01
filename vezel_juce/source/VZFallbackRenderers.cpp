@@ -1,0 +1,561 @@
+/*
+ // Copyright (c) 2026 Timothy Schoen
+ // For information on usage and redistribution, and for a DISCLAIMER OF ALL
+ // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
+ */
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+// Renderers that don't use the GPU
+
+static double getMillisecondsSince(std::chrono::steady_clock::time_point const start)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+// Turns text into paths. JUCE's software renderer can't draw text on more than one thread, but this can
+class VZTextOutlines final {
+public:
+    struct Outline {
+        Path path;
+        std::vector<std::pair<VZGraphics::GlyphShape const*, AffineTransform>> images; // of emoji
+    };
+
+    // Accepts both VZGraphics::Text and GlyphRun. The outline stays valid until the next frame
+    Outline const& get(auto const& text)
+    {
+        Key key { getContents(text), text.font, text.font.getTypefacePtr() };
+        auto& entry = getEntry(std::move(key));
+
+        // Tiles can lay out different labels in parallel. Only tiles sharing this label need to wait.
+        std::call_once(entry.ready, [&] {
+            auto& outline = entry.outline;
+            std::vector<VZGraphics::GlyphShape const*> glyphOutlines;
+            auto const layout = text.layout([&](Font const& font, uint32_t const fontId, int const number) {
+                glyphOutlines.push_back(&getGlyph(font, fontId, number));
+                return static_cast<int>(glyphOutlines.size() - 1);
+            });
+            for (auto const& [index, x, y, scaleX, scaleY] : layout) {
+                AffineTransform const transform(scaleX, 0.0f, x, 0.0f, scaleY, y);
+                auto const& shape = *glyphOutlines[index];
+                outline.path.addPath(shape.outline, transform);
+                if (shape.image.isValid())
+                    outline.images.emplace_back(&shape, transform);
+            }
+        });
+        return entry.outline;
+    }
+
+    // Most text stays the same, so this only makes space by removing what the last frame didn't draw
+    void beginFrame()
+    {
+        if (texts.size() > maxTexts)
+            std::erase_if(texts, [this](auto const& text) { return text.second.lastFrame != frame; });
+        frame++;
+    }
+
+private:
+    struct Key {
+        std::string contents;
+        Font font;
+        Typeface::Ptr typeface; // equal fonts can have different ones, if the default typeface changes
+
+        bool operator==(Key const&) const = default;
+    };
+
+    struct KeyHash {
+        size_t operator()(Key const& key) const
+        {
+            return std::hash<std::string>()(key.contents);
+        }
+    };
+
+    struct Entry {
+        Outline outline;
+        std::once_flag ready;
+        uint64_t lastFrame = 0;
+    };
+
+    // Rehashing preserves references, and beginFrame() only removes entries between jobs.
+    Entry& getEntry(Key&& key)
+    {
+        std::scoped_lock const sl(lock);
+        auto& entry = texts[std::move(key)];
+        entry.lastFrame = frame;
+        return entry;
+    }
+
+    static std::string getBytes(auto const& values)
+    {
+        auto const bytes = std::as_bytes(std::span(values));
+        return { reinterpret_cast<char const*>(bytes.data()), bytes.size() };
+    }
+
+    static std::string getContents(VZGraphics::Text const& text)
+    {
+        auto const& area = text.area;
+        return getBytes(std::array { area.getX(), area.getY(), area.getWidth(), area.getHeight(), static_cast<float>(text.justification.getFlags()), text.useEllipsis ? 1.0f : 0.0f }) + text.text.toStdString();
+    }
+
+    static std::string getContents(VZGraphics::GlyphRun const& run)
+    {
+        return getBytes(run.numbers) + getBytes(run.positions);
+    }
+
+    VZGraphics::GlyphShape const& getGlyph(Font const& font, uint32_t const fontId, int const number)
+    {
+        std::scoped_lock const sl(lock);
+        auto const [it, isNew] = glyphs.try_emplace(static_cast<uint64_t>(fontId) << 32 | static_cast<uint32_t>(number));
+        if (isNew)
+            it->second = VZGraphics::getGlyphShape(font, number);
+        return it->second;
+    }
+
+    static constexpr size_t maxTexts = 2048;
+
+    std::mutex lock;
+    std::unordered_map<uint64_t, VZGraphics::GlyphShape> glyphs;
+    std::unordered_map<Key, Entry, KeyHash> texts;
+    uint64_t frame = 0;
+};
+
+// Draws with juce::Graphics. Shapes that need a shader on the GPU are made of paths here, their sizes and shapes come from the fragment shader
+class VZFallbackRenderer final {
+public:
+    // Pass the outlines when drawing on another thread than the message thread
+    explicit VZFallbackRenderer(Graphics& g, VZTextOutlines* outlines = nullptr)
+        : graphics(g)
+        , textOutlines(outlines)
+    {
+    }
+
+    VZFallbackRenderer(VZFallbackRenderer const&) = delete;
+
+    void draw(VZGraphics const& commands)
+    {
+        commands.replay(*this);
+    }
+
+    void save()
+    {
+        graphics.saveState();
+    }
+
+    void restore()
+    {
+        graphics.restoreState();
+    }
+
+    void beginLayer(float const opacity, bool, Rectangle<float> const&)
+    {
+        graphics.beginTransparencyLayer(opacity);
+    }
+
+    void endLayer()
+    {
+        graphics.endTransparencyLayer();
+    }
+
+    void addTransform(AffineTransform const& transform)
+    {
+        graphics.addTransform(transform);
+    }
+
+    // Nothing can set one with JUCE 8
+    void setBlendMode([[maybe_unused]] VZBlendMode const mode)
+    {
+#if JUCE_MAJOR_VERSION >= 9
+        graphics.setImageBlendMode(static_cast<BlendMode>(mode));
+#endif
+    }
+
+    void reduceClip(Rectangle<float> const area, float const radius)
+    {
+        // JUCE is a lot faster with whole rectangles
+        auto const wholeArea = area.toNearestInt();
+        if (radius <= 0.0f && wholeArea.toFloat() == area)
+            graphics.reduceClipRegion(wholeArea);
+        else
+            graphics.reduceClipRegion(getRoundedRectangle(area, radius));
+    }
+
+    void clipToPath(Path const& path)
+    {
+        graphics.reduceClipRegion(path);
+    }
+
+    void clipToRectangles(std::span<Rectangle<int> const> const areas)
+    {
+        RectangleList<int> list;
+        for (auto const& area : areas)
+            list.add(area);
+        graphics.reduceClipRegion(list);
+    }
+
+    void excludeClip(Rectangle<float> const& area, Rectangle<float> const&)
+    {
+        graphics.excludeClipRegion(area.toNearestInt());
+    }
+
+    void clipToImage(VZTexture::Ptr const& texture, AffineTransform const& transform)
+    {
+        graphics.reduceClipRegion(texture->getImage(), transform);
+    }
+
+    void setColour(Colour const colour)
+    {
+        graphics.setColour(colour);
+    }
+
+    void setGradient(ColourGradient const& gradient, AffineTransform const& transform, float const opacity)
+    {
+        setFill(gradient, transform, opacity);
+    }
+
+    void setTiledImage(VZTexture::Ptr const& texture, AffineTransform const& transform, float const opacity)
+    {
+        setFill(FillType(texture->getImage(), AffineTransform()), transform, opacity);
+    }
+
+    void fillPath(Path const& path, AffineTransform const& transform)
+    {
+        graphics.fillPath(path, transform);
+    }
+
+    void strokePath(Path const& path, VZStroke const& stroke, AffineTransform const& transform)
+    {
+        if (graphics.isClipEmpty())
+            return;
+
+        PathStrokeType type(stroke.thickness, static_cast<PathStrokeType::JointStyle>(stroke.joint), static_cast<PathStrokeType::EndCapStyle>(stroke.cap));
+#if JUCE_MAJOR_VERSION >= 9
+        type.setMiterLimit(stroke.miterLimit);
+#endif
+        graphics.strokePath(path, type, transform);
+    }
+
+    void drawLine(Point<float> const start, Point<float> const end, float const thickness)
+    {
+        graphics.drawLine({ start, end }, thickness);
+    }
+
+    void drawDashedLine(Point<float> const start, Point<float> const end, float const thickness, float const dashLength)
+    {
+        drawDashes(*this, start, end, thickness, dashLength);
+    }
+
+    void fillRect(Rectangle<float> const area)
+    {
+        graphics.fillRect(area);
+    }
+
+    void strokeRect(Rectangle<float> const area, float const thickness)
+    {
+        graphics.drawRect(area, thickness);
+    }
+
+    void fillRoundedRect(Rectangle<float> const area, float const radius)
+    {
+        graphics.fillRoundedRectangle(area, radius);
+    }
+
+    void strokeRoundedRect(Rectangle<float> const area, float const radius, float const thickness)
+    {
+        if (canSeeOutline(area, thickness))
+            graphics.drawRoundedRectangle(area, radius, thickness);
+    }
+
+    void fillEllipse(Rectangle<float> const area)
+    {
+        graphics.fillEllipse(area);
+    }
+
+    void strokeEllipse(Rectangle<float> const area, float const thickness)
+    {
+        if (canSeeOutline(area, thickness))
+            graphics.drawEllipse(area, thickness);
+    }
+
+    void drawRoundedRect(Rectangle<float> const area, float const radius, Colour const fill, Colour const outline)
+    {
+        Graphics::ScopedSaveState const state(graphics);
+        if (!clipToShape(area))
+            return;
+
+        // Goes on underneath an opaque outline, so you don't see a gap in between them
+        auto const inset = fill == outline ? 0.0f : outline.isOpaque() ? 0.5f : 1.0f;
+        graphics.setColour(fill);
+        if (!fill.isTransparent())
+            graphics.fillPath(getRoundedRectangle(area.reduced(inset), radius - inset));
+        if (fill != outline && !outline.isTransparent()) {
+            graphics.setColour(outline);
+            graphics.strokePath(getRoundedRectangle(area.reduced(0.5f), radius - 0.5f), PathStrokeType(1.0f));
+        }
+    }
+
+    void drawShadow(Rectangle<float> const area, float const radius, float const blur, Colour const colour)
+    {
+        // Layers rectangles on top of each other to blur the edge
+        Graphics::ScopedSaveState const state(graphics);
+        auto const feather = jmax(1.0f, blur);
+        auto const numSteps = jlimit(4, 16, roundToInt(feather * getPixelScale()));
+
+        auto currentAlpha = 0.0f;
+        for (int i = numSteps - 1; i >= 0; i--) {
+            auto const alpha = colour.getFloatAlpha() * (1.0f - (i + 0.5f) / numSteps);
+            auto const distance = feather * ((i + 1.0f) / numSteps - 0.5f);
+
+            // The layers behind this one already have some opacity, so only add what's missing
+            graphics.setColour(colour.withAlpha(jlimit(0.0f, 1.0f, (alpha - currentAlpha) / (1.0f - currentAlpha))));
+            graphics.fillPath(getRoundedRectangle(area.expanded(distance), radius + distance));
+            currentAlpha = alpha;
+        }
+    }
+
+    void drawDotGrid(Rectangle<float> const area, float const spacing, float const majorInterval, float const radius, Colour const background, Colour const dots, Colour const majorDots)
+    {
+        Graphics::ScopedSaveState const state(graphics);
+        graphics.setColour(background);
+        graphics.fillRect(area);
+
+        auto const interval = static_cast<int>(majorInterval);
+        auto const visible = area.getIntersection(graphics.getClipBounds().toFloat()).expanded(radius) / spacing;
+        for (int y = static_cast<int>(std::ceil(visible.getY())); y <= visible.getBottom(); y++) {
+            for (int x = static_cast<int>(std::ceil(visible.getX())); x <= visible.getRight(); x++) {
+                auto const isMajorColumn = x % interval == 0, isMajorRow = y % interval == 0;
+                if (isMajorColumn || isMajorRow) {
+                    graphics.setColour(isMajorColumn && isMajorRow ? majorDots : dots);
+                    graphics.fillEllipse(Rectangle<float>(radius * 2.0f, radius * 2.0f).withCentre({ x * spacing, y * spacing }));
+                }
+            }
+        }
+    }
+
+    // The fallback already drew these while recording
+    void fillWithShader(size_t, Rectangle<float>, Rectangle<float>, VZShader::Parameters const&) { }
+    void strokeWithShader(size_t, std::shared_ptr<Path const> const&, float, VZShader::Parameters const&) { }
+
+    void drawTexture(VZTexture::Ptr const& texture, AffineTransform const& transform, Colour const colour, VZImageQuality const quality)
+    {
+        auto const& image = texture->getImage();
+
+        // JUCE's software renderer is very slow at clipping a big region to an image
+        Graphics::ScopedSaveState const state(graphics);
+        if (texture->isAlphaOnly())
+            graphics.reduceClipRegion(image.getBounds().toFloat().transformedBy(transform).getSmallestIntegerContainer());
+
+        graphics.setColour(colour);
+        graphics.setImageResamplingQuality(static_cast<Graphics::ResamplingQuality>(quality));
+        graphics.drawImageTransformed(image, transform, texture->isAlphaOnly());
+    }
+
+    void drawString(VZGraphics::Text const& text)
+    {
+        if (textOutlines) {
+            // Every tile replays the whole recording. Skip distant labels before doing any layout,
+            // leaving room for glyphs that extend past the text area.
+            auto const margin = text.font.getHeight();
+            if (graphics.clipRegionIntersects(text.area.expanded(margin * text.font.getHorizontalScale(), margin).getSmallestIntegerContainer()))
+                drawOutline(text, {});
+            return;
+        }
+
+        graphics.setFont(text.font);
+        graphics.drawText(text.text, text.area, text.justification, text.useEllipsis);
+    }
+
+    void drawGlyphRun(VZGraphics::GlyphRun const& run, AffineTransform const& transform)
+    {
+        if (textOutlines) {
+            drawOutline(run, transform);
+            return;
+        }
+
+        graphics.setFont(run.font);
+        graphics.getInternalContext().drawGlyphs({ run.numbers.data(), run.numbers.size() }, { run.positions.data(), run.positions.size() }, transform);
+    }
+
+    // For drawDashes()
+    float getPixelScale() const
+    {
+        return graphics.getInternalContext().getPhysicalPixelScaleFactor();
+    }
+
+    void setFill(FillType const& fill)
+    {
+        graphics.setFillType(fill);
+    }
+
+    void strokeDashes(Path const& path, float const width, float const dashLength, float const gapLength)
+    {
+        float const lengths[] = { 0.0f, gapLength * 0.5f, dashLength, gapLength * 0.5f };
+        Path dashes;
+        PathStrokeType(width, PathStrokeType::curved, PathStrokeType::rounded).createDashedStroke(dashes, path, lengths, 4, {}, getPixelScale());
+        graphics.fillPath(dashes);
+    }
+
+private:
+    // JUCE uses less memory and time for a shape if the clip region is small. Returns false if you can't see the shape at all
+    bool clipToShape(Rectangle<float> const area)
+    {
+        return graphics.reduceClipRegion(area.getSmallestIntegerContainer());
+    }
+
+    // JUCE calculates the whole outline before it looks at the clip region. Sharp corners can stick out by about 3 times the thickness
+    bool canSeeOutline(Rectangle<float> const area, float const thickness) const
+    {
+        return graphics.clipRegionIntersects(area.expanded(thickness * 4.0f).getSmallestIntegerContainer());
+    }
+
+    void drawOutline(auto const& text, AffineTransform const& transform)
+    {
+        if (graphics.isClipEmpty())
+            return;
+
+        auto const& [outline, images] = textOutlines->get(text);
+        Graphics::ScopedSaveState const state(graphics);
+        for (auto const& [shape, position] : images)
+            graphics.drawImageTransformed(shape->image, RectanglePlacement(RectanglePlacement::stretchToFit).getTransformToFit(shape->image.getBounds().toFloat(), shape->imageArea).followedBy(position).followedBy(transform));
+        if (clipToShape(outline.getBoundsTransformed(transform)))
+            graphics.fillPath(outline, transform);
+    }
+
+    void setFill(FillType fill, AffineTransform const& transform, float const opacity)
+    {
+        fill.transform = transform;
+        fill.setOpacity(opacity);
+        graphics.setFillType(fill);
+    }
+
+    static Path getRoundedRectangle(Rectangle<float> const area, float const radius)
+    {
+        Path path;
+        if (radius > 0.0f)
+            path.addRoundedRectangle(area, radius);
+        else
+            path.addRectangle(area);
+        return path;
+    }
+
+    Graphics& graphics;
+    VZTextOutlines* const textOutlines;
+};
+
+// Draws with JUCE's software renderer on a few threads, in tiles that the message thread shows when all of them are finished
+class VZThreadedRenderer final : private AsyncUpdater {
+public:
+    // Calls the function on the message thread when there is something new to show, with the time it took in milliseconds
+    explicit VZThreadedRenderer(std::function<void(double)> onFinish)
+        : finished(std::move(onFinish))
+    {
+    }
+
+    ~VZThreadedRenderer() override
+    {
+        pool.removeAllJobs(true, -1);
+        cancelPendingUpdate();
+    }
+
+    bool isBusy() const
+    {
+        return !newTiles.empty();
+    }
+
+    Rectangle<int> getBounds() const
+    {
+        return bounds;
+    }
+
+    // Everything is in physical pixels. The graphics have to stay the same until it's finished
+    void draw(VZGraphics const& graphics, float const scale, Rectangle<int> const newBounds, std::vector<Rectangle<int>> const& damage)
+    {
+        jassert(!isBusy() && (newBounds == bounds || damage.front() == newBounds));
+        bounds = newBounds;
+
+        // With smaller tiles, too many shapes have to be drawn more than once
+        auto const tileSize = static_cast<int>(std::lrint(512 * scale));
+        for (int y = 0; y < bounds.getHeight(); y += tileSize) {
+            for (int x = 0; x < bounds.getWidth(); x += tileSize) {
+                Tile tile { .bounds = Rectangle<int>(x, y, tileSize, tileSize).getIntersection(bounds) };
+                for (auto const& area : damage)
+                    tile.damage.add(area.getIntersection(tile.bounds));
+                if (tile.damage.isEmpty())
+                    continue;
+
+                // Keep the pixels that don't change
+                auto const old = std::ranges::find(tiles, tile.bounds, &Tile::bounds);
+                if (old != tiles.end() && !tile.damage.containsRectangle(tile.bounds))
+                    tile.image = old->image;
+                newTiles.push_back(std::move(tile));
+            }
+        }
+
+        textOutlines.beginFrame();
+        nextTile = 0;
+        auto const numJobs = std::min(pool.getNumThreads(), static_cast<int>(newTiles.size()));
+        numActiveJobs = numJobs;
+        auto const startTime = std::chrono::steady_clock::now();
+        for (int i = 0; i < numJobs; i++) {
+            pool.addJob([this, &graphics, scale, startTime] {
+                for (size_t tile = nextTile++; tile < newTiles.size(); tile = nextTile++)
+                    drawTile(newTiles[tile], graphics, scale);
+                if (--numActiveJobs == 0) {
+                    renderTime = getMillisecondsSince(startTime);
+                    triggerAsyncUpdate();
+                }
+            });
+        }
+    }
+
+    // Shows the last finished tiles, in physical pixels
+    void paint(Graphics& g) const
+    {
+        g.setImageResamplingQuality(Graphics::lowResamplingQuality);
+        for (auto const& tile : tiles)
+            if (g.clipRegionIntersects(tile.bounds))
+                g.drawImageAt(tile.image, tile.bounds.getX(), tile.bounds.getY());
+    }
+
+private:
+    struct Tile {
+        Rectangle<int> bounds;
+        RectangleList<int> damage;
+        Image image;
+    };
+
+    void drawTile(Tile& tile, VZGraphics const& graphics, float const scale)
+    {
+        tile.image = tile.image.isValid() ? tile.image.createCopy() : Image(Image::ARGB, tile.bounds.getWidth(), tile.bounds.getHeight(), true, SoftwareImageType());
+
+        auto const origin = -tile.bounds.getPosition();
+        tile.damage.offsetAll(origin);
+        LowLevelGraphicsSoftwareRenderer context(tile.image, origin, tile.damage);
+        Graphics g(context);
+        g.addTransform(AffineTransform::scale(scale));
+        VZFallbackRenderer(g, &textOutlines).draw(graphics);
+    }
+
+    void handleAsyncUpdate() override
+    {
+        std::erase_if(tiles, [this](Tile const& tile) {
+            return !bounds.contains(tile.bounds) || std::ranges::any_of(newTiles, [&](Tile const& newTile) { return newTile.bounds.intersects(tile.bounds); });
+        });
+        std::ranges::move(newTiles, std::back_inserter(tiles));
+        newTiles.clear();
+        finished(renderTime);
+    }
+
+    std::function<void(double)> const finished;
+    double renderTime = 0.0;
+    Rectangle<int> bounds;
+    std::vector<Tile> tiles, newTiles; // on the screen, and the ones that are being drawn
+    VZTextOutlines textOutlines;
+    std::atomic<size_t> nextTile = 0;
+    std::atomic<int> numActiveJobs = 0;
+    ThreadPool pool { ThreadPoolOptions().withThreadName("Vezel Software Renderer").withNumberOfThreads(std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 4)) };
+};

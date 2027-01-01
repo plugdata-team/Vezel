@@ -1,9 +1,6 @@
-/*
- // Copyright (c) 2026 Timothy Schoen
- // For information on usage and redistribution, and for a DISCLAIMER OF ALL
- // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
- */
+#include "vezel_juce.cpp"
 
+#if JUCE_MAC || JUCE_IOS
 // JUCE can't read the outlines of some system fonts, for example PingFang
 static juce::Path getSystemOutline(juce::Typeface const& typeface, int const glyph)
 {
@@ -37,3 +34,4 @@ static juce::Path getSystemOutline(juce::Typeface const& typeface, int const gly
     }
     return outline;
 }
+#endif

@@ -1,32 +1,25 @@
 #include "vezel.h"
 
-#if VEZEL_GL
-#    include <juce_opengl/juce_opengl.h>
-#endif
-
-#if JUCE_MAC || JUCE_IOS
-// These come after the OpenGL headers of JUCE, because Apple has its own version of those. It also has another Point and Component
-#    define Point CarbonDummyPointName
-#    define Component CarbonDummyCompName
-#    import <CoreText/CoreText.h>
+#if VEZEL_METAL
 #    import <Foundation/Foundation.h>
 #    import <Metal/Metal.h>
 #    import <QuartzCore/CAMetalLayer.h>
 #    import <objc/runtime.h>
-#    if JUCE_MAC
-#        import <AppKit/AppKit.h>
-#    else
-#        import <UIKit/UIKit.h>
-#    endif
-#    undef Point
-#    undef Component
 #endif
 
-using namespace juce;
-
-JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wsign-conversion", "-Wfloat-conversion", "-Wfloat-equal", "-Wshadow", "-Wswitch-enum")
-#if JUCE_CLANG
-JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wimplicit-int-float-conversion", "-Wimplicit-float-conversion", "-Wnullable-to-nonnull-conversion", "-Wgnu-statement-expression", "-Wdeprecated-anon-enum-enum-conversion")
+#ifdef __GNUC__
+#    pragma GCC diagnostic ignored "-Wsign-conversion"
+#    pragma GCC diagnostic ignored "-Wfloat-conversion"
+#    pragma GCC diagnostic ignored "-Wfloat-equal"
+#    pragma GCC diagnostic ignored "-Wshadow"
+#    pragma GCC diagnostic ignored "-Wswitch-enum"
+#endif
+#ifdef __clang__
+#    pragma clang diagnostic ignored "-Wimplicit-int-float-conversion"
+#    pragma clang diagnostic ignored "-Wimplicit-float-conversion"
+#    pragma clang diagnostic ignored "-Wnullable-to-nonnull-conversion"
+#    pragma clang diagnostic ignored "-Wgnu-statement-expression"
+#    pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"
 #endif
 
 // These aren't separate files to the compiler, so each of them can use everything above it
@@ -34,19 +27,19 @@ JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wimplicit-int-float-conversion", "-Wimplic
 #include "source/VZShaders.cpp"
 #include "source/VZShader.cpp"
 #include "source/VZRenderer.cpp"
-#include "source/VZGraphicsContext.cpp"
-#include "source/VZSoftwareRenderers.cpp"
+#include "source/VZSVGRenderer.cpp"
 #include "source/VZGraphics.cpp"
-#include "source/VZSurface.cpp"
 
 #if VEZEL_GL
 #    include "source/VZBackendGL.cpp"
 #endif
 
-#if JUCE_MAC || JUCE_IOS
-#    include "source/VZSystemOutlines.mm"
-#endif
-
 #if VEZEL_METAL
 #    include "source/VZBackendMetal.mm"
+#endif
+
+#if !JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
+#    include "source/VZTypes.cpp"
+#    include "source/VZFonts.cpp"
+#    include "source/VZContext.cpp"
 #endif

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <vezel/vezel.h>
+#include <vezel_juce/vezel_juce.h>
 
 // The shaders that used to be built in for plugdata, as an example of what you can do with VZShader.
 // GLSL and Metal are similar enough that one source works for both

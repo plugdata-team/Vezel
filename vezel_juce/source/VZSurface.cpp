@@ -4,6 +4,14 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <mutex>
+#include <optional>
+#include <random>
+
 // Only plugdata's version of JUCE has this flag
 template<typename Peer>
 static bool skipsCoreGraphics(Peer const& peer)
@@ -13,6 +21,43 @@ static bool skipsCoreGraphics(Peer const& peer)
     else
         return false;
 }
+
+// Shows what a backend draws on top of a component, and runs the render thread, until it gets deleted
+class VZBackendContext {
+public:
+    // These get called on the render thread. OpenGL also uses the message thread at times, but never both at once
+    struct Callbacks {
+        virtual ~Callbacks() = default;
+
+        // The backend is nullptr if this system doesn't support it, that can also come from the message thread
+        virtual void contextCreated(std::unique_ptr<VZBackend> backend) = 0;
+
+        // The scale is the number of physical pixels per logical pixel. With alwaysPresent, the last frame has to be presented
+        // again if there's no new one
+        virtual void renderFrame(float scale, bool alwaysPresent) = 0;
+
+        // The backend has to be deleted before this returns. The context can be created again later, for example in another window
+        virtual void contextClosing() = 0;
+    };
+
+#if VEZEL_METAL
+    static std::unique_ptr<VZBackendContext> createMetal(Component& component, Callbacks& callbacks);
+#endif
+#if VEZEL_GL
+    static std::unique_ptr<VZBackendContext> createGL(Component& component, Callbacks& callbacks);
+#endif
+
+    virtual ~VZBackendContext() = default;
+
+    // Calls renderFrame() for the next refresh of the screen
+    virtual void triggerRender() = 0;
+
+    // Only for the message thread, returns 0 if it isn't known yet
+    virtual float getScale() = 0;
+
+    // Only for the message thread
+    virtual void setVsyncEnabled(bool shouldBeEnabled) = 0;
+};
 
 struct VZSurface::Impl final : private VZBackendContext::Callbacks
     , private AsyncUpdater
@@ -89,8 +134,8 @@ struct VZSurface::Impl final : private VZBackendContext::Callbacks
 
     void resized()
     {
-        logicalWidth.store(jmax(1, surface.getWidth()));
-        logicalHeight.store(jmax(1, surface.getHeight()));
+        logicalWidth.store(std::max(1, surface.getWidth()));
+        logicalHeight.store(std::max(1, surface.getHeight()));
         invalidateAll();
     }
 
@@ -121,7 +166,8 @@ struct VZSurface::Impl final : private VZBackendContext::Callbacks
 
         // Uses the scale of the screen, because components can have cached images that only fit one scale
         auto const scale = getRenderScale();
-        Image image(Image::RGB, jmax(1, roundToInt(logicalArea.getWidth() * scale)), jmax(1, roundToInt(logicalArea.getHeight() * scale)), false, SoftwareImageType());
+        auto const size = getPixelSize(logicalArea.getWidth(), logicalArea.getHeight(), scale);
+        Image image(Image::RGB, size.getWidth(), size.getHeight(), false, SoftwareImageType());
         {
             Graphics g(image);
             g.addTransform(AffineTransform::scale(scale));
@@ -183,6 +229,11 @@ private:
         }
     };
 
+    static Rectangle<int> getPixelSize(int const width, int const height, float const scale)
+    {
+        return { std::max(1, static_cast<int>(std::lrint(width * scale))), std::max(1, static_cast<int>(std::lrint(height * scale))) };
+    }
+
     void addInvalidArea(Rectangle<int> const area)
     {
         addInvalidArea(area, invalidAreas);
@@ -195,7 +246,7 @@ private:
 
     std::unique_ptr<Frame> takeUnusedFrame()
     {
-        ScopedLock const lock(frameLock);
+        std::scoped_lock const lock(frameLock);
         if (unusedFrames.empty())
             return std::unique_ptr<Frame>(new Frame { .graphics = VZGraphics(*graphicsContext) });
 
@@ -262,14 +313,14 @@ private:
 
     std::unique_ptr<Frame> takePendingFrame()
     {
-        ScopedLock const lock(frameLock);
+        std::scoped_lock const lock(frameLock);
         return std::move(pendingFrame);
     }
 
     void recycle(std::unique_ptr<Frame> frame)
     {
         if (frame) {
-            ScopedLock const lock(frameLock);
+            std::scoped_lock const lock(frameLock);
             unusedFrames.push_back(std::move(frame));
         }
     }
@@ -310,10 +361,10 @@ private:
         {
             Graphics::ScopedSaveState const state(g);
             if (g.reduceClipRegion(area)) {
-                auto const startTime = Time::getMillisecondCounterHiRes();
+                auto const startTime = std::chrono::steady_clock::now();
                 drawWithJUCE(g);
                 if (!isThreaded())
-                    frameTimeOverlay.addFrame(Time::getMillisecondCounterHiRes() - startTime);
+                    frameTimeOverlay.addFrame(getMillisecondsSince(startTime));
             }
         }
         {
@@ -405,21 +456,21 @@ private:
         if (usesJUCE() ? !prepareJUCE(bounds) : !prepareGPU())
             return;
 
-        auto deviceBounds = Rectangle<int>(jmax(1, roundToInt(bounds.getWidth() * frameScale)), jmax(1, roundToInt(bounds.getHeight() * frameScale)));
+        auto deviceBounds = getPixelSize(bounds.getWidth(), bounds.getHeight(), frameScale);
         {
-            ScopedLock const lock(frameLock);
+            std::scoped_lock const lock(frameLock);
             if (windowSize.bounds == bounds && windowSize.scale == frameScale)
                 deviceBounds = windowSize.deviceBounds;
         }
         // The GPU stretches everything to whole pixels, but the threads don't
         auto const toDevice = isThreaded() ? AffineTransform::scale(frameScale) : AffineTransform::scale(static_cast<float>(deviceBounds.getWidth()) / bounds.getWidth(), static_cast<float>(deviceBounds.getHeight()) / bounds.getHeight());
 
-        auto const prepareStartMs = Time::getMillisecondCounterHiRes();
+        auto const prepareStart = std::chrono::steady_clock::now();
 
         auto newDamage = invalidAreas;
         {
             // If the last frame wasn't drawn yet, the new one replaces it, so it needs to draw the same area
-            ScopedLock const lock(frameLock);
+            std::scoped_lock const lock(frameLock);
             if (pendingFrame)
                 for (auto const& area : pendingFrame->undrawnDamage)
                     addInvalidArea(area);
@@ -455,7 +506,8 @@ private:
         frame->damage = std::move(damage);
 
         graphicsContext->beginFrame(frame->graphics, frameScale, std::move(visibleAreas));
-        Graphics g(*graphicsContext);
+        VZLowLevelGraphicsContext juceContext(frame->graphics);
+        Graphics g(juceContext);
         g.reduceClipRegion(bounds);
 
         // Erases the last frame, because the component might not cover it. A transparent window has to stay transparent
@@ -463,22 +515,21 @@ private:
             if (usesJUCE() || surface.getTopLevelComponent()->isOpaque()) {
                 g.fillAll(Colour(backgroundColour.load()).withAlpha(1.0f));
             } else if (!frame->isComplete()) {
-                graphicsContext->saveState();
-                graphicsContext->setImageBlendMode(BlendMode::source);
-                graphicsContext->drawImage(transparentImage, AffineTransform::scale(bounds.toFloat().getWidth(), bounds.toFloat().getHeight()));
-                graphicsContext->restoreState();
+                VZGraphics::ScopedSaveState const state(frame->graphics);
+                frame->graphics.add(VZGraphics::DrawCall::SetBlendMode, VZBlendMode::source);
+                frame->graphics.drawImage(transparentImage, bounds.withZeroOrigin().toFloat());
             }
         }
 
         target->paintEntireComponent(g, false);
 
 #if VEZEL_REPAINT_DEBUG
-        static Random rng;
-        g.fillAll(Colour(static_cast<uint8>(rng.nextInt(255)), static_cast<uint8>(rng.nextInt(255)), static_cast<uint8>(rng.nextInt(255)), static_cast<uint8>(0x50)));
+        static std::minstd_rand random;
+        g.fillAll(Colour(static_cast<uint32_t>(0x50000000 | (random() & 0xffffff))));
 #endif
 
         if (frameTimeOverlay.isVisible())
-            frameTimeOverlay.setPrepareTime(Time::getMillisecondCounterHiRes() - prepareStartMs);
+            frameTimeOverlay.setPrepareTime(getMillisecondsSince(prepareStart));
 
         if (threadedRenderer) {
             threadedFrame = std::move(frame);
@@ -487,7 +538,7 @@ private:
         }
 
         {
-            ScopedLock const lock(frameLock);
+            std::scoped_lock const lock(frameLock);
             // If the render thread took the last frame while we were painting, the next one doesn't have to draw its area again
             frame->undrawnDamage = pendingFrame ? frame->damage : std::move(newDamage);
             if (pendingFrame)
@@ -502,11 +553,11 @@ private:
     {
 #if VEZEL_METAL
         if (getCurrentRenderer() == RendererType::VezelMetal)
-            return VZBackend::createMetalContext(surface, *this);
+            return VZBackendContext::createMetal(surface, *this);
 #endif
 #if VEZEL_GL
         if (getCurrentRenderer() == RendererType::VezelGL)
-            return VZBackend::createGLContext(surface, *this);
+            return VZBackendContext::createGL(surface, *this);
 #endif
         return nullptr;
     }
@@ -521,7 +572,7 @@ private:
                 return;
 
             auto& impl = *_this->impl;
-            Logger::writeToLog("Vezel: could not initialise " + String(getRendererName(impl.getCurrentRenderer())));
+            writeToLog(std::string("Vezel: could not initialise ") + getRendererName(impl.getCurrentRenderer()));
             impl.releaseContext();
             impl.renderers.erase(impl.renderers.begin());
             impl.invalidateAll();
@@ -566,7 +617,7 @@ private:
         auto& backend = currentRenderer->getBackend();
         auto viewBounds = backend.getWindowBounds();
         if (viewBounds.isEmpty())
-            viewBounds = { jmax(1, roundToInt(logicalWidth.load() * scale)), jmax(1, roundToInt(logicalHeight.load() * scale)) };
+            viewBounds = getPixelSize(logicalWidth.load(), logicalHeight.load(), scale);
         auto const viewWidth = viewBounds.getWidth(), viewHeight = viewBounds.getHeight();
 
         // In this order, because the frame can only use textures that were created before it was finished
@@ -579,7 +630,7 @@ private:
             auto const isCreated = canFill && backend.createFramebuffer(viewWidth, viewHeight);
             if (!isCreated) {
                 if (frame) {
-                    ScopedLock const lock(frameLock);
+                    std::scoped_lock const lock(frameLock);
                     windowSize = { frame->bounds, viewBounds, scale };
                 }
                 recycle(std::move(frame));
@@ -607,14 +658,14 @@ private:
                 backend.beginTimer();
             }
 
-            auto const startTime = Time::getMillisecondCounterHiRes();
+            auto const startTime = std::chrono::steady_clock::now();
             currentRenderer->beginFrame(static_cast<float>(frame->bounds.getWidth()), static_cast<float>(frame->bounds.getHeight()), frame->scale, frame->isComplete(), frame->deviceDamage);
             currentRenderer->draw(frame->graphics);
             currentRenderer->endFrame();
             recycle(std::move(frame));
             if (showFrameTimes) {
                 backend.endTimer();
-                frameTimeOverlay.addFrame(Time::getMillisecondCounterHiRes() - startTime);
+                frameTimeOverlay.addFrame(getMillisecondsSince(startTime));
                 drawFrameTimeOverlay(viewWidth, viewHeight, scale);
             }
         } else if (!alwaysPresent) {
@@ -654,37 +705,37 @@ private:
 
         void clear()
         {
-            ScopedLock const sl(lock);
+            std::scoped_lock const sl(lock);
             timings = {};
         }
 
         // How long it took to draw a frame, in milliseconds
         void addFrame(double const time)
         {
-            ScopedLock const sl(lock);
+            std::scoped_lock const sl(lock);
             timings.render[timings.numFrames++ % historySize] = static_cast<float>(time);
         }
 
         // How long the message thread took to record the last frame
         void setPrepareTime(double const time)
         {
-            ScopedLock const sl(lock);
+            std::scoped_lock const sl(lock);
             timings.prepare = time;
         }
 
         void setGpuTime(double const time)
         {
-            ScopedLock const sl(lock);
+            std::scoped_lock const sl(lock);
             timings.gpu = time;
         }
 
         void draw(VZGraphics& g, Rectangle<int> const area, RendererType const type) const
         {
             auto const t = [this] {
-                ScopedLock const sl(lock);
+                std::scoped_lock const sl(lock);
                 return timings;
             }();
-            auto const numTimes = static_cast<int>(std::min<uint64>(t.numFrames, historySize));
+            auto const numTimes = static_cast<int>(std::min<uint64_t>(t.numFrames, historySize));
             if (numTimes == 0)
                 return;
 
@@ -704,7 +755,7 @@ private:
                 g.drawText(value, row, Justification::centredRight, false);
             };
             auto const milliseconds = [](double const time) { return String(time, 2) + " ms"; };
-            auto const percentage = [&t](double const time) { return t.refresh > 0.0 ? String(roundToInt(time / t.refresh * 100.0)) + "%" : String("-"); };
+            auto const percentage = [&t](double const time) { return t.refresh > 0.0 ? String(std::lrint(time / t.refresh * 100.0)) + "%" : String("-"); };
             auto const framesPerSecond = [](double const time) { return time > 0.0 ? String(1000.0 / time, 1) + " fps" : String("-"); };
 
             drawRow("Backend", getRendererName(type));
@@ -751,7 +802,7 @@ private:
             if (interval <= 0.0 || interval > 200.0)
                 return;
 
-            ScopedLock const sl(lock);
+            std::scoped_lock const sl(lock);
             timings.refresh = timings.refresh > 0.0 ? timings.refresh * 0.9 + interval * 0.1 : interval;
         }
 
@@ -759,14 +810,14 @@ private:
 
         struct Timings {
             std::array<float, historySize> render {}; // the last ones, in a circle
-            uint64 numFrames = 0;
+            uint64_t numFrames = 0;
             double refresh = 0.0;
             std::optional<double> prepare, gpu; // not every renderer has these
         };
 
         Component& surface;
         std::atomic<bool> visible { false };
-        CriticalSection lock;
+        mutable std::mutex lock;
         Timings timings;
         double lastVBlank = 0.0;
         VBlankAttachment vblank;
@@ -802,7 +853,7 @@ private:
 
     // There are at most three frames: the one that the message thread draws, the pending one, and the one on the render thread.
     // If the message thread is faster, a new frame replaces the pending one. Only the message thread clears frames
-    CriticalSection frameLock;
+    std::mutex frameLock;
     std::unique_ptr<Frame> pendingFrame;
     std::vector<std::unique_ptr<Frame>> unusedFrames;
     std::unique_ptr<Frame> threadedFrame; // the one that threadedRenderer is busy with
@@ -820,7 +871,7 @@ private:
     // Copies for the render thread, which can't use the component itself
     std::atomic<int> logicalWidth { 1 };
     std::atomic<int> logicalHeight { 1 };
-    std::atomic<uint32> backgroundColour { 0xff000000 };
+    std::atomic<uint32_t> backgroundColour { 0xff000000 };
 
     FrameTimeOverlay frameTimeOverlay { surface };
     Rectangle<int> repaintedArea; // without the overlay, if JUCE paints
@@ -941,4 +992,90 @@ void VZSurface::parentHierarchyChanged()
 void VZSurface::lookAndFeelChanged()
 {
     impl->invalidateAll();
+}
+
+VZComponentPainter::VZComponentPainter(Component& componentToDraw, Caching const cachingMode, DrawFunction draw)
+    : component(componentToDraw)
+    , caching(cachingMode)
+    , drawFunction(std::move(draw))
+{
+}
+
+void VZComponentPainter::paint(Graphics& g)
+{
+    // Snapshots of the component use another kind of context
+    auto* vz = VZGraphics::from(g);
+    if (!vz && !drawFunction) {
+        component.paintEntireComponent(g, false);
+        return;
+    }
+
+    auto const alpha = component.getAlpha();
+    if (alpha < 1.0f)
+        g.beginTransparencyLayer(alpha);
+
+    if (vz)
+        draw(*vz);
+    else
+        VZGraphics::draw(g, drawFunction);
+
+    if (alpha < 1.0f)
+        g.endTransparencyLayer();
+}
+
+bool VZComponentPainter::invalidate(Rectangle<int> const&)
+{
+    return invalidateAll();
+}
+
+bool VZComponentPainter::invalidateAll()
+{
+    releaseResources();
+    return true;
+}
+
+void VZComponentPainter::releaseResources()
+{
+    recording = nullptr;
+    recordedScale = 0.0f;
+}
+
+void VZComponentPainter::drawUncached(VZGraphics& g)
+{
+    if (drawFunction)
+        drawFunction(g);
+    else
+        g.drawComponent(component);
+}
+
+void VZComponentPainter::draw(VZGraphics& g)
+{
+    // Without a renderer it isn't drawn on the GPU, for example when exporting an SVG
+    auto const& renderer = g.context.getRenderer();
+    if (caching == NoCaching || !renderer) {
+        VZGraphics::ScopedSaveState const state(g);
+        drawUncached(g);
+        return;
+    }
+
+    // A repaint sets recordedScale to 0, so that makes the recording invalid as well
+    auto const scale = g.getPhysicalPixelScaleFactor();
+    auto const isRecordingValid = recordedScale == scale && recordedRenderer.lock() == renderer;
+    if (!isRecordingValid) {
+        // Set these before recording, otherwise a repaint() while drawing gets lost
+        recordedScale = scale;
+        recordedRenderer = renderer;
+
+        // Isn't affected by the current state
+        auto const newRecording = std::make_shared<VZGraphics>(g.context);
+        newRecording->canMove = true;
+        newRecording->saveState();
+        newRecording->setColour(Colours::black);
+        drawUncached(*newRecording);
+        newRecording->restoreState();
+        newRecording->states = {}; // only needed while drawing
+        recording = newRecording;
+    }
+
+    g.addDraw(g.getClipBounds().toFloat(), VZGraphics::DrawCall::DrawRecording, recording);
 }

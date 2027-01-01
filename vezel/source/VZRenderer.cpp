@@ -25,7 +25,7 @@ public:
     void runTasks();
 
     // Only draws inside of these areas, in physical pixels
-    void beginFrame(float width, float height, float pixelRatio, bool clear, std::vector<juce::Rectangle<int>> areas);
+    void beginFrame(float width, float height, float pixelRatio, bool clear, std::vector<VZRectangle<int>> areas);
     void endFrame();
 
     void draw(VZGraphics const& graphics);
@@ -45,43 +45,40 @@ public:
     }
 
     // Turns the curves into lines
-    void flatten(juce::Path const& path, juce::AffineTransform const& transform)
+    void flatten(VZPath const& path, VZTransform const& transform)
     {
         points.clear();
         subpaths.clear();
 
-        for (juce::Path::Iterator i(path); i.next();) {
+        auto const getPoint = [&](float const x, float const y) { return Point(x, y).transformedBy(transform); };
+        for (VZPath::Iterator i(path); i.next();) {
             // After the end of a closed subpath, a line continues from its last point, like in JUCE
-            if (i.elementType != juce::Path::Iterator::startNewSubPath && i.elementType != juce::Path::Iterator::closePath && !subpaths.empty() && subpaths.back().closed) {
+            if (i.elementType != VZPath::Iterator::startNewSubPath && i.elementType != VZPath::Iterator::closePath && !subpaths.empty() && subpaths.back().closed) {
                 auto const start = points.back();
                 subpaths.push_back({ .first = points.size() });
                 addPoint(start);
             }
 
             switch (i.elementType) {
-            case juce::Path::Iterator::startNewSubPath:
-                transform.transformPoint(i.x1, i.y1);
+            case VZPath::Iterator::startNewSubPath:
                 subpaths.push_back({ .first = points.size() });
-                addPoint({ i.x1, i.y1 });
+                addPoint(getPoint(i.x1, i.y1));
                 break;
-            case juce::Path::Iterator::lineTo:
-                transform.transformPoint(i.x1, i.y1);
-                addPoint({ i.x1, i.y1 });
+            case VZPath::Iterator::lineTo:
+                addPoint(getPoint(i.x1, i.y1));
                 break;
-            case juce::Path::Iterator::quadraticTo:
-                transform.transformPoints(i.x1, i.y1, i.x2, i.y2);
+            case VZPath::Iterator::quadraticTo:
                 if (!points.empty()) {
                     // Turns into a cubic curve
-                    Point const start = points.back(), control(i.x1, i.y1), end(i.x2, i.y2);
+                    Point const start = points.back(), control = getPoint(i.x1, i.y1), end = getPoint(i.x2, i.y2);
                     addBezier(start, start + (control - start) * (2.0f / 3.0f), end + (control - end) * (2.0f / 3.0f), end);
                 }
                 break;
-            case juce::Path::Iterator::cubicTo:
-                transform.transformPoints(i.x1, i.y1, i.x2, i.y2, i.x3, i.y3);
+            case VZPath::Iterator::cubicTo:
                 if (!points.empty())
-                    addBezier(points.back(), { i.x1, i.y1 }, { i.x2, i.y2 }, { i.x3, i.y3 });
+                    addBezier(points.back(), getPoint(i.x1, i.y1), getPoint(i.x2, i.y2), getPoint(i.x3, i.y3));
                 break;
-            case juce::Path::Iterator::closePath:
+            case VZPath::Iterator::closePath:
                 if (!subpaths.empty())
                     subpaths.back().closed = true;
                 break;
@@ -99,17 +96,17 @@ public:
     //               2
     //
     // `width` is half of the line. Pixels can be up to 2 wide, that's only important for transparent lines
-    void makeLine(float const width, juce::PathStrokeType const& type, bool const isTransparent)
+    void makeLine(float const width, VZStroke const& stroke, bool const isTransparent)
     {
         line.clear();
         crossesItself = isTransparent && canCrossItself(width + 1.0f);
 
-        auto const isRound = type.getJointStyle() == juce::PathStrokeType::curved;
+        auto const isRound = stroke.joint == VZStroke::curved;
         auto const numWedges = static_cast<int>(std::ceil(std::min(256.0f, pi / (std::acos(width / (width + tolerance)) * 2.0f)))); // of half a circle, a part has two of them
 
         // Below this angle, all types of corners look the same. That's about 16 degrees, or less for wide lines
         auto const cosine = width / (width + tolerance * 0.5f);
-        auto const straight = type.getJointStyle() == juce::PathStrokeType::mitered ? 0.96f : std::max(0.96f, 2.0f * cosine * cosine - 1.0f);
+        auto const straight = stroke.joint == VZStroke::mitered ? 0.96f : std::max(0.96f, 2.0f * cosine * cosine - 1.0f);
 
         for (auto const& subpath : subpaths) {
             auto const corners = getPoints(subpath);
@@ -149,7 +146,7 @@ public:
                 addParts(first + i, 0.0f, std::max(1, static_cast<int>(std::ceil(angle / pi * static_cast<float>(numWedges) * 0.5f))), true);
             }
             if (!subpath.closed) {
-                auto const isRoundCap = type.getEndStyle() == juce::PathStrokeType::rounded;
+                auto const isRoundCap = stroke.cap == VZStroke::rounded;
                 auto const count = isRoundCap ? (numWedges + 1) / 2 : 1;
                 addParts(first, VZLineFlags::Start, count, isRoundCap);
                 addParts(first + n - 1, VZLineFlags::End, count, isRoundCap);
@@ -158,17 +155,17 @@ public:
     }
 
     // The outline of the lines for a fill, without holes in wide bends. `width` is half of the line
-    juce::Path getOutline(float const width, juce::PathStrokeType const& type) const
+    VZPath getOutline(float const width, VZStroke const& stroke) const
     {
         constexpr float maxError = 0.1f;
-        auto const joint = type.getJointStyle();
-        auto const cap = type.getEndStyle();
+        auto const joint = stroke.joint;
+        auto const cap = stroke.cap;
         auto const maxAngle = std::max(0.01f, 2.0f * std::acos(std::max(0.0f, 1.0f - maxError / width))); // for one line of a round corner
 
         // If a corner is almost straight, all types look the same
-        auto const miterLimit = std::max(1.0f + maxError / width, joint == juce::PathStrokeType::mitered ? getMiterLimit(type) : 0.0f);
+        auto const miterLimit = std::max(1.0f + maxError / width, joint == VZStroke::mitered ? stroke.miterLimit : 0.0f);
 
-        juce::Path outline;
+        VZPath outline;
         auto isNew = true;
         auto const add = [&](Point const p) {
             if (std::exchange(isNew, false))
@@ -200,7 +197,7 @@ public:
                 }
             } else if (cosine * miterLimit * miterLimit >= 2.0f) {
                 add(p + (n1 + n2) / cosine);
-            } else if (joint == juce::PathStrokeType::curved) {
+            } else if (joint == VZStroke::curved) {
                 addArc(p, d1, std::atan2(std::abs(cross), cosine - 1.0f)); // cross can be -0
             } else {
                 add(p + n1);
@@ -220,10 +217,10 @@ public:
 
                 if (!subpath.closed) {
                     auto const end = get(n - 1), direction = (end - get(n - 2)) / end.getDistanceFrom(get(n - 2));
-                    if (cap == juce::PathStrokeType::rounded) {
+                    if (cap == VZStroke::rounded) {
                         addArc(end, direction, pi);
                     } else {
-                        auto const middle = cap == juce::PathStrokeType::square ? end + direction * width : end;
+                        auto const middle = cap == VZStroke::square ? end + direction * width : end;
                         add(middle + getNormal(direction) * width);
                         add(middle - getNormal(direction) * width);
                     }
@@ -237,7 +234,7 @@ public:
         return outline;
     }
 
-    std::span<VZPoint const> getLine() const
+    std::span<VZPathPoint const> getLine() const
     {
         return line;
     }
@@ -267,7 +264,7 @@ public:
     }
 
 private:
-    using Point = juce::Point<float>;
+    using Point = VZPoint<float>;
 
     static constexpr auto pi = std::numbers::pi_v<float>;
 
@@ -320,7 +317,7 @@ private:
             while ((getCurvature() > maxCurvature && dt > 1) || t + dt > one) {
                 d1 = d1 * 0.5f - d2 * 0.125f + d3 * 0.0625f;
                 d2 = d2 * 0.25f - d3 * 0.125f;
-                d3 *= 0.125f;
+                d3 = d3 * 0.125f;
                 dt >>= 1;
             }
 
@@ -328,7 +325,7 @@ private:
             while (getCurvature() > 0.0f && getCurvature() < maxCurvature / 32.0f && dt < one && t + 2 * dt <= one) {
                 d1 = d1 * 2.0f + d2;
                 d2 = d2 * 4.0f + d3 * 4.0f;
-                d3 *= 8.0f;
+                d3 = d3 * 8.0f;
                 dt <<= 1;
             }
 
@@ -393,7 +390,7 @@ private:
 
     std::vector<Point> points;
     std::vector<Subpath> subpaths;
-    std::vector<VZPoint> line;
+    std::vector<VZPathPoint> line;
     VZBounds bounds;
     bool crossesItself = false;
     float const tolerance;
@@ -404,7 +401,7 @@ private:
 // This stays right wherever the path gets drawn, if pixels aren't larger than 1 in the coordinates after the transform
 class VZPathEncoder {
 public:
-    void encode(juce::Path const& path, juce::AffineTransform const& transform)
+    void encode(VZPath const& path, VZTransform const& transform)
     {
         curves.clear();
         numCells = numCellPoints = 0;
@@ -424,30 +421,30 @@ public:
             firstCurve = curves.size();
         };
 
-        for (juce::Path::Iterator i(path); i.next();) {
+        for (VZPath::Iterator i(path); i.next();) {
             auto const p1 = getPoint(i.x1, i.y1);
             switch (i.elementType) {
-            case juce::Path::Iterator::startNewSubPath:
+            case VZPath::Iterator::startNewSubPath:
                 finishSubpath();
                 start = last = p1;
                 break;
-            case juce::Path::Iterator::lineTo:
+            case VZPath::Iterator::lineTo:
                 addLine(last, p1);
                 last = p1;
                 break;
-            case juce::Path::Iterator::quadraticTo: {
+            case VZPath::Iterator::quadraticTo: {
                 auto const p2 = getPoint(i.x2, i.y2);
                 addCurve(last, p1, p2);
                 last = p2;
                 break;
             }
-            case juce::Path::Iterator::cubicTo: {
+            case VZPath::Iterator::cubicTo: {
                 auto const p2 = getPoint(i.x2, i.y2), p3 = getPoint(i.x3, i.y3);
                 addCubic(last, p1, p2, p3);
                 last = p3;
                 break;
             }
-            case juce::Path::Iterator::closePath:
+            case VZPath::Iterator::closePath:
                 finishSubpath();
                 last = start;
                 break;
@@ -457,13 +454,13 @@ public:
         makeCells();
     }
 
-    // See VZPoint
-    std::span<VZPoint const> getCurves() const
+    // See VZPathPoint
+    std::span<VZPathPoint const> getCurves() const
     {
         return std::span(cellPoints).first(numCellPoints);
     }
 
-    std::span<VZPoint const> getCells() const
+    std::span<VZPathPoint const> getCells() const
     {
         return std::span(cells).first(numCells * 2);
     }
@@ -485,7 +482,7 @@ public:
     }
 
 private:
-    using Point = juce::Point<float>;
+    using Point = VZPoint<float>;
 
     static constexpr float maxError = 0.05f; // of the curves
     static constexpr float margin = 0.51f; // half a pixel, with space for rounding errors
@@ -676,7 +673,7 @@ private:
         auto const addCell = [&](float const x1, float const x2, size_t const firstPoint, int const winding, bool const overlaps, bool const onlyLines) {
             if (winding == 0 && firstPoint == numCellPoints)
                 return;
-            auto const area = isSwapped ? VZPoint { y1, x1, y2, x2 } : VZPoint { x1, y1, x2, y2 };
+            auto const area = isSwapped ? VZPathPoint { y1, x1, y2, x2 } : VZPathPoint { x1, y1, x2, y2 };
             if (firstPoint == numCellPoints) {
                 innerCells.insert(innerCells.end(), { area, { 0.0f, 0.0f, static_cast<float>(winding), flags } });
                 innerArea += (x2 - x1) * (y2 - y1);
@@ -743,7 +740,7 @@ private:
     std::vector<Curve> curves;
     std::vector<Item> items; // in the order of the bands
     std::vector<uint32_t> bandEnds;
-    std::vector<VZPoint> cells, innerCells, cellPoints;
+    std::vector<VZPathPoint> cells, innerCells, cellPoints;
     float innerArea = 0.0f;
     size_t numCells = 0, numCellPoints = 0;
     VZBounds bounds;
@@ -754,7 +751,7 @@ private:
 // before this curve, the first of these parts, the number of parts in the curve, and the length of the whole line
 class VZWideLineEncoder {
 public:
-    void encode(juce::Path const& path, float const scale)
+    void encode(VZPath const& path, float const scale)
     {
         points.clear();
         bounds = {};
@@ -762,23 +759,23 @@ public:
         firstPoint = lastCurve = 0;
 
         Point start;
-        for (juce::Path::Iterator i(path); i.next();) {
+        for (VZPath::Iterator i(path); i.next();) {
             auto const p1 = Point(i.x1, i.y1) * scale, p2 = Point(i.x2, i.y2) * scale, p3 = Point(i.x3, i.y3) * scale;
             switch (i.elementType) {
-            case juce::Path::Iterator::startNewSubPath:
+            case VZPath::Iterator::startNewSubPath:
                 finishLine();
                 start = last = p1;
                 break;
-            case juce::Path::Iterator::lineTo:
+            case VZPath::Iterator::lineTo:
                 addCurve(last, last, p1, p1);
                 break;
-            case juce::Path::Iterator::quadraticTo:
+            case VZPath::Iterator::quadraticTo:
                 addCurve(last, last + (p1 - last) * (2.0f / 3.0f), p2 + (p1 - p2) * (2.0f / 3.0f), p2);
                 break;
-            case juce::Path::Iterator::cubicTo:
+            case VZPath::Iterator::cubicTo:
                 addCurve(last, p1, p2, p3);
                 break;
-            case juce::Path::Iterator::closePath:
+            case VZPath::Iterator::closePath:
                 addCurve(last, last, start, start);
                 break;
             }
@@ -787,7 +784,7 @@ public:
         finishLine();
     }
 
-    std::span<VZPoint const> getPoints() const
+    std::span<VZPathPoint const> getPoints() const
     {
         return points;
     }
@@ -800,7 +797,7 @@ public:
     float getMiter() const { return miter; } // the longest one, relative to the line width
 
 private:
-    using Point = juce::Point<float>;
+    using Point = VZPoint<float>;
 
     void finishLine()
     {
@@ -856,7 +853,7 @@ private:
         return 1.5f * (getPair(0.1834346425f, 0.3626837834f) + getPair(0.5255324099f, 0.3137066459f) + getPair(0.7966664774f, 0.2223810345f) + getPair(0.9602898565f, 0.1012285363f));
     }
 
-    std::vector<VZPoint> points;
+    std::vector<VZPathPoint> points;
     VZBounds bounds;
     Point last, lastDirection;
     size_t firstPoint = 0, lastCurve = 0; // of the current line
@@ -864,13 +861,13 @@ private:
 };
 
 // Unlike AffineTransform::getScaleFactor(), this also works if it's rotated
-static float getAverageScale(juce::AffineTransform const& t)
+static float getAverageScale(VZTransform const& t)
 {
     return (std::hypot(t.mat00, t.mat01) + std::hypot(t.mat10, t.mat11)) * 0.5f;
 }
 
 // Whether the scale isn't the same in every direction
-static bool isStretched(juce::AffineTransform const& t)
+static bool isStretched(VZTransform const& t)
 {
     auto const x = t.mat00 * t.mat00 + t.mat10 * t.mat10, y = t.mat01 * t.mat01 + t.mat11 * t.mat11;
     return std::max(std::abs(x - y), std::abs(t.mat00 * t.mat01 + t.mat10 * t.mat11)) > 0.02f * std::max(x, y);
@@ -896,7 +893,7 @@ public:
     // Valid until you get the next one
     struct Shape {
         VZGeometry const& geometry;
-        juce::AffineTransform transform; // to where the path is now
+        VZTransform transform; // to where the path is now
         bool crossesItself = false;
         float miter = 0.0f; // the longest one of a wide line
         float length = 0.0f; // only for lines that may cross themselves
@@ -908,7 +905,7 @@ public:
     }
 
     // All transforms in here go from the path to the view
-    Shape getFill(juce::Path const& path, uint64_t const pathHash, juce::AffineTransform const& transform, float const pixelRatio)
+    Shape getFill(VZPath const& path, uint64_t const pathHash, VZTransform const& transform, float const pixelRatio)
     {
         // How many pixels one unit has in the path
         auto const determinant = std::abs(transform.getDeterminant()) * pixelRatio;
@@ -916,46 +913,46 @@ public:
         auto const scaleY = getPowerOfTwo(determinant / std::hypot(transform.mat10, transform.mat00) * 1.01f);
 
         auto const& entry = findEntry(getHash(pathHash, std::array { 1.0f, scaleX, scaleY }), [&](Entry& e) {
-            saveFill(e, path, juce::AffineTransform::scale(scaleX, scaleY));
+            saveFill(e, path, VZTransform::scale(scaleX, scaleY));
         });
-        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(transform) };
+        return { .geometry = entry.geometry, .transform = VZTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(transform) };
     }
 
     // `width` is after the transform, which can't be stretched here. Corners would have another angle
-    Shape getLine(juce::Path const& path, juce::AffineTransform const& transform, float const pixelRatio, float const width, juce::PathStrokeType const& type, bool const isTransparent)
+    Shape getLine(VZPath const& path, VZTransform const& transform, float const pixelRatio, float const width, VZStroke const& stroke, bool const isTransparent)
     {
         auto const size = getAverageScale(transform), scale = getPowerOfTwo(size * pixelRatio * 1.98f);
 
         // The width only has to be about right, this is one of 8 steps between two powers of two
         auto const halfWidth = std::exp2(std::ceil(std::log2(width * 0.5f * scale / size) * 8.0f - 0.1f) * 0.125f);
-        auto const joint = static_cast<float>(type.getJointStyle()), cap = static_cast<float>(type.getEndStyle());
+        auto const joint = static_cast<float>(stroke.joint), cap = static_cast<float>(stroke.cap);
         auto const& entry = findEntry(getHash(getPathHash(path), std::array { isTransparent ? 3.0f : 2.0f, scale, halfWidth, joint, cap }), [&](Entry& e) {
-            lineEncoder.flatten(path, juce::AffineTransform::scale(scale));
-            lineEncoder.makeLine(halfWidth, type, isTransparent);
+            lineEncoder.flatten(path, VZTransform::scale(scale));
+            lineEncoder.makeLine(halfWidth, stroke, isTransparent);
             saveLine(e);
         });
-        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .crossesItself = entry.crossesItself, .length = entry.length / scale * size };
+        return { .geometry = entry.geometry, .transform = VZTransform::scale(1.0f / scale).followedBy(transform), .crossesItself = entry.crossesItself, .length = entry.length / scale * size };
     }
 
     // A line as a shape to fill. It gets its width in between the two transforms, and the second one can stretch it
-    Shape getOutline(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform, juce::AffineTransform const& toView, float const pixelRatio)
+    Shape getOutline(VZPath const& path, VZStroke const& stroke, VZTransform const& transform, VZTransform const& toView, float const pixelRatio)
     {
         // If it's stretched, only this exact shape stays the same
         auto const scale = getPowerOfTwo(getAverageScale(toView) * pixelRatio * 1.01f);
-        auto const toPixels = isStretched(toView) ? toView.withAbsoluteTranslation(0.0f, 0.0f).scaled(pixelRatio) : juce::AffineTransform::scale(scale);
-        auto const position = isStretched(toView) ? juce::AffineTransform::scale(1.0f / pixelRatio).translated(toView.getTranslationX(), toView.getTranslationY()) : juce::AffineTransform::scale(1.0f / scale).followedBy(toView);
+        auto const toPixels = isStretched(toView) ? toView.withAbsoluteTranslation(0.0f, 0.0f).scaled(pixelRatio) : VZTransform::scale(scale);
+        auto const position = isStretched(toView) ? VZTransform::scale(1.0f / pixelRatio).translated(toView.getTranslationX(), toView.getTranslationY()) : VZTransform::scale(1.0f / scale).followedBy(toView);
 
-        auto const joint = static_cast<float>(type.getJointStyle()), cap = static_cast<float>(type.getEndStyle()), miterLimit = getMiterLimit(type);
-        auto const hash = getHash(getHash(getHash(getPathHash(path), std::array { 5.0f, type.getStrokeThickness(), joint, cap, miterLimit }), transform), toPixels);
+        auto const joint = static_cast<float>(stroke.joint), cap = static_cast<float>(stroke.cap), miterLimit = stroke.miterLimit;
+        auto const hash = getHash(getHash(getHash(getPathHash(path), std::array { 5.0f, stroke.thickness, joint, cap, miterLimit }), transform), toPixels);
         auto const& entry = findEntry(hash, [&](Entry& e) {
             auto const outlineScale = getAverageScale(toPixels) * 2.0f; // so that the curves are smooth enough
             lineEncoder.flatten(path, transform.scaled(outlineScale));
-            saveFill(e, lineEncoder.getOutline(type.getStrokeThickness() * 0.5f * outlineScale, type), juce::AffineTransform::scale(1.0f / outlineScale).followedBy(toPixels));
+            saveFill(e, lineEncoder.getOutline(stroke.thickness * 0.5f * outlineScale, stroke), VZTransform::scale(1.0f / outlineScale).followedBy(toPixels));
         });
         return { .geometry = entry.geometry, .transform = position };
     }
 
-    Shape getWideLine(juce::Path const& path, juce::AffineTransform const& transform, float const pixelRatio)
+    Shape getWideLine(VZPath const& path, VZTransform const& transform, float const pixelRatio)
     {
         auto const scale = getPowerOfTwo(getAverageScale(transform) * pixelRatio * 1.98f);
         auto const& entry = findEntry(getHash(getPathHash(path), std::array { 4.0f, scale }), [&](Entry& e) {
@@ -965,23 +962,23 @@ public:
             e.miter = wideLine.getMiter();
             backend.store(e.geometry, points);
         });
-        return { .geometry = entry.geometry, .transform = juce::AffineTransform::scale(1.0f / scale).followedBy(transform), .miter = entry.miter };
+        return { .geometry = entry.geometry, .transform = VZTransform::scale(1.0f / scale).followedBy(transform), .miter = entry.miter };
     }
 
-    static uint64_t getPathHash(juce::Path const& path)
+    static uint64_t getPathHash(VZPath const& path)
     {
         static constexpr int numPoints[] = { 1, 1, 2, 3, 0 }; // of each type of path element
 
         uint64_t hash = 0;
-        for (juce::Path::Iterator i(path); i.next();) {
+        for (VZPath::Iterator i(path); i.next();) {
             auto const n = numPoints[i.elementType];
             hash ^= (static_cast<uint64_t>(i.elementType) + 1) * hashMultiplier;
             if (n > 0)
-                addToHash(hash, juce::Point(i.x1, i.y1));
+                addToHash(hash, VZPoint<float>(i.x1, i.y1));
             if (n > 1)
-                addToHash(hash, juce::Point(i.x2, i.y2));
+                addToHash(hash, VZPoint<float>(i.x2, i.y2));
             if (n > 2)
-                addToHash(hash, juce::Point(i.x3, i.y3));
+                addToHash(hash, VZPoint<float>(i.x3, i.y3));
         }
         return hash;
     }
@@ -993,9 +990,9 @@ public:
         return hash;
     }
 
-    static uint64_t getHash(uint64_t const hash, juce::AffineTransform const& t)
+    static uint64_t getHash(uint64_t const hash, VZTransform const& t)
     {
-        return getHash(hash, std::array { juce::Point(t.mat00, t.mat01), juce::Point(t.mat02, t.mat10), juce::Point(t.mat11, t.mat12) });
+        return getHash(hash, std::array { VZPoint<float>(t.mat00, t.mat01), VZPoint<float>(t.mat02, t.mat10), VZPoint<float>(t.mat11, t.mat12) });
     }
 
 private:
@@ -1036,7 +1033,7 @@ private:
         return *entry;
     }
 
-    void saveFill(Entry& entry, juce::Path const& path, juce::AffineTransform const& transform)
+    void saveFill(Entry& entry, VZPath const& path, VZTransform const& transform)
     {
         encoder.encode(path, transform);
         auto const curves = encoder.getCurves(), cells = encoder.getCells();
@@ -1092,11 +1089,11 @@ public:
     }
 
     // Returns the row, this replaces the one that wasn't used for the longest time
-    uint32_t getRow(juce::ColourGradient const& gradient)
+    uint32_t getRow(VZGradient const& gradient)
     {
         if (image == 0) {
             image = backend.reserveImage();
-            backend.createImage(image, juce::Image::ARGB, size, size, 0, nullptr);
+            backend.createImage(image, VZPixelFormat::ARGB, size, size, 0, nullptr);
         }
 
         auto const isEqual = [&gradient](Row const& row) {
@@ -1115,8 +1112,8 @@ public:
             for (int i = 0; i < gradient.getNumColours(); i++)
                 row->colours.emplace_back(gradient.getColourPosition(i), gradient.getColour(i));
 
-            juce::PixelARGB pixels[size];
-            gradient.createLookupTable(pixels);
+            decltype(VZColour().getPixelARGB()) pixels[size];
+            gradient.createLookupTable(pixels, size);
             backend.updateImage(image, 0, static_cast<int>(row - rows.begin()), size, 1, sizeof(pixels), pixels);
         }
         row->lastUse = ++numUses;
@@ -1127,7 +1124,7 @@ private:
     static constexpr int size = 256; // also in the shaders
 
     struct Row {
-        std::vector<std::pair<double, juce::Colour>> colours;
+        std::vector<std::pair<double, VZColour>> colours;
         uint64_t lastUse = 0;
     };
 
@@ -1143,10 +1140,10 @@ public:
     struct Glyph {
         int image = 0;
         float x = 0.0f, y = 0.0f, width = 0.0f, height = 0.0f; // in ems
-        VZPoint coordinates {}; // in the image
+        VZPathPoint coordinates {}; // in the image
         VZBounds bounds {}; // of the outline itself, relative to the tile. From 0 to 1
         float pixelsPerEm = 0.0f;
-        juce::Path outline; // in ems
+        VZPath outline; // in ems
         uint64_t outlineHash = 0;
         bool hasColours = false; // then the image is only for this glyph
 
@@ -1187,7 +1184,7 @@ public:
     Glyph const& operator[](int const index) const { return glyphs[static_cast<size_t>(index)]; }
 
     // Adds the glyph if it's new, the distance field gets rendered at a fixed size
-    int getIndex(juce::Typeface const& typeface, uint32_t const fontId, int const number)
+    int getIndex(VZFont const& font, uint32_t const fontId, int const number)
     {
         constexpr int pixelsPerEm = 32;
         constexpr int padding = 4;
@@ -1199,18 +1196,18 @@ public:
         if (!isNew)
             return index;
 
-        auto [outline, colourImage, imageArea] = VZGraphics::getGlyphShape(typeface, number);
+        auto [outline, colourImage, imageArea] = VZGraphics::getGlyphShape(font, number);
 
         auto& glyph = glyphs.emplace_back();
         if (colourImage.isValid()) {
-            juce::Image::BitmapData const pixels(colourImage, juce::Image::BitmapData::readOnly);
+            VZImage::BitmapData const pixels(colourImage, VZImage::BitmapData::readOnly);
             glyph = { .image = addImage(static_cast<size_t>(pixels.width) * pixels.height * 4 * 4 / 3), .x = imageArea.getX(), .y = imageArea.getY(), .width = imageArea.getWidth(), .height = imageArea.getHeight(), .hasColours = true };
-            backend.createImage(glyph.image, juce::Image::ARGB, pixels.width, pixels.height, VZImageFlags::GenerateMipmaps, nullptr);
+            backend.createImage(glyph.image, VZPixelFormat::ARGB, pixels.width, pixels.height, VZImageFlags::GenerateMipmaps, nullptr);
             backend.updateImage(glyph.image, 0, 0, pixels.width, pixels.height, pixels.lineStride, pixels.data);
             return index;
         }
 
-        lineEncoder.flatten(outline, juce::AffineTransform::scale(pixelsPerEm, pixelsPerEm));
+        lineEncoder.flatten(outline, VZTransform::scale(pixelsPerEm, pixelsPerEm));
         auto const& bounds = lineEncoder.getBounds();
         if (bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1)
             return index;
@@ -1299,7 +1296,7 @@ private:
         auto position = page.rows.add(fullWidth, fullHeight, pageSize, page.image != 0 ? pageSize : 0);
         if (!position) {
             page = { .image = addImage(pageSize * pageSize), .rows = {} };
-            backend.createImage(page.image, juce::Image::SingleChannel, pageSize, pageSize, 0, nullptr);
+            backend.createImage(page.image, VZPixelFormat::SingleChannel, pageSize, pageSize, 0, nullptr);
             position = page.rows.add(fullWidth, fullHeight, pageSize, pageSize);
         }
 
@@ -1354,10 +1351,10 @@ struct VZRenderer::Impl final {
     }
 
     struct State {
-        VZPaint paint = VZPaint::colour(juce::Colours::black);
+        VZPaint paint = VZPaint::colour(VZColours::black);
         VZScissor scissor;
-        juce::AffineTransform transform;
-        juce::BlendMode blendMode = juce::BlendMode::sourceOver;
+        VZTransform transform;
+        VZBlendMode blendMode = VZBlendMode::sourceOver;
         float alpha = 1.0f;
         size_t numLayers = 0;
     };
@@ -1366,7 +1363,7 @@ struct VZRenderer::Impl final {
     // clip regions of any shape cut it off when it's finished
     struct Layer {
         State state; // from the outside
-        juce::Rectangle<int> area; // in physical pixels
+        VZRectangle<int> area; // in physical pixels
         std::function<void()> finish; // draws something inside of the layer
         std::function<void()> fill; // fills the shape of the clip region
     };
@@ -1382,7 +1379,7 @@ struct VZRenderer::Impl final {
     }
 
     // By anything other than a quarter turn, or skewed
-    static bool isRotated(juce::AffineTransform const& t)
+    static bool isRotated(VZTransform const& t)
     {
         auto const [smallest, largest] = std::minmax({ std::max(std::abs(t.mat00), std::abs(t.mat11)), std::max(std::abs(t.mat01), std::abs(t.mat10)) });
         return smallest > 0.001f * largest;
@@ -1412,7 +1409,7 @@ struct VZRenderer::Impl final {
     {
         // Just like in JUCE, the blend mode is only for images. Those can also be inside of a clip region that needs a texture, then all of it gets the blend mode
         auto const isImage = paint.type == VZPaintType::Image || paint.type == VZPaintType::AlphaImage || paint.type == VZPaintType::PixelImage || paint.type == VZPaintType::Layer;
-        return { paint, state().scissor, isImage ? state().blendMode : juce::BlendMode::sourceOver };
+        return { paint, state().scissor, isImage ? state().blendMode : VZBlendMode::sourceOver };
     }
 
     void save()
@@ -1430,18 +1427,18 @@ struct VZRenderer::Impl final {
             endTexture();
     }
 
-    void addTransform(juce::AffineTransform const& transform)
+    void addTransform(VZTransform const& transform)
     {
         state().transform = transform.followedBy(state().transform);
     }
 
-    void beginLayer(float const opacity, bool const needsTexture, juce::Rectangle<float> const& bounds)
+    void beginLayer(float const opacity, bool const needsTexture, VZRectangle<float> const& bounds)
     {
         save();
         state().alpha *= opacity;
-        if (VEZEL_ACCURATE_LAYERS && (needsTexture || state().blendMode != juce::BlendMode::sourceOver)) {
+        if (VEZEL_ACCURATE_LAYERS && (needsTexture || state().blendMode != VZBlendMode::sourceOver)) {
             // The blend mode is only for the images inside of the layer
-            auto const blendMode = std::exchange(state().blendMode, juce::BlendMode::sourceOver);
+            auto const blendMode = std::exchange(state().blendMode, VZBlendMode::sourceOver);
             beginTexture(nullptr, nullptr, (bounds.transformedBy(state().transform) * pixelRatio).getSmallestIntegerContainer().expanded(1));
             state().blendMode = blendMode;
         }
@@ -1454,27 +1451,27 @@ struct VZRenderer::Impl final {
     }
 
     // Returns false if there's nothing to see. If you know where everything is, in physical pixels, the texture can be smaller
-    bool beginTexture(std::function<void()> fill = nullptr, std::function<void()> finish = nullptr, std::optional<juce::Rectangle<int>> const bounds = {})
+    bool beginTexture(std::function<void()> fill = nullptr, std::function<void()> finish = nullptr, std::optional<VZRectangle<int>> const bounds = {})
     {
         auto const& scissor = state().scissor;
         auto area = scissor.cut.getIntersection(layers.empty() ? backend->getFramebufferBounds() : layers.back().area);
         if (bounds)
             area = area.getIntersection(*bounds);
         if (layers.empty())
-            area = area.getIntersection(std::accumulate(damage.begin(), damage.end(), juce::Rectangle<int>(), [](auto const& a, auto const& b) { return a.getUnion(b); }));
+            area = area.getIntersection(std::accumulate(damage.begin(), damage.end(), VZRectangle<int>(), [](auto const& a, auto const& b) { return a.getUnion(b); }));
 
-        auto const clip = juce::Rectangle<float>().expanded(std::max(0.0f, scissor.extent[0]), std::max(0.0f, scissor.extent[1]));
+        auto const clip = VZRectangle<float>().expanded(std::max(0.0f, scissor.extent[0]), std::max(0.0f, scissor.extent[1]));
         area = area.getIntersection((clip.transformedBy(scissor.transform) * pixelRatio).getSmallestIntegerContainer().expanded(1));
 
         if (area.isEmpty())
             return false;
 
         // GPUs draw in blocks of 2x2 pixels. This keeps those in the same place, so that the antialiasing looks the same as without a texture
-        area = juce::Rectangle<int>::leftTopRightBottom(area.getX() & ~1, area.getY() & ~1, (area.getRight() + 1) & ~1, (area.getBottom() + 1) & ~1);
+        area = VZRectangle<int>::leftTopRightBottom(area.getX() & ~1, area.getY() & ~1, (area.getRight() + 1) & ~1, (area.getBottom() + 1) & ~1);
         backend->beginLayer(area);
         layers.push_back({ state(), area, std::move(finish), std::move(fill) });
         state().scissor = {};
-        state().blendMode = juce::BlendMode::sourceOver;
+        state().blendMode = VZBlendMode::sourceOver;
         state().alpha = 1.0f;
         state().numLayers = layers.size();
         return true;
@@ -1504,7 +1501,7 @@ struct VZRenderer::Impl final {
     }
 
     // With space for the antialiasing
-    juce::Rectangle<float> getAreaWithEdges(juce::Rectangle<float> const& area) const
+    VZRectangle<float> getAreaWithEdges(VZRectangle<float> const& area) const
     {
         return area.expanded(1.0f / std::max(0.001f, getAverageScale(state().transform)));
     }
@@ -1517,18 +1514,18 @@ struct VZRenderer::Impl final {
     }
 
     // The tolerance is for edges that are on whole pixels, apart from rounding errors
-    juce::Rectangle<int> getPixels(juce::Rectangle<float> const& area) const
+    VZRectangle<int> getPixels(VZRectangle<float> const& area) const
     {
         return (area.transformedBy(state().transform) * pixelRatio).reduced(0.01f).getSmallestIntegerContainer();
     }
 
-    juce::Rectangle<float> fromPixels(juce::Rectangle<int> const& pixels) const
+    VZRectangle<float> fromPixels(VZRectangle<int> const& pixels) const
     {
         return (pixels.toFloat() / pixelRatio).transformedBy(state().transform.inverted());
     }
 
     // The same as fromPixels(getPixels(area)), but without inverting the transform. Only for hasSharpClips()
-    juce::Rectangle<float> roundToPixels(juce::Rectangle<float> const& area) const
+    VZRectangle<float> roundToPixels(VZRectangle<float> const& area) const
     {
         auto const& t = state().transform;
         auto const round = [this](float const start, float const end, float const scale, float const offset) {
@@ -1541,49 +1538,62 @@ struct VZRenderer::Impl final {
             auto const first = (start * scale + offset) * pixelRatio, last = (end * scale + offset) * pixelRatio;
             auto const firstPixel = floor(first + tolerance), lastPixel = -floor(tolerance - last);
             if (first == firstPixel && last == lastPixel)
-                return juce::Range<float>(start, end); // it already is on whole pixels
+                return std::pair(start, end); // it already is on whole pixels
 
-            return juce::Range<float>((firstPixel / pixelRatio - offset) / scale, (lastPixel / pixelRatio - offset) / scale);
+            return std::pair((firstPixel / pixelRatio - offset) / scale, (lastPixel / pixelRatio - offset) / scale);
         };
-        auto const x = round(area.getX(), area.getRight(), t.mat00, t.mat02);
-        auto const y = round(area.getY(), area.getBottom(), t.mat11, t.mat12);
-        return juce::Rectangle<float>::leftTopRightBottom(x.getStart(), y.getStart(), x.getEnd(), y.getEnd());
+        auto const [left, right] = round(area.getX(), area.getRight(), t.mat00, t.mat02);
+        auto const [top, bottom] = round(area.getY(), area.getBottom(), t.mat11, t.mat12);
+        return VZRectangle<float>::leftTopRightBottom(left, top, right, bottom);
     }
 
-    void clipToPath(juce::Path const& path)
+    void clipToPath(VZPath const& path)
     {
         reduceClip(getAreaWithEdges(path.getBounds()), 0.0f);
         beginClip([this, &path] { fillPath(path, {}); });
     }
 
     // It's faster to draw everything in each part of a clip region than to use a texture, unless there are a lot
-    static constexpr int maxParts = 8;
+    static constexpr size_t maxParts = 8;
 
-    void clipToRectangles(juce::RectangleList<int> const& areas)
+    void clipToRectangles(std::span<VZRectangle<int> const> const areas)
     {
         auto const areOnWholePixels = std::ranges::all_of(areas, [this](auto const& area) { return isOnWholePixels(area.toFloat(), state().transform); });
-        auto const bounds = areas.getBounds().toFloat();
+        VZRectangle<float> bounds;
+        for (auto const& area : areas)
+            bounds = bounds.getUnion(area.toFloat());
         reduceClip(areOnWholePixels ? bounds : getAreaWithEdges(bounds), 0.0f);
 
-        if (areOnWholePixels && areas.getNumRectangles() <= maxParts) {
-            auto parts = std::make_shared<juce::RectangleList<int>>();
-            for (auto const& area : areas)
-                parts->add((area.toFloat().transformedBy(state().transform) * pixelRatio).toNearestIntEdges());
-            if (state().scissor.parts)
-                parts->clipTo(*state().scissor.parts);
-            if (parts->getNumRectangles() <= maxParts) {
-                state().scissor.parts = std::move(parts);
+        if (areOnWholePixels && areas.size() <= maxParts) {
+            std::vector<VZRectangle<int>> parts;
+            for (auto const& area : areas) {
+                auto const pixels = (area.toFloat().transformedBy(state().transform) * pixelRatio).toNearestIntEdges();
+                parts = subtract(parts, pixels);
+                parts.push_back(pixels);
+            }
+            if (auto const& others = state().scissor.parts) {
+                std::vector<VZRectangle<int>> visible;
+                for (auto const& part : parts)
+                    for (auto const& other : *others)
+                        if (auto const both = part.getIntersection(other); !both.isEmpty())
+                            visible.push_back(both);
+                parts.swap(visible);
+            }
+            if (parts.size() <= maxParts) {
+                state().scissor.parts = std::make_shared<std::vector<VZRectangle<int>>>(std::move(parts));
                 return;
             }
         }
 
-        beginClip([this, areas, areOnWholePixels] { // this happens later
+        beginClip([this, areas = std::vector(areas.begin(), areas.end()), areOnWholePixels] { // this happens later
             if (areOnWholePixels) {
                 for (auto const& area : areas)
                     fillRect(area.toFloat());
             } else {
                 // Where two of them touch each other, another one goes on top so that you don't see the edges
-                auto path = areas.toPath();
+                VZPath path;
+                for (auto const& area : areas)
+                    path.addRectangle(area);
                 for (auto const& a : areas) {
                     for (auto const& b : areas) {
                         for (auto const& [x, y] : { std::pair(1, 0), std::pair(0, 1) })
@@ -1596,19 +1606,18 @@ struct VZRenderer::Impl final {
         });
     }
 
-    void excludeClip(juce::Rectangle<float> const& area, juce::Rectangle<float> const& clipBounds)
+    void excludeClip(VZRectangle<float> const& area, VZRectangle<float> const& clipBounds)
     {
         if (!hasSharpClips()) {
-            juce::RectangleList<int> remaining(clipBounds.toNearestInt());
-            remaining.subtract(area.toNearestInt());
-            clipToRectangles(remaining);
+            auto const bounds = clipBounds.toNearestInt();
+            clipToRectangles(subtract({ &bounds, 1 }, area.toNearestInt()));
             return;
         }
 
-        auto parts = state().scissor.parts ? *state().scissor.parts : juce::RectangleList<int>(getPixels(clipBounds));
-        parts.subtract((area.transformedBy(state().transform) * pixelRatio).expanded(0.01f).getLargestIntegerWithin());
-        if (parts.getNumRectangles() <= maxParts) {
-            state().scissor.parts = std::make_shared<juce::RectangleList<int>>(std::move(parts));
+        auto parts = state().scissor.parts ? *state().scissor.parts : std::vector { getPixels(clipBounds) };
+        parts = subtract(parts, (area.transformedBy(state().transform) * pixelRatio).expanded(0.01f).getLargestIntegerWithin());
+        if (parts.size() <= maxParts) {
+            state().scissor.parts = std::make_shared<std::vector<VZRectangle<int>>>(std::move(parts));
             return;
         }
 
@@ -1618,7 +1627,7 @@ struct VZRenderer::Impl final {
         });
     }
 
-    void clipToImage(VZTexture::Ptr const& texture, juce::AffineTransform const& transform)
+    void clipToImage(VZTexture::Ptr const& texture, VZTransform const& transform)
     {
         auto const toView = transform.followedBy(state().transform);
         auto const fill = [this, &texture, toView] {
@@ -1626,8 +1635,8 @@ struct VZRenderer::Impl final {
             fillRect(texture->getTiles().back().bounds.getUnion({ 1, 1 }).toFloat());
         };
         beginClip(fill, [this, &texture, toView] {
-            states.push_back({ .transform = toView, .blendMode = juce::BlendMode::destinationIn });
-            drawTexture(texture, {}, juce::Colours::white, juce::Graphics::mediumResamplingQuality);
+            states.push_back({ .transform = toView, .blendMode = VZBlendMode::destinationIn });
+            drawTexture(texture, {}, VZColours::white, VZImageQuality::smooth);
             states.pop_back();
         });
     }
@@ -1637,13 +1646,13 @@ struct VZRenderer::Impl final {
         restore();
     }
 
-    void setBlendMode(juce::BlendMode const mode)
+    void setBlendMode(VZBlendMode const mode)
     {
         state().blendMode = mode;
     }
 
     // Whether a rounded rectangle is completely inside of the scissor
-    static bool isInside(VZScissor const& scissor, juce::Rectangle<float> const& area, float const radius, juce::AffineTransform const& toScissor)
+    static bool isInside(VZScissor const& scissor, VZRectangle<float> const& area, float const radius, VZTransform const& toScissor)
     {
         auto const scale = std::max(std::hypot(toScissor.mat00, toScissor.mat01), std::hypot(toScissor.mat10, toScissor.mat11));
         auto const centres = area.reduced(radius);
@@ -1656,7 +1665,7 @@ struct VZRenderer::Impl final {
         });
     }
 
-    void reduceClip(juce::Rectangle<float> area, float const cornerSize)
+    void reduceClip(VZRectangle<float> area, float const cornerSize)
     {
         if (cornerSize <= 0.0f && !area.isEmpty() && area.toNearestInt().toFloat() == area && hasSharpClips())
             area = roundToPixels(area);
@@ -1668,16 +1677,16 @@ struct VZRenderer::Impl final {
         auto const t = scissor.transform.followedBy(state().transform.inverted());
         auto const extentX = scissor.extent[0] * std::abs(t.mat00) + scissor.extent[1] * std::abs(t.mat01);
         auto const extentY = scissor.extent[0] * std::abs(t.mat10) + scissor.extent[1] * std::abs(t.mat11);
-        auto const current = juce::Rectangle<float>(t.mat02, t.mat12, 0.0f, 0.0f).expanded(extentX, extentY);
+        auto const current = VZRectangle<float>(t.mat02, t.mat12, 0.0f, 0.0f).expanded(extentX, extentY);
         auto const visible = area.getIntersection(current);
 
-        auto const setScissor = [&](juce::Rectangle<float> const& newArea) {
-            scissor.transform = juce::AffineTransform::translation(newArea.getCentre()).followedBy(state().transform);
+        auto const setScissor = [&](VZRectangle<float> const& newArea) {
+            scissor.transform = VZTransform::translation(newArea.getCentre()).followedBy(state().transform);
             scissor.extent[0] = newArea.getWidth() * 0.5f;
             scissor.extent[1] = newArea.getHeight() * 0.5f;
             scissor.radius = radius;
         };
-        auto const cutScissor = [&](juce::Rectangle<float> const& newArea) {
+        auto const cutScissor = [&](VZRectangle<float> const& newArea) {
             if (isRotated(state().transform) && beginClip())
                 setScissor(area);
             else
@@ -1717,12 +1726,12 @@ struct VZRenderer::Impl final {
         setScissor(visible);
     }
 
-    void setColour(juce::Colour const colour)
+    void setColour(VZColour const colour)
     {
         state().paint = VZPaint::colour(colour);
     }
 
-    void setGradient(juce::ColourGradient const& gradient, juce::AffineTransform const& transform, float const opacity)
+    void setGradient(VZGradient const& gradient, VZTransform const& transform, float const opacity)
     {
         auto const lastColour = gradient.getNumColours() - 1;
         VZPaint paint;
@@ -1732,7 +1741,7 @@ struct VZRenderer::Impl final {
         if (gradient.isRadial) {
             // A circle, with an edge that is so soft that it reaches from the middle to the end of the gradient
             auto const [centre, radius] = getGradientCircle(gradient);
-            paint.transform = juce::AffineTransform::translation(centre);
+            paint.transform = VZTransform::translation(centre);
             paint.feather = std::max(1.0e-6f, radius);
             paint.radius = paint.extent[0] = paint.extent[1] = radius * 0.5f;
         } else {
@@ -1741,7 +1750,7 @@ struct VZRenderer::Impl final {
             auto const length = start.getDistanceFrom(end);
             paint.feather = std::max(1.0e-6f, length);
             auto const large = 1.0e5f / std::max(1.0e-6f, getAverageScale(transform));
-            auto const direction = length > 0.0001f ? (end - start) / length : juce::Point<float>(0.0f, 1.0f);
+            auto const direction = length > 0.0001f ? (end - start) / length : VZPoint<float>(0.0f, 1.0f);
             paint.transform = { direction.y, direction.x, start.x - direction.x * large, -direction.x, direction.y, start.y - direction.y * large };
             paint.extent[0] = large;
             paint.extent[1] = large + length * 0.5f;
@@ -1749,14 +1758,14 @@ struct VZRenderer::Impl final {
         paint.transform = paint.transform.followedBy(transform);
         if (gradient.getNumColours() > 2 || gradient.getColourPosition(0) > 0.0 || gradient.getColourPosition(lastColour) < 1.0) {
             paint.type = VZPaintType::ColourRamp;
-            paint.innerColour = juce::Colours::white.withAlpha(opacity);
+            paint.innerColour = VZColours::white.withAlpha(opacity);
             paint.ramp = colourRamps.getRow(gradient);
             paint.image = colourRamps.getImage();
         }
         state().paint = paint;
     }
 
-    static VZPaint getImagePaint(VZTexture const& texture, VZTexture::Tile const& tile, juce::AffineTransform const& transform, juce::Colour const colour)
+    static VZPaint getImagePaint(VZTexture const& texture, VZTexture::Tile const& tile, VZTransform const& transform, VZColour const colour)
     {
         VZPaint paint;
         paint.type = texture.isAlphaOnly() ? VZPaintType::AlphaImage : VZPaintType::Image;
@@ -1768,37 +1777,37 @@ struct VZRenderer::Impl final {
         return paint;
     }
 
-    void setTiledImage(VZTexture::Ptr const& texture, juce::AffineTransform const& transform, float const opacity)
+    void setTiledImage(VZTexture::Ptr const& texture, VZTransform const& transform, float const opacity)
     {
-        state().paint = getImagePaint(*texture, texture->getTiles().front(), transform, juce::Colours::white.withAlpha(opacity));
+        state().paint = getImagePaint(*texture, texture->getTiles().front(), transform, VZColours::white.withAlpha(opacity));
     }
 
-    void drawTexture(VZTexture::Ptr const& texture, juce::AffineTransform const& transform, juce::Colour const colour, juce::Graphics::ResamplingQuality const quality)
+    void drawTexture(VZTexture::Ptr const& texture, VZTransform const& transform, VZColour const colour, VZImageQuality const quality)
     {
         states.push_back(state());
         addTransform(transform);
         for (auto const& tile : texture->getTiles()) {
             auto const area = tile.bounds.toFloat();
-            state().paint = getImagePaint(*texture, tile, juce::AffineTransform::translation(area.getX(), area.getY()), texture->isAlphaOnly() ? colour : juce::Colours::white.withAlpha(colour.getFloatAlpha()));
-            if (quality == juce::Graphics::lowResamplingQuality && !texture->isAlphaOnly())
+            state().paint = getImagePaint(*texture, tile, VZTransform::translation(area.getX(), area.getY()), texture->isAlphaOnly() ? colour : VZColours::white.withAlpha(colour.getFloatAlpha()));
+            if (quality == VZImageQuality::pixelated && !texture->isAlphaOnly())
                 state().paint.type = VZPaintType::PixelImage;
             fillRect(area);
         }
         states.pop_back();
     }
 
-    void fillPath(juce::Path const& path, juce::AffineTransform const& transform)
+    void fillPath(VZPath const& path, VZTransform const& transform)
     {
         fillPathWith(getPaint(state().paint), path, VZPathCache::getPathHash(path), transform.followedBy(state().transform));
     }
 
-    void fillPathWith(VZPaint const& paint, juce::Path const& path, uint64_t const hash, juce::AffineTransform const& toView)
+    void fillPathWith(VZPaint const& paint, VZPath const& path, uint64_t const hash, VZTransform const& toView)
     {
         // The shader thinks that pixels are upright rectangles in the coordinates of the path. Those can't be rotated and stretched at once
         if (isStretched(toView) && isRotated(toView)) {
             auto transformed = path;
             transformed.applyTransform(toView.withAbsoluteTranslation(0.0f, 0.0f));
-            fillPathWith(paint, transformed, VZPathCache::getPathHash(transformed), juce::AffineTransform::translation(toView.getTranslationX(), toView.getTranslationY()));
+            fillPathWith(paint, transformed, VZPathCache::getPathHash(transformed), VZTransform::translation(toView.getTranslationX(), toView.getTranslationY()));
             return;
         }
 
@@ -1828,40 +1837,40 @@ struct VZRenderer::Impl final {
     // - Opaque, or it can't cross itself: draws the parts directly. If it's transparent, the corners also don't overlap with the rest
     // - Transparent and may cross itself, with a large area for its length: fills its outline, which draws every pixel once
     // - Any other transparent line that may cross itself: keeps the strongest colour of every pixel in a texture, and then draws that
-    void strokePath(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform)
+    void strokePath(VZPath const& path, VZStroke const& stroke, VZTransform const& transform)
     {
         if (isStretched(state().transform)) { // then it isn't equally wide everywhere, and only a fill can have its shape
-            drawOutline(path, type, transform, state().transform);
+            drawOutline(path, stroke, transform, state().transform);
             return;
         }
 
         if (isStretched(transform)) {
             auto transformed = path;
             transformed.applyTransform(transform);
-            strokePath(transformed, type, {});
+            strokePath(transformed, stroke, {});
             return;
         }
 
         auto paint = getPaint(state().paint);
         auto const isTransparent = VEZEL_ACCURATE_STROKES && !isOpaquePaint(paint);
-        auto const [width, alpha] = getVisibleWidth(type.getStrokeThickness());
+        auto const [width, alpha] = getVisibleWidth(stroke.thickness);
         applyAlpha(paint, alpha);
-        auto const shape = paths.getLine(path, transform.followedBy(state().transform), pixelRatio, width, type, isTransparent);
+        auto const shape = paths.getLine(path, transform.followedBy(state().transform), pixelRatio, width, stroke, isTransparent);
         if (!shape.crossesItself) {
-            drawLineShape(paint, shape.geometry, shape.transform, width, type, isTransparent);
+            drawLineShape(paint, shape.geometry, shape.transform, width, stroke, isTransparent);
             return;
         }
 
         auto const [x1, y1, x2, y2] = shape.geometry.bounds;
-        auto const extra = width * 0.5f * std::max(1.5f, type.getJointStyle() == juce::PathStrokeType::mitered ? getMiterLimit(type) : 0.0f) + 1.0f / pixelRatio;
-        auto const area = juce::Rectangle<float>::leftTopRightBottom(x1, y1, x2, y2).transformedBy(shape.transform).expanded(extra) * pixelRatio;
+        auto const extra = width * 0.5f * std::max(1.5f, stroke.joint == VZStroke::mitered ? stroke.miterLimit : 0.0f) + 1.0f / pixelRatio;
+        auto const area = VZRectangle<float>::leftTopRightBottom(x1, y1, x2, y2).transformedBy(shape.transform).expanded(extra) * pixelRatio;
         auto const visibleArea = area.getIntersection(backend->getFramebufferBounds().toFloat());
 
         // The time for a texture depends on the area, and the time for an outline depends on the length of the line
         if (visibleArea.getWidth() * visibleArea.getHeight() > shape.length * pixelRatio * 128.0f) {
-            auto outlineType = type;
-            outlineType.setStrokeThickness(type.getStrokeThickness() / getAverageScale(transform));
-            drawOutline(path, outlineType, {}, transform.followedBy(state().transform));
+            auto outline = stroke;
+            outline.thickness /= getAverageScale(transform);
+            drawOutline(path, outline, {}, transform.followedBy(state().transform));
             return;
         }
 
@@ -1869,60 +1878,65 @@ struct VZRenderer::Impl final {
         // so that it doesn't include what is behind the line
         save();
         state().alpha = 1.0f; // the paint has it already
-        state().blendMode = juce::BlendMode::sourceOver; // that's only for images
+        state().blendMode = VZBlendMode::sourceOver; // that's only for images
         if (beginTexture(nullptr, nullptr, area.getSmallestIntegerContainer()))
-            drawLineShape(paint, shape.geometry, shape.transform, width, type, false, maximumBlendMode);
+            drawLineShape(paint, shape.geometry, shape.transform, width, stroke, false, VZBlendMode::maximum);
         restore();
     }
 
-    void drawOutline(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform, juce::AffineTransform const& toView)
+    void drawOutline(VZPath const& path, VZStroke const& stroke, VZTransform const& transform, VZTransform const& toView)
     {
-        auto const outline = paths.getOutline(path, type, transform, toView, pixelRatio);
+        auto const outline = paths.getOutline(path, stroke, transform, toView, pixelRatio);
         backend->draw(getStyle(getPaint(state().paint)), outline.geometry, outline.transform);
     }
 
-    void drawLineShape(VZPaint const& paint, VZGeometry const& geometry, juce::AffineTransform const& transform, float const width, juce::PathStrokeType const& type, bool const isSeparate, std::optional<juce::BlendMode> const blendMode = {})
+    void drawLineShape(VZPaint const& paint, VZGeometry const& geometry, VZTransform const& transform, float const width, VZStroke const& stroke, bool const isSeparate, std::optional<VZBlendMode> const blendMode = {})
     {
-        auto const joint = type.getJointStyle();
-        auto const cap = type.getEndStyle();
+        auto const joint = stroke.joint;
+        auto const cap = stroke.cap;
         auto style = getStyle(paint);
         style.lineWidth = width;
-        style.miterLimit = joint == juce::PathStrokeType::mitered ? getMiterLimit(type) : 0.0f;
-        style.lineStyle = (joint == juce::PathStrokeType::mitered ? VZLineStyle::Mitered : 0) | (joint == juce::PathStrokeType::curved ? VZLineStyle::RoundJoint : 0)
-            | (cap == juce::PathStrokeType::square ? VZLineStyle::SquareCap : 0) | (cap == juce::PathStrokeType::rounded ? VZLineStyle::RoundCap : 0) | (isSeparate ? VZLineStyle::Separate : 0);
+        style.miterLimit = joint == VZStroke::mitered ? stroke.miterLimit : 0.0f;
+        style.lineStyle = (joint == VZStroke::mitered ? VZLineStyle::Mitered : 0) | (joint == VZStroke::curved ? VZLineStyle::RoundJoint : 0)
+            | (cap == VZStroke::square ? VZLineStyle::SquareCap : 0) | (cap == VZStroke::rounded ? VZLineStyle::RoundCap : 0) | (isSeparate ? VZLineStyle::Separate : 0);
         if (blendMode)
             style.blendMode = *blendMode;
         backend->draw(style, geometry, transform);
     }
 
-    void drawLine(juce::Line<float> const line, float const thickness)
+    void drawLine(VZPoint<float> const start, VZPoint<float> const end, float const thickness)
     {
+        auto const [x1, y1, x2, y2] = std::array { start.x, start.y, end.x, end.y };
+        if (x1 == x2 && y1 == y2)
+            return;
         if (isStretched(state().transform)) {
-            juce::Path outline;
-            outline.addLineSegment(line, thickness);
+            auto const across = (end - start) * (thickness * 0.5f / start.getDistanceFrom(end));
+            VZPoint<float> const side(-across.y, across.x);
+            VZPath outline;
+            outline.startNewSubPath(start + side);
+            outline.lineTo(end + side);
+            outline.lineTo(end - side);
+            outline.lineTo(start - side);
+            outline.closeSubPath();
             fillPath(outline, {});
             return;
         }
 
-        auto const [x1, y1, x2, y2] = std::array { line.getStartX(), line.getStartY(), line.getEndX(), line.getEndY() };
-        if (x1 == x2 && y1 == y2)
-            return;
-
         // One straight part and two caps
         constexpr auto cap = VZLineFlags::Part + VZLineFlags::PartCount;
-        VZPoint const points[] = { { x1, y1, 0.0f, VZLineFlags::Start + VZLineFlags::End }, { x2, y2, 0.0f, VZLineFlags::Hidden }, { 2.0f, 0.0f, 0.0f, VZLineFlags::Start + cap }, { 2.0f, 0.0f, 0.0f, VZLineFlags::End + cap } };
+        VZPathPoint const points[] = { { x1, y1, 0.0f, VZLineFlags::Start + VZLineFlags::End }, { x2, y2, 0.0f, VZLineFlags::Hidden }, { 2.0f, 0.0f, 0.0f, VZLineFlags::Start + cap }, { 2.0f, 0.0f, 0.0f, VZLineFlags::End + cap } };
         VZGeometry geometry { .kind = VZGeometry::Kind::Line, .numParts = 4, .bounds = { std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2) } };
         backend->store(geometry, points);
 
         auto paint = getPaint(state().paint);
         auto const [width, alpha] = getVisibleWidth(thickness);
         applyAlpha(paint, alpha);
-        drawLineShape(paint, geometry, state().transform, width, juce::PathStrokeType(thickness), true);
+        drawLineShape(paint, geometry, state().transform, width, VZStroke(thickness), true);
     }
 
-    void drawDashedLine(juce::Line<float> const line, float const thickness, float const dashLength)
+    void drawDashedLine(VZPoint<float> const start, VZPoint<float> const end, float const thickness, float const dashLength)
     {
-        auto const length = line.getLength();
+        auto const length = start.getDistanceFrom(end);
         if (length <= 0.0f)
             return;
 
@@ -1934,10 +1948,10 @@ struct VZRenderer::Impl final {
         applyAlpha(paint, alpha);
         auto const visibleWidth = scaledWidth / getAverageScale(state().transform);
         paint.dashLength = dashLength * 2.0f / visibleWidth;
-        auto const direction = (line.getEnd() - line.getStart()) * (visibleWidth / length);
+        auto const direction = (end - start) * (visibleWidth / length);
 
         save();
-        addTransform({ direction.y, direction.x, line.getStartX(), -direction.x, direction.y, line.getStartY() });
+        addTransform({ direction.y, direction.x, start.x, -direction.x, direction.y, start.y });
         drawRect({ -0.5f, 0.0f, 1.0f, length / visibleWidth }, paint);
         restore();
     }
@@ -1955,13 +1969,13 @@ struct VZRenderer::Impl final {
         return static_cast<VZPaintType>(static_cast<size_t>(VZPaintType::Custom) + shader);
     }
 
-    void fillWithShader(size_t const shader, juce::Rectangle<float> const area, juce::Rectangle<float> const hole, VZShader::Parameters const& parameters)
+    void fillWithShader(size_t const shader, VZRectangle<float> const area, VZRectangle<float> const hole, VZShader::Parameters const& parameters)
     {
         auto const visible = withAlpha(parameters, state().alpha);
         drawRect(area, getPaintForRect(area, getPaintType(shader), 0.0f), hole, &visible);
     }
 
-    void strokeWithShader(size_t const shader, std::shared_ptr<juce::Path const> const& path, float const thickness, VZShader::Parameters const& parameters)
+    void strokeWithShader(size_t const shader, std::shared_ptr<VZPath const> const& path, float const thickness, VZShader::Parameters const& parameters)
     {
         auto const [width, alpha] = getVisibleWidth(thickness);
         auto const visible = withAlpha(parameters, state().alpha * alpha);
@@ -1972,7 +1986,7 @@ struct VZRenderer::Impl final {
 
         // The shader measures along the line, which has to be the same in all directions
         auto transform = state().transform;
-        juce::Path stretched;
+        VZPath stretched;
         if (isStretched(transform)) {
             stretched = *path;
             stretched.applyTransform(std::exchange(transform, {}));
@@ -1983,14 +1997,14 @@ struct VZRenderer::Impl final {
         backend->draw(style, shape.geometry, shape.transform);
     }
 
-    static bool isUpright(juce::AffineTransform const& transform)
+    static bool isUpright(VZTransform const& transform)
     {
         return transform.mat01 == 0.0f && transform.mat10 == 0.0f;
     }
 
-    static constexpr VZPoint plainQuad { 0.5f, 1.0f, 0.5f, 1.0f }; // the middle of a line, so that it doesn't have soft edges
+    static constexpr VZPathPoint plainQuad { 0.5f, 1.0f, 0.5f, 1.0f }; // the middle of a line, so that it doesn't have soft edges
 
-    void addQuad(VZGeometry& geometry, VZBounds const& area, VZPoint const& coordinates)
+    void addQuad(VZGeometry& geometry, VZBounds const& area, VZPathPoint const& coordinates)
     {
         points.push_back({ area.x1, area.y1, area.x2, area.y2 });
         points.push_back(coordinates);
@@ -1998,7 +2012,7 @@ struct VZRenderer::Impl final {
         geometry.numParts++;
     }
 
-    void drawRects(std::initializer_list<VZBounds> const areas, VZBackend::Style const& style, juce::AffineTransform const& transform)
+    void drawRects(std::initializer_list<VZBounds> const areas, VZBackend::Style const& style, VZTransform const& transform)
     {
         points.clear();
         VZGeometry geometry;
@@ -2009,7 +2023,7 @@ struct VZRenderer::Impl final {
     }
 
     // Leaves out the hole if there is one, so the GPU doesn't need to shade it
-    void drawRect(juce::Rectangle<float> const& area, VZPaint const& paint, juce::Rectangle<float> const& hole = {}, VZShader::Parameters const* parameters = nullptr)
+    void drawRect(VZRectangle<float> const& area, VZPaint const& paint, VZRectangle<float> const& hole = {}, VZShader::Parameters const* parameters = nullptr)
     {
         auto const x1 = area.getX(), y1 = area.getY(), x2 = area.getRight(), y2 = area.getBottom();
         auto const left = hole.getX(), top = hole.getY(), right = hole.getRight(), bottom = hole.getBottom();
@@ -2023,7 +2037,7 @@ struct VZRenderer::Impl final {
     }
 
     // Fills the visible part of a rectangle if it hides everything behind it, returns false if it doesn't
-    bool fillOpaque(juce::Rectangle<float> const& area, VZPaint const& paint)
+    bool fillOpaque(VZRectangle<float> const& area, VZPaint const& paint)
     {
         auto const& t = state().transform;
         if (state().alpha < 1.0f || !isOpaque(paint) || !isUpright(t))
@@ -2036,7 +2050,7 @@ struct VZRenderer::Impl final {
         auto const finalPaint = getPaint(paint);
         // It already ends at the scissor, whose antialiasing would make the corners transparent
         VZScissor const cut { .cut = state().scissor.cut, .parts = state().scissor.parts };
-        drawRects({ { visible.getX(), visible.getY(), visible.getRight(), visible.getBottom() } }, { .paint = finalPaint, .scissor = cut, .blendMode = juce::BlendMode::sourceOver, .opaque = true }, {});
+        drawRects({ { visible.getX(), visible.getY(), visible.getRight(), visible.getBottom() } }, { .paint = finalPaint, .scissor = cut, .blendMode = VZBlendMode::sourceOver, .opaque = true }, {});
         return true;
     }
 
@@ -2056,7 +2070,7 @@ struct VZRenderer::Impl final {
         return isOpaquePaint(paint) && state().scissor.radius <= 0.0f && isUpright(state().scissor.transform);
     }
 
-    bool isOnWholePixels(juce::Rectangle<float> const& area, juce::AffineTransform const& t) const
+    bool isOnWholePixels(VZRectangle<float> const& area, VZTransform const& t) const
     {
         auto const isWhole = [](float const position) { return std::abs(position - std::round(position)) < 0.01f; };
         auto const pixels = area.transformedBy(t) * pixelRatio;
@@ -2064,25 +2078,25 @@ struct VZRenderer::Impl final {
     }
 
     // The shaders draw an outline with a width of 1, so this scales the paint to get another border
-    static VZPaint getPaintForRect(juce::Rectangle<float> const& area, VZPaintType const type, float const radius, float const border = 1.0f)
+    static VZPaint getPaintForRect(VZRectangle<float> const& area, VZPaintType const type, float const radius, float const border = 1.0f)
     {
         VZPaint paint;
         paint.type = type;
-        paint.transform = juce::AffineTransform::scale(border).translated(area.getCentre());
+        paint.transform = VZTransform::scale(border).translated(area.getCentre());
         paint.extent[0] = area.getWidth() * 0.5f / border;
         paint.extent[1] = area.getHeight() * 0.5f / border;
         paint.radius = std::min(radius, std::min(area.getWidth(), area.getHeight()) * 0.5f) / border;
         return paint;
     }
 
-    void fillRect(juce::Rectangle<float> const area)
+    void fillRect(VZRectangle<float> const area)
     {
         if (fillOpaque(area, state().paint))
             return;
 
         // Only needs antialiasing if it's in between pixels. An image that replaces what is behind it can't have transparent edges
         auto const mode = getStyle(state().paint).blendMode;
-        if (isOnWholePixels(area, state().transform) || mode == juce::BlendMode::source || mode == juce::BlendMode::destinationIn) {
+        if (isOnWholePixels(area, state().transform) || mode == VZBlendMode::source || mode == VZBlendMode::destinationIn) {
             drawRect(area, state().paint);
             return;
         }
@@ -2094,7 +2108,7 @@ struct VZRenderer::Impl final {
         if (state().paint.type == VZPaintType::Colour) {
             // The shader measures in pixels here
             auto paint = getPaintForRect(area, VZPaintType::Rect, 0.0f);
-            paint.transform = juce::AffineTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(paint.transform);
+            paint.transform = VZTransform::scale(1.0f / scaleX, 1.0f / scaleY).followedBy(paint.transform);
             paint.extent[0] *= scaleX;
             paint.extent[1] *= scaleY;
             paint.innerColour = state().paint.innerColour;
@@ -2118,12 +2132,12 @@ struct VZRenderer::Impl final {
             return;
         }
 
-        juce::Path path;
+        VZPath path;
         path.addRectangle(area);
         fillPath(path, {});
     }
 
-    void drawShape(juce::Rectangle<float> const& area, float const radius, juce::Colour const fill, juce::Colour const outline, float const border = 1.0f)
+    void drawShape(VZRectangle<float> const& area, float const radius, VZColour const fill, VZColour const outline, float const border = 1.0f)
     {
         auto paint = getPaintForRect(area, VZPaintType::RoundedRect, radius, border);
         paint.innerColour = fill;
@@ -2150,36 +2164,36 @@ struct VZRenderer::Impl final {
         }
 
         // An outline without a fill has nothing to draw in the middle
-        drawRect(area.expanded(marginX, marginY), paint, fill.isTransparent() ? inside : juce::Rectangle<float>());
+        drawRect(area.expanded(marginX, marginY), paint, fill.isTransparent() ? inside : VZRectangle<float>());
     }
 
-    void drawRoundedRect(juce::Rectangle<float> const area, float const radius, juce::Colour const fill, juce::Colour const outline)
+    void drawRoundedRect(VZRectangle<float> const area, float const radius, VZColour const fill, VZColour const outline)
     {
         drawShape(area, radius, fill, outline);
     }
 
-    void strokeRect(juce::Rectangle<float> area, float const thickness)
+    void strokeRect(VZRectangle<float> area, float const thickness)
     {
         for (auto const& edge : { area.removeFromTop(thickness), area.removeFromBottom(thickness), area.removeFromLeft(thickness), area.removeFromRight(thickness) })
             if (!edge.isEmpty())
                 fillRect(edge);
     }
 
-    static juce::Path getRoundedRectangle(juce::Rectangle<float> const& area, float const radius)
+    static VZPath getRoundedRectangle(VZRectangle<float> const& area, float const radius)
     {
-        juce::Path path;
-        path.addRoundedRectangle(area, juce::jmin(radius, area.getWidth() * 0.5f, area.getHeight() * 0.5f));
+        VZPath path;
+        path.addRoundedRectangle(area, std::min({ radius, area.getWidth() * 0.5f, area.getHeight() * 0.5f }));
         return path;
     }
 
-    static juce::Path getEllipse(juce::Rectangle<float> const& area)
+    static VZPath getEllipse(VZRectangle<float> const& area)
     {
-        juce::Path path;
+        VZPath path;
         path.addEllipse(area);
         return path;
     }
 
-    void fillRoundedRect(juce::Rectangle<float> const area, float const radius)
+    void fillRoundedRect(VZRectangle<float> const area, float const radius)
     {
         if (state().paint.type == VZPaintType::Colour)
             drawShape(area, radius, state().paint.innerColour, state().paint.innerColour);
@@ -2187,29 +2201,34 @@ struct VZRenderer::Impl final {
             fillPath(getRoundedRectangle(area, radius), {});
     }
 
-    void fillEllipse(juce::Rectangle<float> const area)
+    static bool isSquare(VZRectangle<float> const& area)
     {
-        if (juce::approximatelyEqual(area.getWidth(), area.getHeight()))
+        return std::abs(area.getWidth() - area.getHeight()) <= area.getWidth() * std::numeric_limits<float>::epsilon();
+    }
+
+    void fillEllipse(VZRectangle<float> const area)
+    {
+        if (isSquare(area))
             fillRoundedRect(area, area.getWidth() * 0.5f);
         else
             fillPath(getEllipse(area), {});
     }
 
-    void strokeEllipse(juce::Rectangle<float> const area, float const thickness)
+    void strokeEllipse(VZRectangle<float> const area, float const thickness)
     {
-        if (juce::approximatelyEqual(area.getWidth(), area.getHeight()))
+        if (isSquare(area))
             strokeRoundedRect(area, area.getWidth() * 0.5f, thickness);
         else
-            strokePath(getEllipse(area), juce::PathStrokeType(thickness), {});
+            strokePath(getEllipse(area), VZStroke(thickness), {});
     }
 
-    void strokeRoundedRect(juce::Rectangle<float> const area, float const radius, float const thickness)
+    void strokeRoundedRect(VZRectangle<float> const area, float const radius, float const thickness)
     {
         if (thickness <= 0.0f)
             return;
 
         if (state().paint.type != VZPaintType::Colour) {
-            strokePath(getRoundedRectangle(area, radius), juce::PathStrokeType(thickness), {});
+            strokePath(getRoundedRectangle(area, radius), VZStroke(thickness), {});
             return;
         }
 
@@ -2218,7 +2237,7 @@ struct VZRenderer::Impl final {
         drawShape(area.expanded(grow), radius > 0.0f ? radius + grow : 0.0f, {}, state().paint.innerColour, thickness);
     }
 
-    void drawShadow(juce::Rectangle<float> const area, float const radius, float const blur, juce::Colour const colour)
+    void drawShadow(VZRectangle<float> const area, float const radius, float const blur, VZColour const colour)
     {
         auto paint = getPaintForRect(area, VZPaintType::Gradient, radius);
         paint.feather = std::max(1.0f, blur);
@@ -2226,7 +2245,7 @@ struct VZRenderer::Impl final {
         drawRect(area.expanded(blur), paint);
     }
 
-    void drawDotGrid(juce::Rectangle<float> const area, float const spacing, float const majorInterval, float const radius, juce::Colour const background, juce::Colour const dots, juce::Colour const majorDots)
+    void drawDotGrid(VZRectangle<float> const area, float const spacing, float const majorInterval, float const radius, VZColour const background, VZColour const dots, VZColour const majorDots)
     {
         VZPaint paint;
         paint.type = VZPaintType::DotGrid;
@@ -2247,7 +2266,7 @@ struct VZRenderer::Impl final {
         if (!isValid(text.cache)) {
             text.cache = std::make_shared<VZGraphics::GlyphCache>(glyphAtlas.getGeneration());
             auto& cache = *text.cache;
-            cache.glyphs = text.layout([this](juce::Typeface const& typeface, uint32_t const fontId, int const glyph) { return glyphAtlas.getIndex(typeface, fontId, glyph); });
+            cache.glyphs = text.layout([this](VZFont const& font, uint32_t const fontId, int const glyph) { return glyphAtlas.getIndex(font, fontId, glyph); });
             for (auto const& glyph : cache.glyphs)
                 cache.maxPixelsPerEm = std::min(cache.maxPixelsPerEm, glyphAtlas[glyph.index].getMaxPixelsPerEm());
         }
@@ -2263,13 +2282,13 @@ struct VZRenderer::Impl final {
     {
         if (!isValid(text.cache))
             text.cache = findText(text);
-        drawGlyphs(*text.cache, juce::AffineTransform::translation(text.area.getPosition()));
+        drawGlyphs(*text.cache, VZTransform::translation(text.area.getPosition()));
     }
 
     // Laying out text is slow, so this keeps the glyphs for the next frames. They are relative to the area
     std::shared_ptr<VZGraphics::GlyphCache> findText(VZGraphics::Text const& text)
     {
-        auto const hash = VZPathCache::getHash(static_cast<uint64_t>(text.text.hashCode64()), std::array { text.area.getWidth(), text.area.getHeight() });
+        auto const hash = VZPathCache::getHash(std::hash<VZString>()(text.text), std::array { text.area.getWidth(), text.area.getHeight() });
         auto const set = getSet(texts, hash);
         auto entry = std::ranges::find_if(set, [&text](auto const& e) { return e.text && e.text->looksLike(text); });
         if (entry == set.end()) {
@@ -2284,7 +2303,7 @@ struct VZRenderer::Impl final {
         return entry->text->cache;
     }
 
-    void drawGlyphRun(VZGraphics::GlyphRun const& run, juce::AffineTransform const& transform)
+    void drawGlyphRun(VZGraphics::GlyphRun const& run, VZTransform const& transform)
     {
         drawGlyphs(getGlyphs(run), transform);
     }
@@ -2320,7 +2339,7 @@ struct VZRenderer::Impl final {
             auto const marginX = margin / info.width, marginY = margin / info.height;
             auto const left = std::max(0.0f, info.bounds.x1 - marginX), right = std::min(1.0f, info.bounds.x2 + marginX);
             auto const top = std::max(0.0f, info.bounds.y1 - marginY), bottom = std::min(1.0f, info.bounds.y2 + marginY);
-            auto const getPosition = [&](float const u, float const v) { return juce::Point(x + (info.x + u * info.width) * scaleX, y + (info.y + v * info.height) * scaleY); };
+            auto const getPosition = [&](float const u, float const v) { return VZPoint<float>(x + (info.x + u * info.width) * scaleX, y + (info.y + v * info.height) * scaleY); };
             auto const start = getPosition(left, top), end = getPosition(right, bottom);
             auto const [u1, v1, u2, v2] = info.coordinates;
             addQuad(geometry, { start.x, start.y, end.x, end.y }, { u1 + left * (u2 - u1), v1 + top * (v2 - v1), u1 + right * (u2 - u1), v1 + bottom * (v2 - v1) });
@@ -2328,7 +2347,7 @@ struct VZRenderer::Impl final {
         finishRun();
     }
 
-    void drawGlyphs(VZGraphics::GlyphCache& cache, juce::AffineTransform const& transform)
+    void drawGlyphs(VZGraphics::GlyphCache& cache, VZTransform const& transform)
     {
         auto const& glyphs = cache.glyphs;
         if (glyphs.empty())
@@ -2339,7 +2358,7 @@ struct VZRenderer::Impl final {
 
         // Large text uses outlines. Draw all glyphs in the same way, they are the same size anyway. The atlas only works with paints that
         // don't have an image
-        auto const pixelsPerEm = getAverageScale(juce::AffineTransform::scale(glyphs[0].scaleX, glyphs[0].scaleY).followedBy(t)) * pixelRatio;
+        auto const pixelsPerEm = getAverageScale(VZTransform::scale(glyphs[0].scaleX, glyphs[0].scaleY).followedBy(t)) * pixelRatio;
         if (pixelsPerEm > cache.maxPixelsPerEm || (paint.type != VZPaintType::Colour && paint.type != VZPaintType::Gradient)) {
             for (auto const& glyph : glyphs) {
                 auto const& [index, x, y, scaleX, scaleY] = glyph;
@@ -2347,7 +2366,7 @@ struct VZRenderer::Impl final {
                 if (info.hasColours)
                     drawGlyphImage(glyph, transform);
                 else if (!info.outline.isEmpty())
-                    fillPathWith(paint, info.outline, info.outlineHash, juce::AffineTransform::scale(scaleX, scaleY).translated(x, y).followedBy(t));
+                    fillPathWith(paint, info.outline, info.outlineHash, VZTransform::scale(scaleX, scaleY).translated(x, y).followedBy(t));
             }
             return;
         }
@@ -2371,11 +2390,11 @@ struct VZRenderer::Impl final {
         }
     }
 
-    void drawGlyphImage(VZGraphics::Glyph const& glyph, juce::AffineTransform const& transform)
+    void drawGlyphImage(VZGraphics::Glyph const& glyph, VZTransform const& transform)
     {
         auto const& info = glyphAtlas[glyph.index];
-        juce::Rectangle<float> const area(glyph.x + info.x * glyph.scaleX, glyph.y + info.y * glyph.scaleY, info.width * glyph.scaleX, info.height * glyph.scaleY);
-        VZPaint paint { .type = VZPaintType::Image, .transform = juce::AffineTransform::translation(area.getPosition()), .innerColour = juce::Colours::white.withAlpha(state().paint.innerColour.getFloatAlpha()), .image = info.image };
+        VZRectangle<float> const area(glyph.x + info.x * glyph.scaleX, glyph.y + info.y * glyph.scaleY, info.width * glyph.scaleX, info.height * glyph.scaleY);
+        VZPaint paint { .type = VZPaintType::Image, .transform = VZTransform::translation(area.getPosition()), .innerColour = VZColours::white.withAlpha(state().paint.innerColour.getFloatAlpha()), .image = info.image };
         paint.imageSize[0] = area.getWidth();
         paint.imageSize[1] = area.getHeight();
         states.push_back(state());
@@ -2391,13 +2410,13 @@ struct VZRenderer::Impl final {
 
     std::vector<State> states = { State() };
     std::vector<Layer> layers;
-    std::vector<juce::Rectangle<int>> damage;
+    std::vector<VZRectangle<int>> damage;
     float pixelRatio = 1.0f;
 
     VZPathCache paths;
     VZGlyphAtlas glyphAtlas;
     VZColourRamps colourRamps;
-    std::vector<VZPoint> points; // of the geometry that we're making
+    std::vector<VZPathPoint> points; // of the geometry that we're making
 
     struct TextEntry {
         std::optional<VZGraphics::Text> text;
@@ -2438,7 +2457,7 @@ void VZRenderer::runTasks()
         task(*impl->backend);
 }
 
-void VZRenderer::beginFrame(float const width, float const height, float const pixelRatio, bool const clear, std::vector<juce::Rectangle<int>> areas)
+void VZRenderer::beginFrame(float const width, float const height, float const pixelRatio, bool const clear, std::vector<VZRectangle<int>> areas)
 {
     impl->states.assign(1, {});
     impl->damage = std::move(areas);
@@ -2464,7 +2483,7 @@ void VZRenderer::draw(VZGraphics const& graphics)
     graphics.replay(*impl);
 }
 
-VZTexture::VZTexture(std::shared_ptr<VZRenderer> const& targetRenderer, juce::Image const& image, int const flags, bool const shouldCopy)
+VZTexture::VZTexture(std::shared_ptr<VZRenderer> const& targetRenderer, VZImage const& image, int const flags, bool const shouldCopy)
     : renderer(targetRenderer)
     , bounds(image.getBounds())
     , alphaOnly(image.isSingleChannel())
@@ -2474,7 +2493,7 @@ VZTexture::VZTexture(std::shared_ptr<VZRenderer> const& targetRenderer, juce::Im
         auto const maxSize = backend.getMaxImageSize();
         for (int y = 0; y < bounds.getHeight(); y += maxSize)
             for (int x = 0; x < bounds.getWidth(); x += maxSize)
-                tiles.push_back({ backend.reserveImage(), juce::Rectangle<int>(x, y, maxSize, maxSize).getIntersection(bounds) });
+                tiles.push_back({ backend.reserveImage(), VZRectangle<int>(x, y, maxSize, maxSize).getIntersection(bounds) });
     }
     setImage(image, shouldCopy, flags);
 }
@@ -2490,7 +2509,7 @@ VZTexture::~VZTexture()
             target->addTask([id = tile.image](VZBackend& backend) { backend.deleteImage(id); });
 }
 
-void VZTexture::update(juce::Image const& image, bool const shouldCopy)
+void VZTexture::update(VZImage const& image, bool const shouldCopy)
 {
     jassert(image.getBounds() == bounds && image.isSingleChannel() == alphaOnly);
     setImage(image, shouldCopy, {});
@@ -2507,19 +2526,22 @@ void VZTexture::detach()
     }
 }
 
-// Only software images work on every thread
-static juce::Image getSoftwareCopy(juce::Image const& image)
+static VZImage getCopy(VZImage const& image)
 {
-    auto const softwareImage = juce::SoftwareImageType().convert(image);
-    return softwareImage == image ? image.createCopy() : softwareImage;
+#if JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
+    // Only software images work on every thread
+    if (auto const softwareImage = juce::SoftwareImageType().convert(image); softwareImage != image)
+        return softwareImage;
+#endif
+    return image.createCopy();
 }
 
-void VZTexture::setImage(juce::Image const& image, bool const shouldCopy, std::optional<int> const newFlags)
+void VZTexture::setImage(VZImage const& image, bool const shouldCopy, std::optional<int> const newFlags)
 {
     auto const target = renderer.lock();
-    auto newImage = shouldCopy ? getSoftwareCopy(image) : image;
-    if (target && image.isRGB())
-        newImage = newImage.convertedToFormat(juce::Image::ARGB);
+    auto newImage = shouldCopy ? getCopy(image) : image;
+    if (target && !image.isARGB() && !image.isSingleChannel())
+        newImage = newImage.convertedToFormat(VZPixelFormat::ARGB);
 
     // If the previous image is still waiting, this one takes its place
     std::lock_guard const guard(pixels->lock);
@@ -2536,7 +2558,7 @@ void VZTexture::setImage(juce::Image const& image, bool const shouldCopy, std::o
 
         for (auto const& [id, area] : tiles) {
             auto const width = area.getWidth(), height = area.getHeight();
-            juce::Image::BitmapData const data(pixels->image, area, juce::Image::BitmapData::readOnly);
+            VZImage::BitmapData const data(pixels->image, area, VZImage::BitmapData::readOnly);
             auto const canCreateWithPixels = data.lineStride == VZBackend::getBytesPerRow(data.pixelFormat, width);
             if (newFlags)
                 backend.createImage(id, data.pixelFormat, width, height, *newFlags, canCreateWithPixels ? data.data : nullptr);

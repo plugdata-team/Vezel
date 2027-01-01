@@ -9,6 +9,7 @@
 #include "VZShader.h"
 
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -28,15 +29,16 @@ public:
 
     struct Tile {
         int image;
-        juce::Rectangle<int> bounds;
+        VZRectangle<int> bounds;
     };
 
     // Without a copy, the renderer reads from the image itself later. Then you have to call detach()
-    VZTexture(std::shared_ptr<VZRenderer> const& renderer, juce::Image const& image, int flags, bool shouldCopy = true);
+    VZTexture(std::shared_ptr<VZRenderer> const& renderer, VZImage const& image, int flags, bool shouldCopy = true);
+    VZTexture(VZTexture const&) = delete;
     ~VZTexture();
 
     // Replaces the pixels, with an image of the same size and format
-    void update(juce::Image const& image, bool shouldCopy = true);
+    void update(VZImage const& image, bool shouldCopy = true);
 
     // Lets go of the image, with a copy if it's still necessary. Do that on the message thread before the image changes, and after needsImage() is false
     void detach();
@@ -52,6 +54,11 @@ public:
         return !renderer.owner_before(other) && !other.owner_before(renderer);
     }
 
+    bool isLost() const
+    {
+        return renderer.expired();
+    }
+
     bool isAlphaOnly() const
     {
         return alphaOnly;
@@ -63,13 +70,13 @@ public:
         return tiles;
     }
 
-    juce::Rectangle<int> getBounds() const
+    VZRectangle<int> getBounds() const
     {
         return bounds;
     }
 
     // Only for when there is no renderer
-    juce::Image const& getImage() const
+    VZImage const& getImage() const
     {
         return pixels->image;
     }
@@ -78,24 +85,60 @@ private:
     // The render thread uses this as well
     struct Pixels {
         std::mutex lock;
-        juce::Image image;
+        VZImage image;
         bool isCopy = false;
         std::atomic<bool> isNeeded = false; // until they're on the GPU
     };
 
-    void setImage(juce::Image const& image, bool shouldCopy, std::optional<int> newFlags);
+    void setImage(VZImage const& image, bool shouldCopy, std::optional<int> newFlags);
 
     std::weak_ptr<VZRenderer> const renderer;
-    juce::Rectangle<int> const bounds;
+    VZRectangle<int> const bounds;
     bool const alphaOnly;
     std::vector<Tile> tiles;
     std::shared_ptr<Pixels> const pixels = std::make_shared<Pixels>();
+};
 
-    JUCE_DECLARE_NON_COPYABLE(VZTexture)
+struct VZStroke {
+    enum Joint {
+        mitered,
+        curved,
+        beveled
+    };
+    enum Cap {
+        butt,
+        square,
+        rounded
+    };
+
+    explicit VZStroke(float const lineThickness, Joint const lineJoint = mitered, Cap const lineCap = butt, float const limit = 4.0f)
+        : thickness(lineThickness)
+        , joint(lineJoint)
+        , cap(lineCap)
+        , miterLimit(std::max(1.0f, limit))
+    {
+    }
+
+    // How far it can stick out of the bounds of its path
+    float getExtent() const
+    {
+        return thickness * (joint == mitered ? std::max(1.0f, miterLimit * 0.5f) : 1.0f);
+    }
+
+    float thickness;
+    Joint joint;
+    Cap cap;
+    float miterLimit; // sharp corners become flat if they are longer than this from the inside to the outside, in line thicknesses
+};
+
+enum class VZImageQuality {
+    pixelated,
+    smooth,
+    mipmapped // also looks good if the image gets much smaller
 };
 
 // Has the same functions as juce::Graphics, and some extra ones for things that the GPU can draw quickly.
-// It only writes down what to draw, so VZRenderer can draw it on the GPU, VZFallbackRenderer with JUCE, or VZSVGRenderer to an image
+// It only writes down what to draw, so VZRenderer can draw it on the GPU, VZSVGRenderer to an image, or VZFallbackRenderer with JUCE
 class VZGraphics final {
 public:
     using DrawFunction = std::function<void(VZGraphics&)>;
@@ -107,20 +150,23 @@ public:
 
     // What a glyph looks like, in ems. Emoji have an image instead of an outline
     struct GlyphShape {
-        juce::Path outline;
-        juce::Image image;
-        juce::Rectangle<float> imageArea;
+        VZPath outline;
+        VZImage image;
+        VZRectangle<float> imageArea;
     };
 
-    static GlyphShape getGlyphShape(juce::Typeface const& typeface, int glyph);
+    static GlyphShape getGlyphShape(VZFont const& font, int glyph);
+    static VZFont getDefaultFont();
 
     explicit VZGraphics(VZGraphicsContext& context);
+    VZGraphics(VZGraphics const&) = delete;
 
     ~VZGraphics()
     {
         clear();
     }
 
+#if JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED // these are in vezel_juce
     // This is what JUCE draws with, so they share the clip region and transform. Returns nothing if it doesn't draw on the GPU,
     // for example when making a snapshot of a component
     static VZGraphics* from(juce::Graphics const& g);
@@ -128,8 +174,19 @@ public:
     // Draws without the GPU, for example to an image
     static void draw(juce::Graphics& g, DrawFunction const& draw);
 
+    void drawTextLayout(juce::TextLayout const& layout, VZRectangle<float> area, bool clipToArea = true);
+
+    void strokePath(VZPath const& path, juce::PathStrokeType const& type, VZTransform const& transform = {});
+    void drawLine(juce::Line<float> const& line, float const thickness = 1.0f) { drawLine(line.getStart(), line.getEnd(), thickness); }
+    void drawDashedLine(juce::Line<float> const& line, float const thickness, float const dashLength) { drawDashedLine(line.getStart(), line.getEnd(), thickness, dashLength); }
+    void setImageResamplingQuality(juce::Graphics::ResamplingQuality const quality) { setImageQuality(static_cast<VZImageQuality>(quality)); }
+
+    // Paints a component at the current origin
+    void drawComponent(juce::Component& component);
+#endif
+
     // Returns an SVG image that shows this area
-    static juce::String createSVG(juce::Rectangle<int> area, DrawFunction const& draw);
+    static VZString createSVG(VZRectangle<int> area, DrawFunction const& draw);
 
     struct ScopedSaveState {
         explicit ScopedSaveState(VZGraphics& g)
@@ -138,13 +195,14 @@ public:
             graphics.saveState();
         }
 
+        ScopedSaveState(ScopedSaveState const&) = delete;
+
         ~ScopedSaveState()
         {
             graphics.restoreState();
         }
 
         VZGraphics& graphics;
-        JUCE_DECLARE_NON_COPYABLE(ScopedSaveState)
     };
 
     float getPhysicalPixelScaleFactor() const;
@@ -161,10 +219,10 @@ public:
             add(DrawCall::Restore);
     }
 
-    void setOrigin(juce::Point<int> const origin)
+    void setOrigin(VZPoint<int> const origin)
     {
         if (!origin.isOrigin())
-            addTransform(juce::AffineTransform::translation(origin.toFloat()));
+            addTransform(VZTransform::translation(origin.toFloat()));
     }
 
     void setOrigin(int const x, int const y)
@@ -172,35 +230,35 @@ public:
         setOrigin({ x, y });
     }
 
-    void addTransform(juce::AffineTransform const& transform)
+    void addTransform(VZTransform const& transform)
     {
         state().transform = transform.followedBy(state().transform);
         add(DrawCall::AddTransform, transform);
     }
 
     // Rectangles and round corners are free, and a few rectangles at once are cheap. Every other clip region draws to a separate texture until the state gets restored
-    bool reduceClipRegion(juce::Rectangle<int> const area)
+    bool reduceClipRegion(VZRectangle<int> const area)
     {
         return reduceClipRegion(area.toFloat());
     }
 
-    bool reduceClipRegion(juce::Rectangle<float> const area, float const cornerSize = 0.0f)
+    bool reduceClipRegion(VZRectangle<float> const area, float const cornerSize = 0.0f)
     {
         state().clip = getVisiblePart(getTransformedBounds(area));
         add(DrawCall::ReduceClip, area, cornerSize);
         return !state().clip.isEmpty();
     }
 
-    bool reduceClipRegion(juce::Path const& path, juce::AffineTransform const& transform = {});
-    bool reduceClipRegion(juce::RectangleList<int> const& areas);
-    void excludeClipRegion(juce::Rectangle<int> area);
+    bool reduceClipRegion(VZPath const& path, VZTransform const& transform = {});
+    bool reduceClipRegion(std::span<VZRectangle<int> const> areas); // also takes a juce::RectangleList
+    void excludeClipRegion(VZRectangle<int> area);
 
-    bool clipRegionIntersects(juce::Rectangle<int> const area) const
+    bool clipRegionIntersects(VZRectangle<int> const area) const
     {
         return !getVisiblePart(getTransformedBounds(area.toFloat())).isEmpty();
     }
 
-    juce::Rectangle<int> getClipBounds() const
+    VZRectangle<int> getClipBounds() const
     {
         if (state().clip.isEmpty() || state().transform.isSingularity())
             return {};
@@ -215,25 +273,25 @@ public:
     void beginTransparencyLayer(float const opacity)
     {
         states.push_back(state());
-        layers.push_back({ add(DrawCall::BeginLayer, opacity, false, juce::Rectangle<float>()), drawnAreas.size() });
+        layers.push_back({ add(DrawCall::BeginLayer, opacity, false, VZRectangle<float>()), drawnAreas.size() });
     }
 
     void endTransparencyLayer();
 
-    void setColour(juce::Colour const colour)
+    void setColour(VZColour const colour)
     {
         state().colour = colour;
         add(DrawCall::SetColour, colour);
     }
 
-    void setGradientFill(juce::ColourGradient const& gradient)
+    void setGradientFill(VZGradient const& gradient)
     {
         setGradientFill(gradient, {}, 1.0f);
     }
 
-    void setTiledImageFill(juce::Image const& image, int const x, int const y, float const opacity)
+    void setTiledImageFill(VZImage const& image, int const x, int const y, float const opacity)
     {
-        setImageFill(image, juce::AffineTransform::translation(juce::Point(x, y).toFloat()), opacity);
+        setImageFill(image, VZTransform::translation(VZPoint<int>(x, y)), opacity);
     }
 
     void fillAll()
@@ -241,122 +299,117 @@ public:
         fillRect(getClipBounds());
     }
 
-    void fillRect(juce::Rectangle<int> const area)
+    void fillRect(VZRectangle<int> const area)
     {
         fillRect(area.toFloat());
     }
 
-    void fillRect(juce::Rectangle<float> const area)
+    void fillRect(VZRectangle<float> const area)
     {
         addDraw(area, DrawCall::FillRect, area);
     }
 
-    void drawRect(juce::Rectangle<float> const area, float const thickness = 1.0f)
+    void drawRect(VZRectangle<float> const area, float const thickness = 1.0f)
     {
         addDraw(area, DrawCall::StrokeRect, area, thickness);
     }
 
-    void fillRoundedRectangle(juce::Rectangle<float> const area, float const cornerSize)
+    void fillRoundedRectangle(VZRectangle<float> const area, float const cornerSize)
     {
         addDraw(area, DrawCall::FillRoundedRect, area, cornerSize);
     }
 
-    void drawRoundedRectangle(juce::Rectangle<float> const area, float const cornerSize, float const thickness)
+    void drawRoundedRectangle(VZRectangle<float> const area, float const cornerSize, float const thickness)
     {
         addDraw(area.expanded(thickness * 0.5f), DrawCall::StrokeRoundedRect, area, cornerSize, thickness);
     }
 
-    void fillEllipse(juce::Rectangle<float> const area)
+    void fillEllipse(VZRectangle<float> const area)
     {
         addDraw(area, DrawCall::FillEllipse, area);
     }
 
-    void drawEllipse(juce::Rectangle<float> const area, float const thickness)
+    void drawEllipse(VZRectangle<float> const area, float const thickness)
     {
         addDraw(area.expanded(thickness * 0.5f), DrawCall::StrokeEllipse, area, thickness);
     }
 
-    void drawLine(juce::Line<float> const line, float const thickness = 1.0f)
+    void drawLine(VZPoint<float> const start, VZPoint<float> const end, float const thickness = 1.0f)
     {
-        addDraw(getLineBounds(line, thickness), DrawCall::DrawLine, line, thickness);
+        addDraw(getLineBounds(start, end, thickness), DrawCall::DrawLine, start, end, thickness);
     }
 
     void drawLine(float const x1, float const y1, float const x2, float const y2, float const thickness = 1.0f)
     {
-        drawLine({ x1, y1, x2, y2 }, thickness);
+        drawLine({ x1, y1 }, { x2, y2 }, thickness);
     }
 
-    void fillPath(juce::Path const& path, juce::AffineTransform const& transform = {})
+    void fillPath(VZPath const& path, VZTransform const& transform = {})
     {
         addDraw(path.getBoundsTransformed(transform), DrawCall::FillPath, path, transform);
     }
 
-    void strokePath(juce::Path const& path, juce::PathStrokeType const& type, juce::AffineTransform const& transform = {});
+    void strokePath(VZPath const& path, VZStroke const& stroke, VZTransform const& transform = {});
 
-    void setFont(juce::Font const& font)
+    void setFont(VZFont const& font)
     {
         state().font = font;
     }
 
     // The render thread figures out where the glyphs go, so this is faster than going through juce::Graphics
-    void drawText(juce::String const& text, juce::Rectangle<float> area, juce::Justification justification, bool useEllipsis = true);
+    void drawText(VZString const& text, VZRectangle<float> area, VZJustification justification, bool useEllipsis = true);
 
-    void setImageResamplingQuality(juce::Graphics::ResamplingQuality const quality)
+    void setImageQuality(VZImageQuality const quality)
     {
         state().quality = quality;
     }
 
     // Images only get uploaded to the GPU when they are new, or when their pixels have changed
-    void drawImage(juce::Image const& image, juce::Rectangle<float> const area, bool const fillAlphaChannelWithCurrentBrush = false)
+    void drawImage(VZImage const& image, VZRectangle<float> const area, bool const fillAlphaChannelWithCurrentBrush = false)
     {
         if (!image.isValid())
             return;
 
-        auto const scale = juce::AffineTransform::scale(area.getWidth() / static_cast<float>(image.getWidth()), area.getHeight() / static_cast<float>(image.getHeight()));
+        auto const scale = VZTransform::scale(area.getWidth() / static_cast<float>(image.getWidth()), area.getHeight() / static_cast<float>(image.getHeight()));
         drawImageTransformed(image, scale.translated(area.getPosition()), fillAlphaChannelWithCurrentBrush);
     }
 
-    void drawImageTransformed(juce::Image const& image, juce::AffineTransform const& transform, bool fillAlphaChannelWithCurrentBrush = false);
+    void drawImageTransformed(VZImage const& image, VZTransform const& transform, bool fillAlphaChannelWithCurrentBrush = false);
 
     // Not in juce::Graphics:
 
     // Fills it and draws an outline with a thickness of 1 at once
-    void fillRoundedRectangle(juce::Rectangle<float> const area, float const cornerSize, juce::Colour const fill, juce::Colour const outline)
+    void fillRoundedRectangle(VZRectangle<float> const area, float const cornerSize, VZColour const fill, VZColour const outline)
     {
         addDraw(area, DrawCall::DrawRoundedRect, area, cornerSize, fill, outline);
     }
 
-    void drawShadow(juce::Rectangle<float> const area, float const cornerSize, float const blur, juce::Colour const colour)
+    void drawShadow(VZRectangle<float> const area, float const cornerSize, float const blur, VZColour const colour)
     {
         addDraw(area.expanded(blur), DrawCall::DrawShadow, area, cornerSize, blur, colour);
     }
 
     // The space in between the dashes has the same length
-    void drawDashedLine(juce::Line<float> const line, float const thickness, float const dashLength)
+    void drawDashedLine(VZPoint<float> const start, VZPoint<float> const end, float const thickness, float const dashLength)
     {
-        addDraw(getLineBounds(line, thickness), DrawCall::DrawDashedLine, line, thickness, dashLength);
+        addDraw(getLineBounds(start, end, thickness), DrawCall::DrawDashedLine, start, end, thickness, dashLength);
     }
 
     // Fills the area with a background, and dots around the origin. Leaves out the dots that aren't on a major row or column, so an interval of 1 shows all of them
-    void drawDotGrid(juce::Rectangle<float> const area, float const spacing, int const majorInterval, float const radius, juce::Colour const background, juce::Colour const dots, juce::Colour const majorDots)
+    void drawDotGrid(VZRectangle<float> const area, float const spacing, int const majorInterval, float const radius, VZColour const background, VZColour const dots, VZColour const majorDots)
     {
-        addDraw(area, DrawCall::DrawDotGrid, area, spacing, static_cast<float>(juce::jmax(1, majorInterval)), radius, background, dots, majorDots);
+        addDraw(area, DrawCall::DrawDotGrid, area, spacing, static_cast<float>(std::max(1, majorInterval)), radius, background, dots, majorDots);
     }
 
     // Fills an area with your own shader. It doesn't draw in the hole, which makes shapes that are empty in the middle faster
-    void fillWithShader(VZShader const& shader, juce::Rectangle<float> area, VZShader::Parameters const& parameters, juce::Rectangle<float> hole = {});
+    void fillWithShader(VZShader const& shader, VZRectangle<float> area, VZShader::Parameters const& parameters, VZRectangle<float> hole = {});
 
     // Draws a line along a path with your own shader. The line sticks out by half of its thickness at both ends, so the shader can
     // draw its own line ends. It shares the path instead of copying it, because there can be thousands of these
-    void strokeWithShader(VZShader const& shader, std::shared_ptr<juce::Path const> path, float thickness, VZShader::Parameters const& parameters);
-
-    void drawTextLayout(juce::TextLayout const& layout, juce::Rectangle<float> area, bool clipToArea = true);
-
-    // Paints a component at the current origin
-    void drawComponent(juce::Component& component);
+    void strokeWithShader(VZShader const& shader, std::shared_ptr<VZPath const> path, float thickness, VZShader::Parameters const& parameters);
 
     // Draws an image that only stays on the GPU, always at full opacity. The function loads it, if that didn't happen yet or if the texture is lost. Returns false if that fails
-    bool drawTexture(VZTexture::Ptr& texture, juce::Point<float> position, std::function<juce::Image()> const& loadImage);
+    bool drawTexture(VZTexture::Ptr& texture, VZPoint<float> position, std::function<VZImage()> const& loadImage);
 
     enum class DrawCall : uint8_t {
         Save,
@@ -451,7 +504,7 @@ public:
     struct GlyphCache;
 
     // Returns the index of a glyph
-    using FindGlyph = std::function<int(juce::Typeface const& typeface, uint32_t fontId, int glyph)>;
+    using FindGlyph = std::function<int(VZFont const& font, uint32_t fontId, int glyph)>;
 
     struct Text {
         std::vector<Glyph> layout(FindGlyph const& findGlyph) const;
@@ -463,10 +516,10 @@ public:
                 && text == other.text && font == other.font && font.getTypefacePtr() == other.font.getTypefacePtr(); // the default typeface can change
         }
 
-        juce::Font font;
-        juce::String text;
-        juce::Rectangle<float> area;
-        juce::Justification justification;
+        VZFont font;
+        VZString text;
+        VZRectangle<float> area;
+        VZJustification justification;
         bool useEllipsis;
         mutable std::shared_ptr<GlyphCache> cache; // for renderers that draw this more than once
     };
@@ -474,22 +527,24 @@ public:
     struct GlyphRun {
         std::vector<Glyph> layout(FindGlyph const& findGlyph) const;
 
-        juce::Font font;
+        VZFont font;
         std::span<uint16_t const> numbers;
-        std::span<juce::Point<float> const> positions;
+        std::span<VZPoint<float> const> positions;
         mutable std::shared_ptr<GlyphCache> cache;
     };
 
 private:
     friend class VZGraphicsContext;
+    friend class VZLowLevelGraphicsContext;
     friend class VZComponentPainter;
+    friend class VZSurface;
 
     struct State {
-        juce::Rectangle<int> clip { -1'000'000, -1'000'000, 2'000'000, 2'000'000 };
-        juce::AffineTransform transform;
-        juce::Font font;
-        juce::Colour colour = juce::Colours::black; // images use the opacity, or the whole colour if they only have an alpha channel
-        juce::Graphics::ResamplingQuality quality = juce::Graphics::mediumResamplingQuality;
+        VZRectangle<int> clip { -1'000'000, -1'000'000, 2'000'000, 2'000'000 };
+        VZTransform transform;
+        VZFont font;
+        VZColour colour = VZColours::black; // images use the opacity, or the whole colour if they only have an alpha channel
+        VZImageQuality quality = VZImageQuality::smooth;
     };
 
     State& state()
@@ -515,7 +570,7 @@ private:
 
     void drawFallback(VZShader const& shader, VZShader::Shape shape, VZShader::Parameters const& parameters);
 
-    juce::Rectangle<int> getTransformedBounds(juce::Rectangle<float> const& area) const
+    VZRectangle<int> getTransformedBounds(VZRectangle<float> const& area) const
     {
         if (area.isEmpty() || state().transform.isSingularity())
             return {};
@@ -523,34 +578,35 @@ private:
         return area.transformedBy(state().transform).getSmallestIntegerContainer();
     }
 
-    juce::Rectangle<int> getVisiblePart(juce::Rectangle<int> area) const
+    VZRectangle<int> getVisiblePart(VZRectangle<int> area) const
     {
         area = area.getIntersection(state().clip);
         if (visibleAreas.empty())
             return area;
 
-        juce::Rectangle<int> result;
+        VZRectangle<int> result;
         for (auto const& visibleArea : visibleAreas)
             result = result.getUnion(visibleArea.getIntersection(area));
         return result;
     }
 
-    void setGradientFill(juce::ColourGradient const& gradient, juce::AffineTransform const& transform, float const opacity)
+    void setGradientFill(VZGradient const& gradient, VZTransform const& transform, float const opacity)
     {
-        state().colour = juce::Colours::black.withAlpha(opacity);
+        state().colour = VZColours::black.withAlpha(opacity);
         add(DrawCall::SetGradient, gradient, transform, opacity);
     }
 
-    void setImageFill(juce::Image const& image, juce::AffineTransform const& transform, float opacity);
+    void setImageFill(VZImage const& image, VZTransform const& transform, float opacity);
 
-    void drawGlyphs(juce::Span<uint16_t const> glyphs, juce::Span<juce::Point<float> const> positions, juce::AffineTransform const& transform);
+    void drawGlyphs(std::span<uint16_t const> glyphs, std::span<VZPoint<float> const> positions, VZTransform const& transform);
+    void drawUnderlinedText(VZString const& text, VZRectangle<float> area, VZJustification justification, bool useEllipsis);
 
-    void drawTexture(VZTexture::Ptr const& texture, juce::AffineTransform const& transform)
+    void drawTexture(VZTexture::Ptr const& texture, VZTransform const& transform)
     {
         drawTexture(texture, transform, state().quality);
     }
 
-    void drawTexture(VZTexture::Ptr const& texture, juce::AffineTransform const& transform, juce::Graphics::ResamplingQuality const quality)
+    void drawTexture(VZTexture::Ptr const& texture, VZTransform const& transform, VZImageQuality const quality)
     {
         addDraw(texture->getBounds().toFloat().transformedBy(transform), DrawCall::DrawTexture, texture, transform, state().colour, quality);
     }
@@ -559,7 +615,7 @@ private:
     struct alignas(8) Command {
         DrawCall type;
         uint32_t size; // including the arguments, which come right after this
-#if JUCE_DEBUG
+#ifndef NDEBUG
         std::type_info const* argumentTypes = nullptr;
 #endif
     };
@@ -578,9 +634,9 @@ private:
     static constexpr bool isAnyOf = (std::is_same_v<T, Types> || ...);
 
     struct Layer {
-        std::tuple<float, bool, juce::Rectangle<float>>* arguments; // of its command
+        std::tuple<float, bool, VZRectangle<float>>* arguments; // of its command
         size_t firstArea; // in drawnAreas
-        juce::Rectangle<float> bounds {};
+        VZRectangle<float> bounds {};
         bool needsTexture = false;
     };
 
@@ -593,14 +649,14 @@ private:
     template<typename... Args>
     std::tuple<std::decay_t<Args>...>* add(DrawCall const type, Args&&... args)
     {
-        static_assert(!(isAnyOf<std::decay_t<Args>, int, double, juce::Rectangle<int>, juce::Line<int>> || ...), "Renderers only take floats");
+        static_assert(!(isAnyOf<std::decay_t<Args>, int, double, VZRectangle<int>, VZPoint<int>> || ...), "Renderers only take floats");
         using Arguments = std::tuple<std::decay_t<Args>...>;
         static_assert(alignof(Arguments) <= alignof(Command));
         auto* command = allocate(type, sizeof(Arguments));
         auto* arguments = new (command + 1) Arguments(std::forward<Args>(args)...);
         if constexpr (!std::is_trivially_destructible_v<Arguments>)
             destructors.push_back({ arguments, [](void* object) { std::destroy_at(static_cast<Arguments*>(object)); } });
-#if JUCE_DEBUG
+#ifndef NDEBUG
         command->argumentTypes = &typeid(Arguments);
 #endif
         if (type == DrawCall::DrawRecording || type == DrawCall::SetBlendMode)
@@ -611,7 +667,7 @@ private:
 
     // Use this for everything that draws, with the area that it draws to
     template<typename... Args>
-    void addDraw(juce::Rectangle<float> const& area, DrawCall const type, Args&&... args)
+    void addDraw(VZRectangle<float> const& area, DrawCall const type, Args&&... args)
     {
         if (!layers.empty())
             addToLayers(area, area);
@@ -619,11 +675,11 @@ private:
     }
 
     // The bounds can be larger than the area, for text with letters that stick out of the line
-    void addToLayers(juce::Rectangle<float> const& area, juce::Rectangle<float> const& bounds);
+    void addToLayers(VZRectangle<float> const& area, VZRectangle<float> const& bounds);
 
-    static juce::Rectangle<float> getLineBounds(juce::Line<float> const& line, float const thickness)
+    static VZRectangle<float> getLineBounds(VZPoint<float> const start, VZPoint<float> const end, float const thickness)
     {
-        return juce::Rectangle<float>(line.getStart(), line.getEnd()).expanded(thickness * 0.5f);
+        return VZRectangle<float>(start, end).expanded(thickness * 0.5f);
     }
 
     // Copies something that the next command needs, it stays valid until clear()
@@ -648,7 +704,7 @@ private:
     template<typename... Args>
     static std::tuple<Args...> const& getArguments(Command const& command)
     {
-#if JUCE_DEBUG
+#ifndef NDEBUG
         jassert(*command.argumentTypes == typeid(std::tuple<Args...>)); // add() needs to get exactly the same types
 #endif
         return *reinterpret_cast<std::tuple<Args...> const*>(&command + 1);
@@ -704,42 +760,7 @@ private:
     VZGraphicsContext& context;
     std::vector<State> states;
     std::vector<Layer> layers;
-    std::vector<juce::Rectangle<float>> drawnAreas; // by everything in a layer, in the coordinates of the window
-    std::vector<juce::Rectangle<int>> visibleAreas; // everything is visible if this is empty
+    std::vector<VZRectangle<float>> drawnAreas; // by everything in a layer, in the coordinates of the window
+    std::vector<VZRectangle<int>> visibleAreas; // everything is visible if this is empty
     bool canMove = false; // this gets drawn in another place, so the edges can end up in between pixels
-
-    JUCE_DECLARE_NON_COPYABLE(VZGraphics)
-};
-
-// Draws a component with a function that uses VZGraphics, instead of with paint()
-class VZComponentPainter final : public juce::CachedComponentImage {
-public:
-    using DrawFunction = VZGraphics::DrawFunction;
-
-    enum Caching {
-        NoCaching,
-        CacheUntilRepaint
-    };
-
-    // Without a function, it paints the component as usual
-    explicit VZComponentPainter(juce::Component& componentToDraw, Caching cachingMode, DrawFunction draw = nullptr);
-
-    void draw(VZGraphics& g);
-
-    // JUCE calls this instead of painting the component
-    void paint(juce::Graphics& g) override;
-    bool invalidate(juce::Rectangle<int> const& area) override;
-    bool invalidateAll() override;
-    void releaseResources() override;
-
-private:
-    void drawUncached(VZGraphics& g);
-
-    juce::Component& component;
-    Caching const caching;
-    DrawFunction const drawFunction;
-
-    std::shared_ptr<VZGraphics const> recording;
-    std::weak_ptr<VZRenderer> recordedRenderer;
-    float recordedScale = 0.0f; // 0 if it needs to be drawn again, also if it got repainted while drawing
 };

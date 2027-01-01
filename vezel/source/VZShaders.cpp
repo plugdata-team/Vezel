@@ -68,7 +68,7 @@ precision highp int;
 #define LAYER 12
 #define CUSTOM 13 // and everything after it
 
-// Mirrors juce::AffineTransform, with padding
+// Mirrors VZTransform, with padding
 struct Transform {
     float mat00, mat01, mat02, mat10, mat11, mat12, extra1, extra2;
 };
@@ -106,7 +106,7 @@ layout(std140) uniform Calls {
 // The size of the target in logical pixels, and 1 / its size in physical pixels
 uniform vec4 view;
 
-// Mirrors VZPoint. OpenGL 3.2 and ES 3 can only read this many of them from a texture
+// Mirrors VZPathPoint. OpenGL 3.2 and ES 3 can only read this many of them from a texture
 uniform highp sampler2D points;
 
 vec4 getPoint(int index)

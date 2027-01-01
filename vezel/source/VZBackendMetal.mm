@@ -57,10 +57,10 @@ public:
         , presentSemaphore(dispatch_semaphore_create(maxPresents))
     {
         Owned<id<MTLLibrary>> library;
-        bool const compiled = compileShaders(true, [&](juce::String const& source) {
+        bool const compiled = compileShaders(true, [&](std::string const& source) {
             NSError* error = nil;
-            library = Owned<id<MTLLibrary>>([device newLibraryWithSource:@(source.toRawUTF8()) options:nil error:&error]);
-            return library ? juce::String() : juce::String::fromUTF8(error.localizedDescription.UTF8String);
+            library = Owned<id<MTLLibrary>>([device newLibraryWithSource:@(source.c_str()) options:nil error:&error]);
+            return std::string(library ? "" : error.localizedDescription.UTF8String);
         });
         if (!compiled)
             return;
@@ -73,7 +73,7 @@ public:
         indexBuffer = Owned<id<MTLBuffer>>([device newBufferWithBytes:chunkIndices.data() length:sizeof(chunkIndices) options:MTLResourceStorageModeShared]);
 
         constexpr uint32_t transparent = 0;
-        emptyTexture = createTexture(juce::Image::ARGB, 1, 1, 0, &transparent);
+        emptyTexture = createTexture(VZPixelFormat::ARGB, 1, 1, 0, &transparent);
     }
 
     ~MetalBackend() override
@@ -88,7 +88,7 @@ public:
         return vertexFunction != nil;
     }
 
-    void createImage(int const image, juce::Image::PixelFormat const format, int const width, int const height, int const flags, void const* data) override
+    void createImage(int const image, VZPixelFormat const format, int const width, int const height, int const flags, void const* data) override
     {
         textures[image] = createTexture(format, width, height, flags, data);
     }
@@ -106,7 +106,7 @@ public:
 
     bool createFramebuffer(int const width, int const height) override
     {
-        auto const texture = createTexture(juce::Image::ARGB, width, height, VZImageFlags::RenderTarget, nullptr).texture;
+        auto const texture = createTexture(VZPixelFormat::ARGB, width, height, VZImageFlags::RenderTarget, nullptr).texture;
         if (!texture)
             return false;
 
@@ -115,7 +115,7 @@ public:
         return true;
     }
 
-    void present(int const width, int const height, float, juce::Colour) override
+    void present(int const width, int const height, float, VZColour) override
     {
         if (auto const size = CGSizeMake(width, height); !CGSizeEqualToSize(layer.drawableSize, size))
             layer.drawableSize = size;
@@ -184,7 +184,7 @@ public:
         frame->uniforms.size = 0;
     }
 
-    void endFrame(std::span<juce::Rectangle<int> const> const areas) override
+    void endFrame(std::span<VZRectangle<int> const> const areas) override
     {
         id<MTLCommandBuffer> commandBuffer = [commandQueue commandBuffer];
         auto const state = shared;
@@ -203,7 +203,7 @@ public:
         arrange();
 
         drawLayers([&](Pass const& pass) {
-            juce::Rectangle<int> const bounds(pass.width, pass.height);
+            VZRectangle<int> const bounds(pass.width, pass.height);
             drawPass(commandBuffer, pass, findImage(pass.image)->texture, bounds, { &bounds, 1 }, true);
         });
         drawPass(commandBuffer, passes.front(), framebuffer, framebufferBounds, areas, clearFramebuffer);
@@ -293,9 +293,9 @@ private:
         return it != textures.end() ? &it->second : nullptr;
     }
 
-    Texture createTexture(juce::Image::PixelFormat const format, int const width, int const height, int const flags, void const* data)
+    Texture createTexture(VZPixelFormat const format, int const width, int const height, int const flags, void const* data)
     {
-        auto const pixelFormat = format == juce::Image::SingleChannel ? MTLPixelFormatR8Unorm : MTLPixelFormatBGRA8Unorm;
+        auto const pixelFormat = format == VZPixelFormat::SingleChannel ? MTLPixelFormatR8Unorm : MTLPixelFormatBGRA8Unorm;
         bool const mipmapped = flags & VZImageFlags::GenerateMipmaps;
 
         auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:width height:height mipmapped:mipmapped];
@@ -397,16 +397,16 @@ private:
         stagingOffset = 0;
     }
 
-    static std::pair<MTLBlendFactor, MTLBlendFactor> getBlendFactors(juce::BlendMode const mode)
+    static std::pair<MTLBlendFactor, MTLBlendFactor> getBlendFactors(VZBlendMode const mode)
     {
         switch (mode) {
-        case juce::BlendMode::sourceOver:
+        case VZBlendMode::sourceOver:
             return { MTLBlendFactorOne, MTLBlendFactorOneMinusSourceAlpha };
-        case juce::BlendMode::destinationIn:
+        case VZBlendMode::destinationIn:
             return { MTLBlendFactorZero, MTLBlendFactorSourceAlpha };
-        case juce::BlendMode::destinationOut:
+        case VZBlendMode::destinationOut:
             return { MTLBlendFactorZero, MTLBlendFactorOneMinusSourceAlpha };
-        case juce::BlendMode::source:
+        case VZBlendMode::source:
         default:
             return { MTLBlendFactorOne, MTLBlendFactorZero };
         }
@@ -417,11 +417,11 @@ private:
         NSError* error = nil;
         Pipeline pipeline([device newRenderPipelineStateWithDescriptor:descriptor error:&error]);
         if (!pipeline)
-            juce::Logger::writeToLog("Vezel: failed to create pipeline: " + juce::String::fromUTF8(error.localizedDescription.UTF8String));
+            writeToLog(std::string("Vezel: failed to create pipeline: ") + error.localizedDescription.UTF8String);
         return pipeline;
     }
 
-    Pipelines const& getPipelines(juce::BlendMode const mode)
+    Pipelines const& getPipelines(VZBlendMode const mode)
     {
         auto& result = pipelines[static_cast<size_t>(mode)];
         if (result.normal)
@@ -433,10 +433,10 @@ private:
 
         auto* colour = descriptor.colorAttachments[0];
         colour.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        colour.blendingEnabled = mode != juce::BlendMode::source; // so the GPU can skip what is behind it
+        colour.blendingEnabled = mode != VZBlendMode::source; // so the GPU can skip what is behind it
         colour.sourceRGBBlendFactor = colour.sourceAlphaBlendFactor = source;
         colour.destinationRGBBlendFactor = colour.destinationAlphaBlendFactor = destination;
-        colour.rgbBlendOperation = colour.alphaBlendOperation = mode == maximumBlendMode ? MTLBlendOperationMax : MTLBlendOperationAdd;
+        colour.rgbBlendOperation = colour.alphaBlendOperation = mode == VZBlendMode::maximum ? MTLBlendOperationMax : MTLBlendOperationAdd;
 
         descriptor.fragmentFunction = fragmentFunction;
         result.normal = createPipeline(descriptor);
@@ -452,7 +452,7 @@ private:
         return result;
     }
 
-    void drawPass(id<MTLCommandBuffer> const commandBuffer, Pass const& pass, id<MTLTexture> const target, juce::Rectangle<int> const bounds, std::span<juce::Rectangle<int> const> const areas, bool const clear)
+    void drawPass(id<MTLCommandBuffer> const commandBuffer, Pass const& pass, id<MTLTexture> const target, VZRectangle<int> const bounds, std::span<VZRectangle<int> const> const areas, bool const clear)
     {
         auto* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
         descriptor.colorAttachments[0].texture = target;
@@ -484,8 +484,8 @@ private:
 
     void growPoints(int const capacity) override
     {
-        Owned<id<MTLBuffer>> const buffer([device newBufferWithLength:capacity * sizeof(VZPoint) options:MTLResourceStorageModeShared]);
-        movePoints(static_cast<VZPoint*>([buffer contents]), capacity);
+        Owned<id<MTLBuffer>> const buffer([device newBufferWithLength:capacity * sizeof(VZPathPoint) options:MTLResourceStorageModeShared]);
+        movePoints(static_cast<VZPathPoint*>([buffer contents]), capacity);
         pointBuffer = buffer;
     }
 
@@ -495,7 +495,7 @@ private:
         return { uniforms, frame->uniforms.size - 1 };
     }
 
-    void setScissor(juce::Rectangle<int> const area) override
+    void setScissor(VZRectangle<int> const area) override
     {
         [encoder setScissorRect:{ static_cast<NSUInteger>(area.getX()), static_cast<NSUInteger>(area.getY()), static_cast<NSUInteger>(area.getWidth()), static_cast<NSUInteger>(area.getHeight()) }];
     }
@@ -534,7 +534,7 @@ private:
     Owned<id<MTLCommandQueue>> const commandQueue;
     Function vertexFunction, fragmentFunction, pathFragmentFunction, singleFragmentFunction, solidFragmentFunction;
     Owned<id<MTLBuffer>> pointBuffer, indexBuffer;
-    Pipelines pipelines[static_cast<size_t>(maximumBlendMode) + 1];
+    Pipelines pipelines[static_cast<size_t>(VZBlendMode::maximum) + 1];
 
     std::unordered_map<int, Texture> textures;
     std::vector<Upload> uploads;
@@ -556,200 +556,3 @@ private:
     Pipelines const* activePipelines = nullptr;
     int boundImage = -1;
 };
-
-#if JUCE_MAC
-using NativeView = NSView;
-#else
-using NativeView = UIView;
-
-@interface VZMetalView : UIView
-@end
-
-@implementation VZMetalView
-
-+ (Class)layerClass
-{
-    return [CAMetalLayer class];
-}
-
-// Lets touches through
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event
-{
-    return NO;
-}
-
-@end
-#endif
-
-class MetalContext final : public VZBackendContext
-    , private juce::Thread
-    , private juce::ComponentMovementWatcher {
-public:
-    MetalContext(juce::Component& c, Callbacks& cb)
-        : Thread("Vezel Metal Renderer")
-        , ComponentMovementWatcher(&c)
-        , component(c)
-        , callbacks(cb)
-        , view(createView())
-        , layer(static_cast<CAMetalLayer*>(view.layer))
-        , vblank(&c, [this](double) {
-            if (renderRequested)
-                notify();
-        })
-    {
-        componentPeerChanged();
-        startThread(Priority::high);
-    }
-
-    ~MetalContext() override
-    {
-        stopThread(5000);
-        [view removeFromSuperview];
-        [view release];
-    }
-
-    // Normally the vblank wakes the render thread. Doing that for every mouse event fills up the queue of drawables, so dragging lags behind
-    void triggerRender() override
-    {
-        renderRequested = true;
-    }
-
-    float getScale() override
-    {
-        // JUCE leaves out the global scale here
-        auto const componentScale = juce::Component::getApproximateScaleFactorForComponent(&component) * juce::Desktop::getInstance().getGlobalScaleFactor();
-        if (auto const newScale = getPixelScale() * componentScale; newScale > 0.0f)
-            scale = newScale;
-        return scale;
-    }
-
-    void setVsyncEnabled([[maybe_unused]] bool const shouldBeEnabled) override
-    {
-#if JUCE_MAC
-        layer.displaySyncEnabled = shouldBeEnabled;
-#endif
-    }
-
-private:
-    void run() override
-    {
-        @autoreleasepool {
-            callbacks.contextCreated(createBackend());
-        }
-
-        while (!threadShouldExit()) {
-            // Always wait, to clear the signal if notify() was called while drawing. Otherwise we'd draw again without a request
-            wait(-1);
-            if (threadShouldExit() || !renderRequested.exchange(false))
-                continue;
-
-            @autoreleasepool {
-                callbacks.renderFrame(scale, false);
-            }
-        }
-
-        @autoreleasepool {
-            callbacks.contextClosing();
-        }
-    }
-
-    std::unique_ptr<VZBackend> createBackend() const
-    {
-        if (!layer.device)
-            return nullptr;
-
-        auto backend = std::make_unique<MetalBackend>(layer);
-        return backend->isValid() ? std::move(backend) : nullptr;
-    }
-
-#if JUCE_MAC
-    static NSView* passThroughHitTest(id, SEL, NSPoint)
-    {
-        return nil;
-    }
-
-    // Lets mouse events through. Objective-C class names are shared by the whole process, so it needs a random one to not clash between plugins
-    static Class getViewClass()
-    {
-        static Class viewClass = [] {
-            auto const name = "VZMetalView_" + juce::String::toHexString(juce::Random().nextInt64());
-            Class cls = objc_allocateClassPair([NSView class], name.toRawUTF8(), 0);
-            auto* hitTest = class_getInstanceMethod([NSView class], @selector(hitTest:));
-            class_addMethod(cls, @selector(hitTest:), (IMP)passThroughHitTest, method_getTypeEncoding(hitTest));
-            objc_registerClassPair(cls);
-            return cls;
-        }();
-        return viewClass;
-    }
-#endif
-
-    static NativeView* createView()
-    {
-#if JUCE_MAC
-        NSView* view = [[getViewClass() alloc] initWithFrame:NSZeroRect];
-        view.layer = [[CAMetalLayer new] autorelease];
-        view.wantsLayer = YES;
-#else
-        UIView* view = [VZMetalView new];
-#endif
-        auto* layer = static_cast<CAMetalLayer*>(view.layer);
-        layer.device = [MTLCreateSystemDefaultDevice() autorelease];
-        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        layer.framebufferOnly = NO;
-        return view;
-    }
-
-    float getPixelScale() const
-    {
-#if JUCE_MAC
-        return static_cast<float>([view convertSizeToBacking:NSMakeSize(1.0, 1.0)].width);
-#else
-        return static_cast<float>(view.window.screen.scale);
-#endif
-    }
-
-    // The other version isn't called if only a parent changes, for example when a host scales the editor
-    void componentMovedOrResized(juce::Component&, bool, bool) override
-    {
-        componentMovedOrResized(true, true);
-    }
-
-    void componentMovedOrResized(bool, bool) override
-    {
-        if (auto* peer = component.getPeer()) {
-            auto const area = peer->getAreaCoveredBy(component);
-            view.frame = CGRectMake(area.getX(), area.getY(), area.getWidth(), area.getHeight());
-        }
-    }
-
-    void componentPeerChanged() override
-    {
-        auto* peer = component.getPeer();
-        auto* parent = peer ? (NativeView*)peer->getNativeHandle() : nil;
-        if (view.superview != parent) {
-            [view removeFromSuperview];
-            [parent addSubview:view];
-            layer.contentsScale = getPixelScale();
-            componentMovedOrResized(true, true);
-        }
-        componentVisibilityChanged();
-    }
-
-    void componentVisibilityChanged() override
-    {
-        view.hidden = !component.isShowing();
-    }
-
-    juce::Component& component;
-    Callbacks& callbacks;
-    NativeView* const view; // we own this
-    CAMetalLayer* const layer; // for the render thread, which can't use the view
-    std::atomic<float> scale = 0.0f;
-    std::atomic<bool> renderRequested = false;
-    juce::VBlankAttachment vblank;
-};
-
-std::unique_ptr<VZBackendContext> VZBackend::createMetalContext(juce::Component& component, VZBackendContext::Callbacks& callbacks)
-{
-    return std::make_unique<MetalContext>(component, callbacks);
-}

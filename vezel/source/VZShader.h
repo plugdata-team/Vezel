@@ -6,11 +6,12 @@
 
 #pragma once
 
-#include <juce_gui_basics/juce_gui_basics.h>
+#include "VZTypes.h"
 
 #include <array>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 class VZGraphics;
@@ -21,24 +22,25 @@ class VZShader final {
 public:
     // What a shader gets for every draw. The colours already include the opacity of transparency layers
     struct Parameters {
-        std::array<juce::Colour, 4> colours {};
+        std::array<VZColour, 4> colours {};
         std::array<float, 8> values {};
     };
 
     // What the fallback has to draw
     struct Shape {
-        juce::Rectangle<float> area; // of a path, this includes the thickness
-        std::shared_ptr<juce::Path const> path; // only for strokeWithShader()
+        VZRectangle<float> area; // of a path, this includes the thickness
+        std::shared_ptr<VZPath const> path; // only for strokeWithShader()
         float thickness = 0.0f;
         float scale = 1.0f; // how much the current transform enlarges it, the same as getScale() in the shader
     };
 
-    // Draws the same with normal functions, for JUCE's renderers, SVG images, and if there is no shader that works. Always runs on the
+    // Draws the same with normal functions, for SVG images, JUCE's renderers, and if there is no shader that works. Always runs on the
     // thread that calls VZGraphics
     using Fallback = std::function<void(VZGraphics&, Shape const&, Parameters const&)>;
 
     // The name is also that of the function in both sources, which can be empty if you don't have one
-    VZShader(juce::String const& name, juce::String const& metalSource, juce::String const& openGLSource, Fallback fallback);
+    VZShader(VZString const& name, VZString const& metalSource, VZString const& openGLSource, Fallback fallback);
+    VZShader(VZShader const&) = delete;
 
     // If this is false, it was made too late, so it always uses the fallback
     bool isRegistered() const
@@ -50,9 +52,10 @@ private:
     friend class VZGraphics;
     friend class VZBackend;
     friend class VZSurface;
+    friend class VZContext;
 
     struct Source {
-        juce::String name, metal, openGL;
+        std::string name, metal, openGL;
     };
 
     struct Registry {
@@ -65,6 +68,4 @@ private:
 
     int index = -1;
     Fallback const fallback;
-
-    JUCE_DECLARE_NON_COPYABLE(VZShader)
 };

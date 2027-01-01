@@ -4,45 +4,52 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
-/*******************************************************************************
- BEGIN_JUCE_MODULE_DECLARATION
-
-  ID:                 vezel
-  vendor:             Timothy Schoen
-  version:            0.1.0
-  name:               Vezel
-  description:        Draws JUCE components on the GPU with Metal or OpenGL, with your own shaders
-  license:            MIT
-  minimumCppStandard: 20
-
-  dependencies:       juce_gui_basics, juce_opengl
-  OSXFrameworks:      CoreText Metal QuartzCore
-  iOSFrameworks:      CoreText Metal QuartzCore
-
- END_JUCE_MODULE_DECLARATION
-*******************************************************************************/
-
 #pragma once
 #define VEZEL_H_INCLUDED
 
-#include <juce_gui_basics/juce_gui_basics.h>
-
-#if JUCE_VERSION < 0x80009
-#    error "Vezel needs JUCE 8.0.9 or newer"
+#ifdef __APPLE__
+#    include <TargetConditionals.h>
 #endif
 
 /** Config: VEZEL_METAL
     Adds the Metal renderer, for macOS and iOS.
 */
 #ifndef VEZEL_METAL
-#    define VEZEL_METAL (JUCE_MAC || JUCE_IOS)
+#    ifdef __APPLE__
+#        define VEZEL_METAL 1
+#    else
+#        define VEZEL_METAL 0
+#    endif
 #endif
 
 /** Config: VEZEL_GL
-    Adds the OpenGL renderer. It uses OpenGL ES 3 if JUCE does (always on Android, on Linux with NEEDS_OPENGL_ES), and OpenGL 3.2 otherwise.
+    Adds the OpenGL renderer.
 */
 #ifndef VEZEL_GL
-#    define VEZEL_GL (!JUCE_IOS)
+#    if TARGET_OS_IPHONE
+#        define VEZEL_GL 0
+#    else
+#        define VEZEL_GL 1
+#    endif
+#endif
+
+/** Config: VEZEL_GLES
+    Uses OpenGL ES 3 instead of OpenGL 3.2. By default, it does that on Android and if JUCE does (on Linux with NEEDS_OPENGL_ES).
+*/
+#ifndef VEZEL_GLES
+#    if JUCE_OPENGL_ES || defined(__ANDROID__)
+#        define VEZEL_GLES 1
+#    else
+#        define VEZEL_GLES 0
+#    endif
+#endif
+
+/** Config: VEZEL_FREETYPE
+    Reads fonts with FreeType, and lays out text with libraqm and HarfBuzz. Without this, derive from VZTypeface to draw text with
+    another library. This doesn't do anything with JUCE, because that has its own fonts.
+*/
+#ifndef VEZEL_FREETYPE
+#    define VEZEL_FREETYPE 1
 #endif
 
 /** Config: VEZEL_ACCURATE_LAYERS
@@ -70,17 +77,10 @@
 #    define VEZEL_ACCURATE_STROKES 1
 #endif
 
-/** Config: VEZEL_REPAINT_DEBUG
-    Draws a random colour on top of everything that gets repainted.
-*/
-#ifndef VEZEL_REPAINT_DEBUG
-#    define VEZEL_REPAINT_DEBUG 0
-#endif
-
-#if VEZEL_METAL && !(JUCE_MAC || JUCE_IOS)
-#    error "Metal only works on macOS and iOS"
-#endif
-
+#include "source/VZTypes.h"
 #include "source/VZShader.h"
 #include "source/VZGraphics.h"
-#include "source/VZSurface.h"
+
+#if !JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
+#    include "source/VZContext.h"
+#endif

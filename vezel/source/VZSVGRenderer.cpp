@@ -1,0 +1,559 @@
+/*
+ // Copyright (c) 2026 Timothy Schoen
+ // For information on usage and redistribution, and for a DISCLAIMER OF ALL
+ // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
+ */
+
+#include <iomanip>
+#include <locale>
+#include <sstream>
+#include <unordered_map>
+
+static std::string encodePNG(VZImage const& image);
+
+// For renderers that draw with paths. The sizes come from the fragment shader. The dashes are in the middle of every period, including their round ends
+template<typename Renderer>
+static void drawDashes(Renderer& renderer, VZPoint<float> const start, VZPoint<float> const end, float const thickness, float const dashLength)
+{
+    VZPath path;
+    path.startNewSubPath(start);
+    path.lineTo(end);
+
+    auto const width = thickness * 0.9f;
+    auto const dash = std::max(0.01f, dashLength - width);
+    renderer.strokeDashes(path, width, dash, 2.0f * dashLength - dash);
+}
+
+// Turns everything into SVG code
+class VZSVGRenderer final {
+public:
+    // The image shows this area
+    explicit VZSVGRenderer(VZRectangle<int> const area)
+        : documentArea(area)
+    {
+        states.push_back({ .clip = area.toFloat() });
+    }
+
+    VZSVGRenderer(VZSVGRenderer const&) = delete;
+
+    std::string toString() const
+    {
+        std::string endings;
+        for (size_t i = 0; i < numOpenGroups; i++)
+            endings += "</g>\n";
+        auto const viewBox = std::to_string(documentArea.getX()) + " " + std::to_string(documentArea.getY()) + " " + std::to_string(documentArea.getWidth()) + " " + std::to_string(documentArea.getHeight());
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\"" + attribute("width", std::to_string(documentArea.getWidth())) + attribute("height", std::to_string(documentArea.getHeight())) + attribute("viewBox", viewBox) + ">\n"
+            + "<defs>\n" + glyphs + "</defs>\n" + elements + endings + "</svg>\n";
+    }
+
+    void draw(VZGraphics const& graphics)
+    {
+        graphics.replay(*this);
+    }
+
+    void save()
+    {
+        states.push_back(state());
+    }
+
+    void restore()
+    {
+        states.pop_back();
+        while (groups.size() > state().numGroups) {
+            // Groups without anything in them were never opened
+            if (numOpenGroups == groups.size()) {
+                elements += "</g>\n";
+                numOpenGroups--;
+            }
+            groups.pop_back();
+        }
+    }
+
+    void addTransform(VZTransform const& transform)
+    {
+        if (transform.isIdentity())
+            return;
+
+        state().transform = transform.followedBy(state().transform);
+        addGroup("<g" + getTransform(transform) + ">");
+    }
+
+    void beginLayer(float const opacity, bool, VZRectangle<float> const&)
+    {
+        states.push_back(state());
+        addGroup("<g" + attribute("opacity", number(opacity, 3)) + ">");
+    }
+
+    void endLayer()
+    {
+        restore();
+    }
+
+    void setBlendMode(VZBlendMode)
+    {
+    }
+
+    void reduceClip(VZRectangle<float> const area, float const radius)
+    {
+        state().clip = state().clip.getIntersection(area.transformedBy(state().transform));
+        addClip("<rect" + getRoundedArea(area, radius) + "/>");
+    }
+
+    void clipToPath(VZPath const& path)
+    {
+        state().clip = state().clip.getIntersection(path.getBounds().transformedBy(state().transform));
+        addClip("<path" + getPathData(path) + (path.isUsingNonZeroWinding() ? "" : " clip-rule=\"evenodd\"") + "/>");
+    }
+
+    void clipToRectangles(std::span<VZRectangle<int> const> const areas)
+    {
+        VZPath path;
+        for (auto const& area : areas)
+            path.addRectangle(area);
+        clipToPath(path);
+    }
+
+    void excludeClip(VZRectangle<float> const& area, VZRectangle<float> const& clipBounds)
+    {
+        auto const bounds = clipBounds.toNearestInt();
+        clipToRectangles(subtract({ &bounds, 1 }, area.toNearestInt()));
+    }
+
+    void clipToImage(VZTexture::Ptr const& texture, VZTransform const& transform)
+    {
+        auto const id = getId("mask");
+        auto const area = texture->getImage().getBounds().toFloat().transformedBy(transform);
+        addGroup("<mask" + attribute("id", id) + getArea(area) + " maskUnits=\"userSpaceOnUse\">" + getImage(getColoured(texture->getImage(), VZColours::white), transform, 1.0f)
+            + "</mask><g" + attribute("mask", "url(#" + id + ")") + ">");
+    }
+
+    void setColour(VZColour const colour)
+    {
+        state().fill = { .colour = colour };
+    }
+
+    void setGradient(VZGradient const& gradient, VZTransform const& transform, float const opacity)
+    {
+        state().fill = { .colour = VZColours::black.withAlpha(opacity), .gradient = gradient, .transform = transform };
+    }
+
+    void setTiledImage(VZTexture::Ptr const& texture, VZTransform const& transform, float const opacity)
+    {
+        state().fill = { .colour = VZColours::black.withAlpha(opacity), .image = texture->getImage(), .transform = transform };
+    }
+
+    void fillPath(VZPath const& path, VZTransform const& transform)
+    {
+        if (!path.isEmpty())
+            fill("<path" + getPathData(path, transform) + (path.isUsingNonZeroWinding() ? "" : " fill-rule=\"evenodd\""));
+    }
+
+    void strokePath(VZPath const& path, VZStroke const& type, VZTransform const& transform)
+    {
+        stroke("<path" + getPathData(path, transform), type);
+    }
+
+    void drawLine(VZPoint<float> const start, VZPoint<float> const end, float const thickness)
+    {
+        VZPath path;
+        path.startNewSubPath(start);
+        path.lineTo(end);
+        strokePath(path, VZStroke(thickness), {});
+    }
+
+    void drawDashedLine(VZPoint<float> const start, VZPoint<float> const end, float const thickness, float const dashLength)
+    {
+        drawDashes(*this, start, end, thickness, dashLength);
+    }
+
+    void fillRect(VZRectangle<float> const area)
+    {
+        fill("<rect" + getArea(area));
+    }
+
+    void strokeRect(VZRectangle<float> const area, float const thickness)
+    {
+        stroke("<rect" + getArea(area.reduced(thickness * 0.5f)), VZStroke(thickness));
+    }
+
+    void fillRoundedRect(VZRectangle<float> const area, float const radius)
+    {
+        fill("<rect" + getRoundedArea(area, radius));
+    }
+
+    void strokeRoundedRect(VZRectangle<float> const area, float const radius, float const thickness)
+    {
+        stroke("<rect" + getRoundedArea(area, radius), VZStroke(thickness));
+    }
+
+    void fillEllipse(VZRectangle<float> const area)
+    {
+        fill("<ellipse" + getEllipse(area));
+    }
+
+    void strokeEllipse(VZRectangle<float> const area, float const thickness)
+    {
+        stroke("<ellipse" + getEllipse(area), VZStroke(thickness));
+    }
+
+    void drawRoundedRect(VZRectangle<float> const area, float const radius, VZColour const fillColour, VZColour const outline)
+    {
+        auto const addRect = [&](float const inset, std::string const& colours) {
+            add("<rect" + getRoundedArea(area.reduced(inset), radius - inset) + colours + "/>");
+        };
+
+        // The outline is on the inside, and has a thickness of 1. If it's transparent, you don't see the fill behind it
+        if (fillColour == outline) {
+            addRect(0.0f, getColour("fill", fillColour));
+        } else if (outline.isOpaque() || fillColour.isTransparent()) {
+            addRect(0.5f, getColour("fill", fillColour) + getColour("stroke", outline));
+        } else {
+            addRect(1.0f, getColour("fill", fillColour));
+            if (!outline.isTransparent())
+                addRect(0.5f, " fill=\"none\"" + getColour("stroke", outline));
+        }
+    }
+
+    void drawShadow(VZRectangle<float> const area, float const radius, float const blur, VZColour const colour)
+    {
+        // This deviation gives the edge about the same slope as on the GPU, where it fades out over the length of the blur
+        auto const id = getId("blur");
+        add("<filter" + attribute("id", id) + getArea(area.expanded(blur)) + " filterUnits=\"userSpaceOnUse\"><feGaussianBlur" + attribute("stdDeviation", number(blur * 0.29f)) + "/></filter>");
+        add("<rect" + getRoundedArea(area, radius) + getColour("fill", colour) + attribute("filter", "url(#" + id + ")") + "/>");
+    }
+
+    void drawDotGrid(VZRectangle<float> const area, float const spacing, float const majorInterval, float const radius, VZColour const background, VZColour const dots, VZColour const majorDots)
+    {
+        // The dots are in the middle of every cell, because a pattern cuts off what's outside of it
+        auto const id = getId("dots");
+        auto const size = spacing * majorInterval;
+        auto pattern = "<pattern" + attribute("id", id) + getArea({ spacing * -0.5f, spacing * -0.5f, size, size }) + " patternUnits=\"userSpaceOnUse\">";
+        auto const addDot = [&](int const x, int const y, VZColour const colour) {
+            pattern += "<circle" + attribute("cx", number((x + 0.5f) * spacing)) + attribute("cy", number((y + 0.5f) * spacing)) + attribute("r", number(radius)) + getColour("fill", colour) + "/>";
+        };
+        addDot(0, 0, majorDots);
+        for (int i = 1; i < majorInterval; i++) {
+            addDot(i, 0, dots);
+            addDot(0, i, dots);
+        }
+        add("<rect" + getArea(area) + getColour("fill", background) + "/>");
+        add(pattern + "</pattern>");
+        add("<rect" + getArea(area) + attribute("fill", "url(#" + id + ")") + "/>");
+    }
+
+    // The fallback already drew these while recording
+    void fillWithShader(size_t, VZRectangle<float>, VZRectangle<float>, VZShader::Parameters const&) { }
+    void strokeWithShader(size_t, std::shared_ptr<VZPath const> const&, float, VZShader::Parameters const&) { }
+
+    void drawTexture(VZTexture::Ptr const& texture, VZTransform const& transform, VZColour const colour, VZImageQuality const quality)
+    {
+        auto image = texture->getImage();
+        auto const isAlphaOnly = texture->isAlphaOnly();
+        if (isAlphaOnly)
+            image = getColoured(image, colour);
+        add(getImage(image, transform, isAlphaOnly ? 1.0f : colour.getFloatAlpha(), quality == VZImageQuality::pixelated));
+    }
+
+    // Text turns into outlines, so it looks the same without the font
+    void drawString(VZGraphics::Text const& text)
+    {
+        drawGlyphs(text, {});
+    }
+
+    void drawGlyphRun(VZGraphics::GlyphRun const& run, VZTransform const& transform)
+    {
+        drawGlyphs(run, transform);
+    }
+
+    void strokeDashes(VZPath const& path, float const width, float const dashLength, float const gapLength)
+    {
+        stroke("<path" + getPathData(path), VZStroke(width, VZStroke::curved, VZStroke::rounded),
+            attribute("stroke-dasharray", number(dashLength) + " " + number(gapLength)) + attribute("stroke-dashoffset", number(dashLength + gapLength * 0.5f)));
+    }
+
+private:
+    struct Fill {
+        bool isInvisible() const { return colour.isTransparent() || (gradient && gradient->isInvisible()); }
+
+        VZColour colour = VZColours::black; // gradients and images only use the opacity
+        std::optional<VZGradient> gradient {};
+        VZImage image {};
+        VZTransform transform {};
+    };
+
+    struct State {
+        VZRectangle<float> clip; // in the coordinates of the image
+        VZTransform transform {};
+        Fill fill {};
+        size_t numGroups = 0;
+    };
+
+    State& state()
+    {
+        return states.back();
+    }
+
+    std::string getId(char const* type)
+    {
+        return type + std::to_string(++lastId);
+    }
+
+    static VZImage getColoured(VZImage const& alphaImage, VZColour const colour)
+    {
+        VZImage filled(VZPixelFormat::ARGB, alphaImage.getWidth(), alphaImage.getHeight(), true);
+        VZImage::BitmapData const source(alphaImage, VZImage::BitmapData::readOnly), target(filled, VZImage::BitmapData::writeOnly);
+        for (int y = 0; y < source.height; y++)
+            for (int x = 0; x < source.width; x++) {
+                auto const alpha = source.getPixelPointer(x, y)[source.pixelStride - 1];
+                auto const pixel = colour.withMultipliedAlpha(static_cast<float>(alpha) / 255.0f).getPixelARGB();
+                std::memcpy(target.getPixelPointer(x, y), &pixel, sizeof(pixel));
+            }
+        return filled;
+    }
+
+    static VZTransform getTransformToFit(VZRectangle<float> const& source, VZRectangle<float> const& target)
+    {
+        return VZTransform::translation(-source.getX(), -source.getY()).scaled(target.getWidth() / source.getWidth(), target.getHeight() / source.getHeight()).translated(target.getPosition());
+    }
+
+    std::string getFill(char const* property)
+    {
+        auto const& fill = state().fill;
+        if (!fill.gradient && !fill.image.isValid())
+            return getColour(property, fill.colour);
+
+        auto const id = getId("fill");
+        if (fill.gradient) {
+            auto const& gradient = *fill.gradient;
+            auto const start = gradient.point1, end = gradient.point2; // often between 0 and 1, so these need more decimals
+            auto const type = std::string(gradient.isRadial ? "radialGradient" : "linearGradient");
+            auto definition = "<" + type + attribute("id", id) + " gradientUnits=\"userSpaceOnUse\"";
+            if (auto const [centre, radius] = getGradientCircle(gradient); gradient.isRadial)
+                definition += attribute("cx", number(centre.x, 5)) + attribute("cy", number(centre.y, 5)) + attribute("r", number(radius, 5)) + attribute("fx", number(start.x, 5)) + attribute("fy", number(start.y, 5));
+            else
+                definition += attribute("x1", number(start.x, 5)) + attribute("y1", number(start.y, 5)) + attribute("x2", number(end.x, 5)) + attribute("y2", number(end.y, 5));
+            definition += (fill.transform.isIdentity() ? "" : getTransform(fill.transform, "gradientTransform")) + ">";
+            for (int i = 0; i < gradient.getNumColours(); i++) {
+                auto const colour = gradient.getColour(i).withMultipliedAlpha(fill.colour.getFloatAlpha());
+                definition += "<stop" + attribute("offset", number(static_cast<float>(gradient.getColourPosition(i)), 3)) + attribute("stop-color", getHex(colour)) + attribute("stop-opacity", number(colour.getFloatAlpha(), 3)) + "/>";
+            }
+            add(definition + "</" + type + ">");
+        } else {
+            add("<pattern" + attribute("id", id) + getArea(fill.image.getBounds().toFloat()) + getTransform(fill.transform, "patternTransform") + " patternUnits=\"userSpaceOnUse\">" + getImage(fill.image, {}, fill.colour.getFloatAlpha()) + "</pattern>");
+        }
+        return attribute(property, "url(#" + id + ")");
+    }
+
+    void add(std::string const& element)
+    {
+        if (state().clip.isEmpty())
+            return;
+
+        for (; numOpenGroups < groups.size(); numOpenGroups++)
+            elements += groups[numOpenGroups] + "\n";
+        elements += element + "\n";
+    }
+
+    void addGroup(std::string const& group)
+    {
+        groups.push_back(group);
+        state().numGroups++;
+    }
+
+    void addClip(std::string const& shape)
+    {
+        auto const id = getId("clip");
+        addGroup("<clipPath" + attribute("id", id) + ">" + shape + "</clipPath><g" + attribute("clip-path", "url(#" + id + ")") + ">");
+    }
+
+    int getGlyphIndex(VZFont const& font, uint32_t const fontId, int const glyph)
+    {
+        auto const [it, isNew] = glyphIndices.try_emplace(static_cast<uint64_t>(fontId) << 32 | static_cast<uint32_t>(glyph), -1);
+        if (isNew) {
+            auto const [outline, image, imageArea] = VZGraphics::getGlyphShape(font, glyph);
+            if (image.isValid()) {
+                it->second = numGlyphs++;
+                auto const transform = getTransformToFit(image.getBounds().toFloat(), imageArea * glyphSize);
+                glyphs += "<g" + attribute("id", "g" + std::to_string(it->second)) + ">" + getImage(image, transform, 1.0f) + "</g>\n";
+            } else if (!outline.isEmpty()) {
+                it->second = numGlyphs++;
+                glyphs += "<path" + attribute("id", "g" + std::to_string(it->second)) + getPathData(outline, VZTransform::scale(glyphSize), 0) + "/>\n";
+            }
+        }
+        return it->second;
+    }
+
+    template<typename Text>
+    void drawGlyphs(Text const& text, VZTransform const& transform)
+    {
+        if (state().fill.isInvisible() || state().clip.isEmpty())
+            return;
+
+        // Every glyph moves the fill as well, so this only works with a colour
+        if (state().fill.gradient || state().fill.image.isValid()) {
+            std::vector<VZPath> outlines;
+            auto const glyphsInText = text.layout([&](VZFont const& font, uint32_t, int const glyph) {
+                outlines.push_back(VZGraphics::getGlyphShape(font, glyph).outline);
+                return static_cast<int>(outlines.size() - 1);
+            });
+            VZPath path;
+            for (auto const& [index, x, y, scaleX, scaleY] : glyphsInText)
+                path.addPath(outlines[static_cast<size_t>(index)], VZTransform(scaleX, 0.0f, x, 0.0f, scaleY, y));
+            fillPath(path, transform);
+            return;
+        }
+
+        auto const line = text.layout([this](VZFont const& font, uint32_t const fontId, int const glyph) { return getGlyphIndex(font, fontId, glyph); });
+        size_t i = 0;
+        while (i < line.size()) {
+            // Glyphs of the same size go into one group. The size can change if a character comes from another font
+            auto const& first = line[i];
+            auto const scale = VZTransform::scale(first.scaleX / glyphSize, first.scaleY / glyphSize);
+            std::string uses;
+            for (; i < line.size() && line[i].scaleX == first.scaleX && line[i].scaleY == first.scaleY; i++) {
+                auto const& glyph = line[i];
+                if (glyph.index < 0)
+                    continue;
+
+                auto const position = VZPoint<float>(glyph.x, glyph.y).transformedBy(scale.inverted());
+                uses += "<use" + attribute("href", "#g" + std::to_string(glyph.index)) + attribute("x", number(position.x, 0)) + attribute("y", number(position.y, 0)) + "/>";
+            }
+            if (!uses.empty())
+                add("<g" + getFill("fill") + getTransform(scale.followedBy(transform)) + ">" + uses + "</g>");
+        }
+    }
+
+    void fill(std::string const& element)
+    {
+        if (!state().fill.isInvisible())
+            add(element + getFill("fill") + "/>");
+    }
+
+    void stroke(std::string const& element, VZStroke const& type, std::string const& dashes = {})
+    {
+        if (state().fill.isInvisible())
+            return;
+
+        add(element + " fill=\"none\"" + getFill("stroke") + attribute("stroke-width", number(type.thickness))
+            + (type.joint == VZStroke::curved ? " stroke-linejoin=\"round\"" : type.joint == VZStroke::beveled ? " stroke-linejoin=\"bevel\"" : attribute("stroke-miterlimit", number(type.miterLimit)))
+            + (type.cap == VZStroke::rounded ? " stroke-linecap=\"round\"" : type.cap == VZStroke::square ? " stroke-linecap=\"square\"" : "") + dashes + "/>");
+    }
+
+    static std::string number(float const value, int const decimals = 2)
+    {
+        if (decimals == 0)
+            return std::to_string(std::lrint(value));
+
+        std::ostringstream stream;
+        stream.imbue(std::locale::classic()); // plugin hosts can have one with a comma
+        stream << std::fixed << std::setprecision(decimals) << value;
+        auto text = stream.str();
+        text.erase(text.find_last_not_of('0') + 1);
+        if (text.ends_with('.'))
+            text.pop_back();
+        return text;
+    }
+
+    static std::string attribute(std::string const& name, std::string const& value)
+    {
+        return " " + name + "=\"" + value + "\"";
+    }
+
+    static std::string getTransform(VZTransform const& t, std::string const& name = "transform")
+    {
+        if (t.isOnlyTranslation())
+            return attribute(name, "translate(" + number(t.mat02) + " " + number(t.mat12) + ")");
+
+        // The origin of a canvas is far away, so rounding the scale would move everything
+        std::string values;
+        for (auto const value : { t.mat00, t.mat10, t.mat01, t.mat11, t.mat02, t.mat12 })
+            values += (values.empty() ? "" : " ") + number(value, 7);
+        return attribute(name, "matrix(" + values + ")");
+    }
+
+    static std::string getArea(VZRectangle<float> const area)
+    {
+        return attribute("x", number(area.getX())) + attribute("y", number(area.getY())) + attribute("width", number(area.getWidth())) + attribute("height", number(area.getHeight()));
+    }
+
+    static std::string getRoundedArea(VZRectangle<float> const area, float const cornerSize)
+    {
+        return getArea(area) + (cornerSize > 0.0f ? attribute("rx", number(std::min({ cornerSize, area.getWidth() * 0.5f, area.getHeight() * 0.5f }))) : std::string());
+    }
+
+    static std::string getEllipse(VZRectangle<float> const area)
+    {
+        return attribute("cx", number(area.getCentreX())) + attribute("cy", number(area.getCentreY())) + attribute("rx", number(area.getWidth() * 0.5f)) + attribute("ry", number(area.getHeight() * 0.5f));
+    }
+
+    static std::string getHex(VZColour const colour)
+    {
+        char text[8];
+        std::snprintf(text, sizeof(text), "#%06x", static_cast<unsigned>(colour.getARGB() & 0xffffff));
+        return text;
+    }
+
+    static std::string getColour(std::string const& property, VZColour const colour)
+    {
+        if (colour.isTransparent())
+            return attribute(property, "none");
+
+        return attribute(property, getHex(colour)) + (colour.isOpaque() ? std::string() : attribute(property + "-opacity", number(colour.getFloatAlpha(), 3)));
+    }
+
+    static std::string getPathData(VZPath const& path, VZTransform const& transform = {}, int const decimals = 2)
+    {
+        std::string data;
+        auto const add = [&](char const* command, std::initializer_list<VZPoint<float>> const points) {
+            if (!std::ranges::all_of(points, [](auto const& point) { return point.isFinite(); }))
+                return;
+
+            data += command;
+            for (auto const& point : points) {
+                auto const position = point.transformedBy(transform);
+                data += (&point == points.begin() ? "" : " ") + number(position.x, decimals) + " " + number(position.y, decimals);
+            }
+        };
+        for (VZPath::Iterator i(path); i.next();) {
+            VZPoint<float> const p1(i.x1, i.y1), p2(i.x2, i.y2), p3(i.x3, i.y3);
+            switch (i.elementType) {
+            case VZPath::Iterator::startNewSubPath: add("M", { p1 }); break;
+            case VZPath::Iterator::lineTo: add("L", { p1 }); break;
+            case VZPath::Iterator::quadraticTo: add("Q", { p1, p2 }); break;
+            case VZPath::Iterator::cubicTo: add("C", { p1, p2, p3 }); break;
+            case VZPath::Iterator::closePath: data += "Z"; break;
+            }
+        }
+        return attribute("d", data);
+    }
+
+    static std::string toBase64(std::string const& data)
+    {
+        static constexpr char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string result;
+        for (size_t i = 0; i < data.size(); i += 3) {
+            auto const getByte = [&](size_t const index) { return index < data.size() ? static_cast<uint8_t>(data[index]) : 0u; };
+            auto const bits = getByte(i) << 16 | getByte(i + 1) << 8 | getByte(i + 2);
+            for (size_t digit = 0; digit < 4; digit++)
+                result += i + digit <= data.size() ? digits[(bits >> (18 - digit * 6)) & 63] : '=';
+        }
+        return result;
+    }
+
+    static std::string getImage(VZImage const& image, VZTransform const& transform, float const opacity, bool const isPixelated = false)
+    {
+        return "<image" + attribute("width", std::to_string(image.getWidth())) + attribute("height", std::to_string(image.getHeight())) + getTransform(transform) + (isPixelated ? " image-rendering=\"pixelated\"" : "")
+            + (opacity < 1.0f ? attribute("opacity", number(opacity, 3)) : std::string()) + attribute("href", "data:image/png;base64," + toBase64(encodePNG(image))) + "/>";
+    }
+
+    static constexpr float glyphSize = 1000.0f; // the font size of the outlines, so that text of any size can use them
+
+    VZRectangle<int> const documentArea;
+    std::string elements, glyphs;
+    std::unordered_map<uint64_t, int> glyphIndices; // -1 if there is nothing to draw
+    int numGlyphs = 0;
+    std::vector<std::string> groups; // around everything that gets added next, they open when that happens
+    size_t numOpenGroups = 0;
+    int lastId = 0;
+    std::vector<State> states;
+};

@@ -5,7 +5,20 @@
  // WARRANTIES, see the file, "LICENSE.txt," in this distribution.
  */
 
+#if JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
 using namespace juce::gl;
+#elif defined(VEZEL_GL_HEADER)
+#    include VEZEL_GL_HEADER
+#elif defined(__APPLE__)
+#    define GL_SILENCE_DEPRECATION
+#    include <OpenGL/gl3.h>
+#elif VEZEL_GLES
+#    include <GLES3/gl3.h>
+#    include <GLES2/gl2ext.h>
+#else
+#    define GL_GLEXT_PROTOTYPES
+#    include <GL/glcorearb.h>
+#endif
 
 #if (JUCE_LINUX || JUCE_BSD) && JUCE_MAJOR_VERSION >= 9
 #    define EGL_NO_X11
@@ -16,6 +29,7 @@ using namespace juce::gl;
 #include <cstddef>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 // Puts the framebuffer on the screen, with rounded bottom corners if the radius isn't 0. Metal doesn't need a shader for this
@@ -63,7 +77,7 @@ void main()
 #endif
 )";
 
-#if !JUCE_OPENGL_ES
+#if !VEZEL_GLES
 static constexpr auto glslVersion = "#version 150 core\n";
 static constexpr GLint requiredMinorVersion = 2;
 static constexpr GLenum pixelFormat = GL_BGRA;
@@ -87,11 +101,11 @@ public:
         glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxBlockSize);
         callsPerBlock = std::min(maxBlockSize, 65536) / static_cast<int>(sizeof(Uniforms)) & ~15;
 
-        juce::String shaderSource, error;
-        bool const compiled = compileShaders(false, [&](juce::String const& source) {
+        std::string shaderSource, error;
+        bool const compiled = compileShaders(false, [&](std::string const& source) {
             glDeleteProgram(normalShader.program);
             normalShader = createShader(shaderSource = source, "", error = {});
-            return normalShader.program || error.isNotEmpty() ? error : juce::String("unknown error");
+            return normalShader.program || !error.empty() ? error : "unknown error";
         });
         if (!compiled)
             return;
@@ -100,8 +114,8 @@ public:
         singleShader = createShader(shaderSource, "#define SINGLE_CALL\n", error);
         solidShader = createShader(shaderSource, "#define SOLID_COLOUR\n", error);
         blitProgram = createProgram(blitShaderSource, {}, { "position" }, error);
-        if (error.isNotEmpty()) {
-            juce::Logger::writeToLog("Vezel: failed to compile OpenGL shaders: " + error);
+        if (!error.empty()) {
+            writeToLog("Vezel: failed to compile OpenGL shaders: " + error);
             return;
         }
 
@@ -127,7 +141,7 @@ public:
         glBindVertexArray(0);
 
         constexpr uint32_t transparent = 0;
-        emptyTexture = createTexture(juce::Image::ARGB, 1, 1, 0, &transparent);
+        emptyTexture = createTexture(VZPixelFormat::ARGB, 1, 1, 0, &transparent);
     }
 
     ~GLBackend() override
@@ -152,10 +166,10 @@ public:
         return emptyTexture.texture != 0;
     }
 
-    void createImage(int const image, juce::Image::PixelFormat const format, int const width, int const height, int const flags, void const* data) override
+    void createImage(int const image, VZPixelFormat const format, int const width, int const height, int const flags, void const* data) override
     {
         auto const& texture = textures[image] = createTexture(format, width, height, flags, data);
-        if (pixelFormat == GL_RGBA && format == juce::Image::ARGB && !(flags & VZImageFlags::RenderTarget)) {
+        if (pixelFormat == GL_RGBA && format == VZPixelFormat::ARGB && !(flags & VZImageFlags::RenderTarget)) {
             glBindTexture(GL_TEXTURE_2D, texture.texture);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
@@ -170,7 +184,7 @@ public:
             return;
 
         glBindTexture(GL_TEXTURE_2D, texture->texture);
-        setUnpackRowLength(1, texture->format == juce::Image::SingleChannel ? bytesPerRow : bytesPerRow / 4);
+        setUnpackRowLength(1, texture->format == VZPixelFormat::SingleChannel ? bytesPerRow : bytesPerRow / 4);
         glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, getFormat(texture->format), GL_UNSIGNED_BYTE, data);
         if (texture->flags & VZImageFlags::GenerateMipmaps)
             glGenerateMipmap(GL_TEXTURE_2D);
@@ -186,7 +200,7 @@ public:
     }
 
     // JUCE sets this right before every frame
-    juce::Rectangle<int> getWindowBounds() const override
+    VZRectangle<int> getWindowBounds() const override
     {
         GLint viewport[4] {};
         glGetIntegerv(GL_VIEWPORT, viewport);
@@ -195,7 +209,7 @@ public:
 
     bool createFramebuffer(int const width, int const height) override
     {
-        Framebuffer newFramebuffer { .texture = createTexture(juce::Image::ARGB, width, height, 0, nullptr).texture };
+        Framebuffer newFramebuffer { .texture = createTexture(VZPixelFormat::ARGB, width, height, 0, nullptr).texture };
         glGenFramebuffers(1, &newFramebuffer.id);
         glBindFramebuffer(GL_FRAMEBUFFER, newFramebuffer.id);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, newFramebuffer.texture, 0);
@@ -212,7 +226,7 @@ public:
         return complete;
     }
 
-    void present(int const width, int const height, float const cornerRadius, juce::Colour const background) override
+    void present(int const width, int const height, float const cornerRadius, VZColour const background) override
     {
         glBindFramebuffer(GL_FRAMEBUFFER, screenFramebuffer);
         glViewport(0, 0, width, height);
@@ -224,7 +238,7 @@ public:
         if (std::exchange(presentedCornerRadius, cornerRadius) != cornerRadius)
             addDamage({ &framebufferBounds, 1 });
 
-        bool const sameSize = framebufferBounds == juce::Rectangle<int>(width, height);
+        bool const sameSize = framebufferBounds == VZRectangle<int>(width, height);
         auto const areas = takeDamage(sameSize ? getBufferAge() : 0, 64 * 64);
 
         glDisable(GL_BLEND); // replaces what was there, so the corners stay transparent
@@ -236,7 +250,7 @@ public:
         glBindVertexArray(blitVertexArray);
         for (auto const& area : areas) {
             if (area == framebufferBounds) {
-                clear(juce::Colours::transparentBlack); // so the GPU doesn't have to load the old frame
+                clear(VZColours::transparentBlack); // so the GPU doesn't have to load the old frame
             } else {
                 glEnable(GL_SCISSOR_TEST);
                 setScissor(area);
@@ -253,10 +267,10 @@ public:
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
         glViewport(0, 0, framebufferBounds.getWidth(), framebufferBounds.getHeight());
         if (shouldClear)
-            clear(juce::Colours::transparentBlack);
+            clear(VZColours::transparentBlack);
     }
 
-    void endFrame(std::span<juce::Rectangle<int> const> const areas) override
+    void endFrame(std::span<VZRectangle<int> const> const areas) override
     {
         if (hasBatches()) {
             glEnable(GL_SCISSOR_TEST);
@@ -276,9 +290,9 @@ public:
             glBindVertexArray(vertexArray);
 
             drawLayers([&](Pass const& pass) {
-                juce::Rectangle<int> const bounds(pass.width, pass.height);
+                VZRectangle<int> const bounds(pass.width, pass.height);
                 bindLayerFramebuffer(findImage(pass.image)->texture);
-                clear(juce::Colours::transparentBlack);
+                clear(VZColours::transparentBlack);
                 glEnable(GL_SCISSOR_TEST);
                 drawPass(pass, bounds, { &bounds, 1 });
                 glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
@@ -334,7 +348,7 @@ public:
 
 private:
     struct Texture {
-        juce::Image::PixelFormat format;
+        VZPixelFormat format;
         int flags;
         GLuint texture = 0;
     };
@@ -364,9 +378,9 @@ private:
         }
     };
 
-    Shader createShader(juce::String const& source, std::string const& option, juce::String& error) const
+    Shader createShader(std::string const& source, std::string const& option, std::string& error) const
     {
-        auto const program = createProgram(source.toRawUTF8(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + option, {}, error);
+        auto const program = createProgram(source.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + option, {}, error);
         if (!program)
             return {};
 
@@ -382,7 +396,7 @@ private:
         };
     }
 
-    static GLuint createProgram(char const* source, std::string const& defines, std::initializer_list<char const*> attributes, juce::String& error)
+    static GLuint createProgram(char const* source, std::string const& defines, std::initializer_list<char const*> attributes, std::string& error)
     {
         auto const program = glCreateProgram();
         GLint success = GL_TRUE;
@@ -396,7 +410,7 @@ private:
             glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
             if (!success) {
                 glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-                error = juce::String::fromUTF8(log);
+                error = log;
             }
             glAttachShader(program, shader);
             glDeleteShader(shader);
@@ -413,7 +427,7 @@ private:
             glGetProgramiv(program, GL_LINK_STATUS, &success);
             if (!success) {
                 glGetProgramInfoLog(program, sizeof(log), nullptr, log);
-                error = juce::String::fromUTF8(log);
+                error = log;
             }
         }
 
@@ -424,21 +438,31 @@ private:
         return 0;
     }
 
+    static bool hasExtension(std::string_view const name)
+    {
+        GLint num = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &num);
+        for (GLint i = 0; i < num; i++)
+            if (name == reinterpret_cast<char const*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i))))
+                return true;
+        return false;
+    }
+
     static bool isTimerSupported()
     {
-#if JUCE_OPENGL_ES
-        return juce::OpenGLHelpers::isExtensionSupported("GL_EXT_disjoint_timer_query");
+#if VEZEL_GLES
+        return hasExtension("GL_EXT_disjoint_timer_query");
 #else
         GLint major = 0, minor = 0;
         glGetIntegerv(GL_MAJOR_VERSION, &major);
         glGetIntegerv(GL_MINOR_VERSION, &minor);
-        return major > 3 || (major == 3 && minor >= 3) || juce::OpenGLHelpers::isExtensionSupported("GL_ARB_timer_query") || juce::OpenGLHelpers::isExtensionSupported("GL_EXT_timer_query");
+        return major > 3 || (major == 3 && minor >= 3) || hasExtension("GL_ARB_timer_query") || hasExtension("GL_EXT_timer_query");
 #endif
     }
 
-    static GLenum getFormat(juce::Image::PixelFormat const format)
+    static GLenum getFormat(VZPixelFormat const format)
     {
-        return format == juce::Image::SingleChannel ? GLenum(GL_RED) : pixelFormat;
+        return format == VZPixelFormat::SingleChannel ? GLenum(GL_RED) : pixelFormat;
     }
 
     // The row length is in pixels
@@ -448,14 +472,14 @@ private:
         glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
     }
 
-    static Texture createTexture(juce::Image::PixelFormat const format, int const width, int const height, int const flags, void const* data)
+    static Texture createTexture(VZPixelFormat const format, int const width, int const height, int const flags, void const* data)
     {
         Texture texture { format, flags };
         glGenTextures(1, &texture.texture);
         glBindTexture(GL_TEXTURE_2D, texture.texture);
         setUnpackRowLength(4, 0);
 
-        auto const internalFormat = format == juce::Image::SingleChannel ? GL_R8 : GL_RGBA8;
+        auto const internalFormat = format == VZPixelFormat::SingleChannel ? GL_R8 : GL_RGBA8;
         glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, getFormat(format), GL_UNSIGNED_BYTE, data);
 
         bool const mipmapped = flags & VZImageFlags::GenerateMipmaps;
@@ -473,7 +497,7 @@ private:
     // A shader can only read textures here, not buffers
     void growPoints(int const capacity) override
     {
-        std::vector<VZPoint> newPoints(static_cast<size_t>(capacity));
+        std::vector<VZPathPoint> newPoints(static_cast<size_t>(capacity));
         movePoints(newPoints.data(), capacity);
         pointCopy = std::move(newPoints);
     }
@@ -523,7 +547,7 @@ private:
         return 0;
     }
 
-    static void clear(juce::Colour const colour)
+    static void clear(VZColour const colour)
     {
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -546,27 +570,27 @@ private:
         return { uniforms.back(), call % callsPerBlock };
     }
 
-    static std::pair<GLenum, GLenum> getBlendFactors(juce::BlendMode const mode)
+    static std::pair<GLenum, GLenum> getBlendFactors(VZBlendMode const mode)
     {
         switch (mode) {
-        case juce::BlendMode::sourceOver:
+        case VZBlendMode::sourceOver:
             return { GL_ONE, GL_ONE_MINUS_SRC_ALPHA };
-        case juce::BlendMode::destinationIn:
+        case VZBlendMode::destinationIn:
             return { GL_ZERO, GL_SRC_ALPHA };
-        case juce::BlendMode::destinationOut:
+        case VZBlendMode::destinationOut:
             return { GL_ZERO, GL_ONE_MINUS_SRC_ALPHA };
-        case juce::BlendMode::source:
+        case VZBlendMode::source:
         default:
             return { GL_ONE, GL_ZERO };
         }
     }
 
-    void setScissor(juce::Rectangle<int> const area) override
+    void setScissor(VZRectangle<int> const area) override
     {
         glScissor(area.getX(), targetHeight - area.getBottom(), area.getWidth(), area.getHeight());
     }
 
-    void drawPass(Pass const& pass, juce::Rectangle<int> const bounds, std::span<juce::Rectangle<int> const> const areas)
+    void drawPass(Pass const& pass, VZRectangle<int> const bounds, std::span<VZRectangle<int> const> const areas)
     {
         auto const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
         glViewport(0, 0, bounds.getWidth(), bounds.getHeight());
@@ -598,10 +622,10 @@ private:
             bound.blendMode = batch.blendMode;
             auto const [source, destination] = getBlendFactors(batch.blendMode);
             glBlendFunc(source, destination);
-            glBlendEquation(batch.blendMode == maximumBlendMode ? GL_MAX : GL_FUNC_ADD);
+            glBlendEquation(batch.blendMode == VZBlendMode::maximum ? GL_MAX : GL_FUNC_ADD);
 
             // Without blending, the GPU can skip what is behind it
-            if (batch.blendMode == juce::BlendMode::source)
+            if (batch.blendMode == VZBlendMode::source)
                 glDisable(GL_BLEND);
             else
                 glEnable(GL_BLEND);
@@ -649,7 +673,7 @@ private:
     GLuint vertexArray = 0, indexBuffer = 0;
     GLuint pointTexture = 0;
     int textureCapacity = 0;
-    std::vector<VZPoint> pointCopy; // what is in the texture
+    std::vector<VZPathPoint> pointCopy; // what is in the texture
     GLuint blitProgram = 0, blitVertexArray = 0, blitBuffer = 0;
     GLint screenFramebuffer = 0;
     int callsPerBlock = 0; // how many uniforms fit in a uniform block
@@ -668,157 +692,9 @@ private:
     std::vector<Uniforms> uniforms;
 
     struct {
-        std::optional<juce::BlendMode> blendMode;
+        std::optional<VZBlendMode> blendMode;
         int uniformBlock = -1;
         int image = -1;
         GLuint program = 0;
     } bound;
 };
-
-class GLContext final : public VZBackendContext
-    , private juce::OpenGLRenderer
-    , private juce::Timer
-    , private juce::AsyncUpdater {
-public:
-    GLContext(juce::Component& c, Callbacks& cb)
-        : component(c)
-        , callbacks(cb)
-        , vblank(&c, [this](double) {
-            hasDrawnThisRefresh = false;
-            if (renderRequested) {
-                // The other vblank callbacks and the repaints they cause go first, so that they end up in this frame
-                numUpdatesToWait = 1;
-                triggerAsyncUpdate();
-            }
-        })
-    {
-        context.setRenderer(this);
-        context.setComponentPaintingEnabled(false);
-        context.setPixelFormat(juce::OpenGLPixelFormat(8, 8, 0, 0));
-#if !JUCE_OPENGL_ES && JUCE_MAJOR_VERSION >= 9
-        context.setPreferredProfile(juce::OpenGLProfile::core);
-        context.setPreferredVersion(juce::OpenGLVersion(3, 2));
-#elif !JUCE_OPENGL_ES
-        context.setOpenGLVersionRequired(juce::OpenGLContext::openGL3_2);
-#endif
-        context.attachTo(component);
-        startTimer(100);
-    }
-
-    ~GLContext() override
-    {
-        cancelPendingUpdate();
-        context.detach();
-    }
-
-    // Draws at most once for every vblank, because JUCE would also draw the frames that the screen can't show
-    void triggerRender() override
-    {
-        JUCE_ASSERT_MESSAGE_THREAD;
-
-        renderRequested = true;
-        renderIfPossible();
-    }
-
-    float getScale() override
-    {
-        return scale;
-    }
-
-    void setVsyncEnabled(bool const shouldBeEnabled) override
-    {
-        swapInterval = shouldBeEnabled ? 1 : 0;
-    }
-
-private:
-    void renderIfPossible()
-    {
-        if (renderRequested && !hasDrawnThisRefresh) {
-            renderRequested = false;
-            hasDrawnThisRefresh = true;
-            context.triggerRepaint();
-        }
-    }
-
-    void handleAsyncUpdate() override
-    {
-        if (numUpdatesToWait-- > 0)
-            triggerAsyncUpdate();
-        else
-            renderIfPossible();
-    }
-
-    // JUCE doesn't tell us if it can't create a context
-    void timerCallback() override
-    {
-        constexpr int maxChecks = 50;
-        if (isCreated) {
-            stopTimer();
-        } else if (component.isShowing() && (!context.isAttached() || ++numChecks == maxChecks)) {
-            stopTimer();
-            callbacks.contextCreated(nullptr);
-        }
-    }
-
-    void newOpenGLContextCreated() override
-    {
-        isCreated = true;
-        callbacks.contextCreated(createBackend());
-    }
-
-    void renderOpenGL() override
-    {
-        if (auto const interval = swapInterval.load(); context.getSwapInterval() != interval)
-            context.setSwapInterval(interval);
-
-        // JUCE only updates this right before it calls us
-        if (auto const newScale = static_cast<float>(context.getRenderingScale()); newScale > 0.0f)
-            scale = newScale;
-
-        // JUCE swaps the buffers after every call, so there always has to be something in them
-        callbacks.renderFrame(scale, true);
-    }
-
-    void openGLContextClosing() override
-    {
-        callbacks.contextClosing();
-    }
-
-    static bool isVersionSupported()
-    {
-        // These stay 0 on versions before 3.0
-        GLint major = 0, minor = 0;
-        glGetIntegerv(GL_MAJOR_VERSION, &major);
-        glGetIntegerv(GL_MINOR_VERSION, &minor);
-        return major > 3 || (major == 3 && minor >= requiredMinorVersion);
-    }
-
-    static std::unique_ptr<VZBackend> createBackend()
-    {
-        if (!isVersionSupported())
-            return nullptr;
-
-        auto backend = std::make_unique<GLBackend>();
-        return backend->isValid() ? std::move(backend) : nullptr;
-    }
-
-    juce::Component& component;
-    Callbacks& callbacks;
-    juce::OpenGLContext context;
-    std::atomic<float> scale = 0.0f;
-    std::atomic<bool> isCreated = false;
-    std::atomic<int> swapInterval = 0;
-    int numChecks = 0;
-
-    // Only for the message thread. If the render thread cleared the request, it could be the one for the next frame
-    bool renderRequested = false;
-    bool hasDrawnThisRefresh = false;
-    int numUpdatesToWait = 0;
-
-    juce::VBlankAttachment vblank;
-};
-
-std::unique_ptr<VZBackendContext> VZBackend::createGLContext(juce::Component& component, VZBackendContext::Callbacks& callbacks)
-{
-    return std::make_unique<GLContext>(component, callbacks);
-}

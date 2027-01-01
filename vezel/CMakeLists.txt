@@ -1,0 +1,22 @@
+# Vezel without JUCE
+option(VEZEL_FREETYPE "Draws text with FreeType, libraqm and HarfBuzz. Without this, you can add your own typefaces" ON)
+find_package(ZLIB REQUIRED)
+if(VEZEL_FREETYPE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(VEZEL_TEXT REQUIRED freetype2 raqm harfbuzz)
+endif()
+
+add_library(vezel STATIC $<IF:$<BOOL:${APPLE}>,vezel.mm,vezel.cpp>)
+target_compile_features(vezel PUBLIC cxx_std_20)
+target_compile_definitions(vezel PUBLIC VEZEL_FREETYPE=$<BOOL:${VEZEL_FREETYPE}>)
+target_include_directories(vezel INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+target_include_directories(vezel PRIVATE ${VEZEL_TEXT_INCLUDE_DIRS} ${ZLIB_INCLUDE_DIRS})
+target_link_libraries(vezel PRIVATE ${VEZEL_TEXT_LINK_LIBRARIES} ${ZLIB_LIBRARIES})
+
+if(APPLE)
+    target_link_libraries(vezel PRIVATE "-framework Foundation" "-framework Metal" "-framework QuartzCore")
+endif()
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(vezel PRIVATE ${OPENGL_LIBRARIES})
+endif()

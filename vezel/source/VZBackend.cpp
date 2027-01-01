@@ -17,26 +17,50 @@
 #include <span>
 #include <vector>
 
-#if JUCE_MAJOR_VERSION < 9
-namespace juce {
-enum class BlendMode { sourceOver, source, destinationIn, destinationOut };
-}
-#endif
+// The first ones are in the same order as juce::BlendMode
+enum class VZBlendMode {
+    sourceOver,
+    source,
+    destinationIn,
+    destinationOut,
+    maximum // keeps the strongest colour of everything that gets drawn to a pixel
+};
 
-// Sharp corners become flat if they are longer than this from the inside to the outside, in line thicknesses
-inline float getMiterLimit([[maybe_unused]] juce::PathStrokeType const& type)
+static void writeToLog(std::string const& message)
 {
-#if JUCE_MAJOR_VERSION >= 9
-    return std::max(1.0f, type.getMiterLimit());
+#if JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED
+    juce::Logger::writeToLog(message);
 #else
-    return 6.08f; // JUCE 8 always uses this
+    std::fprintf(stderr, "%s\n", message.c_str());
 #endif
+}
+
+// What is left of the rectangles without this area
+static std::vector<VZRectangle<int>> subtract(std::span<VZRectangle<int> const> const rectangles, VZRectangle<int> const& area)
+{
+    std::vector<VZRectangle<int>> result;
+    for (auto const& r : rectangles) {
+        auto const hidden = r.getIntersection(area);
+        if (hidden.isEmpty()) {
+            result.push_back(r);
+            continue;
+        }
+        auto const addPart = [&](int const left, int const top, int const right, int const bottom) {
+            if (left < right && top < bottom)
+                result.push_back(VZRectangle<int>::leftTopRightBottom(left, top, right, bottom));
+        };
+        addPart(hidden.getRight(), r.getY(), r.getRight(), r.getBottom());
+        addPart(hidden.getX(), hidden.getBottom(), hidden.getRight(), r.getBottom());
+        addPart(hidden.getX(), r.getY(), hidden.getRight(), hidden.getY());
+        addPart(r.getX(), r.getY(), hidden.getX(), r.getBottom());
+    }
+    return result;
 }
 
 // The middle and the radius of the circle where a radial gradient ends
-inline std::pair<juce::Point<float>, float> getGradientCircle(juce::ColourGradient const& gradient)
+inline std::pair<VZPoint<float>, float> getGradientCircle(VZGradient const& gradient)
 {
-#if JUCE_MAJOR_VERSION >= 9
+#if JUCE_MAJOR_VERSION != 8
     // Gradients from an SVG image. The first point is where they start, but that's almost always the middle as well
     if (gradient.endRadius >= 0.0f)
         return { gradient.point2, gradient.endRadius };
@@ -68,7 +92,7 @@ enum class VZPaintType : uint8_t {
 // The shaders get the same few fields for every type, the unions have a name for each use of them
 struct VZPaint {
     VZPaintType type = VZPaintType::Gradient;
-    juce::AffineTransform transform;
+    VZTransform transform;
     union {
         float extent[2] = { 0.0f, 0.0f }; // from the centre to the edges
         float imageSize[2];
@@ -82,15 +106,15 @@ struct VZPaint {
         float feather = 0.0f;
         float majorInterval;
     };
-    juce::Colour innerColour;
+    VZColour innerColour;
     union {
-        juce::Colour outerColour {};
+        VZColour outerColour {};
         uint32_t ramp;
     };
-    juce::Colour majorDotColour;
+    VZColour majorDotColour;
     int image = 0;
 
-    static VZPaint colour(juce::Colour const c)
+    static VZPaint colour(VZColour const c)
     {
         return { .type = VZPaintType::Colour, .innerColour = c };
     }
@@ -104,25 +128,22 @@ enum {
 };
 }
 
-// Keeps the strongest colour of everything that gets drawn to a pixel, JUCE doesn't have this one
-static constexpr auto maximumBlendMode = static_cast<juce::BlendMode>(static_cast<int>(juce::BlendMode::destinationOut) + 1);
-
 struct VZScissor {
     static constexpr float unlimited = 1.0e6f;
 
-    juce::AffineTransform transform;
+    VZTransform transform;
     float extent[2] = { unlimited, unlimited }; // from the centre to the edges, negative if it's empty
     float radius = 0.0f;
 
     // Cuts off a part without rounding the new corners, in physical pixels
-    juce::Rectangle<int> cut { -1'000'000, -1'000'000, 2'000'000, 2'000'000 };
+    VZRectangle<int> cut { -1'000'000, -1'000'000, 2'000'000, 2'000'000 };
 
     // Everything gets drawn once for each of these, also in physical pixels. There is no limit if this is null
-    std::shared_ptr<juce::RectangleList<int> const> parts;
+    std::shared_ptr<std::vector<VZRectangle<int>> const> parts;
 
-    juce::Rectangle<float> getBounds() const
+    VZRectangle<float> getBounds() const
     {
-        return juce::Rectangle<float>().expanded(extent[0], extent[1]).transformedBy(transform);
+        return VZRectangle<float>().expanded(extent[0], extent[1]).transformedBy(transform);
     }
 };
 
@@ -146,7 +167,7 @@ struct VZBounds {
 // - Cells of a path also have two: their position in the same way, and then the first curve, the number of curves, the winding on
 //   their left side, and VZCellFlags. Curves have two for their start, control and end point
 // - Lines for custom shaders have four for every 16 parts, see VZWideLineEncoder
-struct VZPoint {
+struct VZPathPoint {
     float x, y, z, w;
 };
 
@@ -200,38 +221,6 @@ struct VZGeometry {
     }
 };
 
-class VZBackend;
-
-// Shows what a backend draws on top of a component, and runs the render thread, until it gets deleted
-class VZBackendContext {
-public:
-    // These get called on the render thread. OpenGL also uses the message thread at times, but never both at once
-    struct Callbacks {
-        virtual ~Callbacks() = default;
-
-        // The backend is nullptr if this system doesn't support it, that can also come from the message thread
-        virtual void contextCreated(std::unique_ptr<VZBackend> backend) = 0;
-
-        // The scale is the number of physical pixels per logical pixel. With alwaysPresent, the last frame has to be presented
-        // again if there's no new one
-        virtual void renderFrame(float scale, bool alwaysPresent) = 0;
-
-        // The backend has to be deleted before this returns. The context can be created again later, for example in another window
-        virtual void contextClosing() = 0;
-    };
-
-    virtual ~VZBackendContext() = default;
-
-    // Calls renderFrame() for the next refresh of the screen
-    virtual void triggerRender() = 0;
-
-    // Only for the message thread, returns 0 if it isn't known yet
-    virtual float getScale() = 0;
-
-    // Only for the message thread
-    virtual void setVsyncEnabled(bool shouldBeEnabled) = 0;
-};
-
 // How a frame gets to the screen:
 //
 // 1. store() copies the points of new shapes to the memory of the GPU. Shapes that are still there from an earlier frame skip this
@@ -243,16 +232,9 @@ public:
 // 5. Textures for layers get drawn before the framebuffer that uses them. present() copies what changed to the window
 //
 // Draws shapes with Metal or OpenGL, and combines them into as few draws as possible.
-// Everything in here has to be called from the render thread, except for creating a context
+// Everything in here has to be called from the render thread
 class VZBackend {
 public:
-#if VEZEL_METAL
-    static std::unique_ptr<VZBackendContext> createMetalContext(juce::Component& component, VZBackendContext::Callbacks& callbacks);
-#endif
-#if VEZEL_GL
-    static std::unique_ptr<VZBackendContext> createGLContext(juce::Component& component, VZBackendContext::Callbacks& callbacks);
-#endif
-
     virtual ~VZBackend() = default;
 
     // Gives an id for a new image, this is safe to call from any thread
@@ -262,7 +244,7 @@ public:
     }
 
     // Only supports ARGB and SingleChannel. The rows of single-channel images need to be padded to 4 bytes
-    virtual void createImage(int image, juce::Image::PixelFormat format, int width, int height, int flags, void const* data) = 0;
+    virtual void createImage(int image, VZPixelFormat format, int width, int height, int flags, void const* data) = 0;
     virtual void updateImage(int image, int x, int y, int width, int height, int bytesPerRow, void const* data) = 0;
     virtual void deleteImage(int image) = 0;
 
@@ -272,13 +254,13 @@ public:
         return maxImageSize;
     }
 
-    static int getBytesPerRow(juce::Image::PixelFormat const format, int const width)
+    static int getBytesPerRow(VZPixelFormat const format, int const width)
     {
-        return format == juce::Image::SingleChannel ? (width + 3) & ~3 : width * 4;
+        return format == VZPixelFormat::SingleChannel ? (width + 3) & ~3 : width * 4;
     }
 
     // The size of the window at the start of a frame, or nothing if present() can choose it
-    virtual juce::Rectangle<int> getWindowBounds() const
+    virtual VZRectangle<int> getWindowBounds() const
     {
         return {};
     }
@@ -287,28 +269,28 @@ public:
     // the old one is still there
     virtual bool createFramebuffer(int width, int height) = 0;
 
-    juce::Rectangle<int> getFramebufferBounds() const
+    VZRectangle<int> getFramebufferBounds() const
     {
         return framebufferBounds;
     }
 
     // Puts the framebuffer on the screen, or a plain colour if there isn't one yet. If the window's buffer still has an older
     // frame in it, this only copies what changed since then
-    virtual void present(int width, int height, float cornerRadius, juce::Colour background) = 0;
+    virtual void present(int width, int height, float cornerRadius, VZColour background) = 0;
 
     virtual void beginFrame(float width, float height, bool clear) = 0;
 
     // Draws everything, but only inside of these areas, in physical pixels
-    virtual void endFrame(std::span<juce::Rectangle<int> const> areas) = 0;
+    virtual void endFrame(std::span<VZRectangle<int> const> areas) = 0;
 
     // Areas that are far apart stay separate, so that everything in between doesn't have to be updated. They get combined if that
     // adds fewer pixels than maxExtraSize
-    static void addArea(std::vector<juce::Rectangle<int>>& areas, juce::Rectangle<int> area, int64_t const maxExtraSize)
+    static void addArea(std::vector<VZRectangle<int>>& areas, VZRectangle<int> area, int64_t const maxExtraSize)
     {
         constexpr size_t maxAreas = 8;
 
-        auto const getExtraSize = [&area](juce::Rectangle<int> const& other) {
-            auto const getSize = [](juce::Rectangle<int> const& r) { return static_cast<int64_t>(r.getWidth()) * r.getHeight(); };
+        auto const getExtraSize = [&area](VZRectangle<int> const& other) {
+            auto const getSize = [](VZRectangle<int> const& r) { return static_cast<int64_t>(r.getWidth()) * r.getHeight(); };
             return getSize(area.getUnion(other)) - getSize(area) - getSize(other);
         };
 
@@ -326,7 +308,7 @@ public:
     // Puts small images next to each other in a larger one
     struct Rows {
         // Returns nothing if there is no space
-        std::optional<juce::Point<int>> add(int const width, int const height, int const maxWidth, int const maxHeight)
+        std::optional<VZPoint<int>> add(int const width, int const height, int const maxWidth, int const maxHeight)
         {
             if (next.x + width > maxWidth) {
                 next = { 0, getHeight() };
@@ -346,12 +328,12 @@ public:
             return next.y + rowHeight;
         }
 
-        juce::Point<int> next;
+        VZPoint<int> next;
         int rowHeight = 0;
     };
 
     // Everything until endLayer() goes to a separate texture, but only what is inside of this area, in physical pixels
-    void beginLayer(juce::Rectangle<int> const area)
+    void beginLayer(VZRectangle<int> const area)
     {
         auto const maxHeight = std::min(8192, maxImageSize);
 
@@ -371,15 +353,15 @@ public:
     }
 
     // Returns the paint that draws the layer, and its area in the coordinates of the paint. Returns nothing if the layer is empty
-    std::optional<std::pair<VZPaint, juce::Rectangle<float>>> endLayer()
+    std::optional<std::pair<VZPaint, VZRectangle<float>>> endLayer()
     {
         auto const layer = layers.back();
         layers.pop_back();
         if (layer.firstCall == calls.size())
             return std::nullopt;
 
-        VZPaint paint { .type = VZPaintType::Layer, .innerColour = juce::Colours::white, .image = passes[layer.pass].image };
-        paint.transform = juce::AffineTransform::translation(-layer.offset.toFloat()).scaled(getPixelWidth(), getPixelHeight());
+        VZPaint paint { .type = VZPaintType::Layer, .innerColour = VZColours::white, .image = passes[layer.pass].image };
+        paint.transform = VZTransform::translation(-layer.offset.toFloat()).scaled(getPixelWidth(), getPixelHeight());
         return std::pair(paint, (layer.area + layer.offset).toFloat());
     }
 
@@ -395,7 +377,7 @@ public:
     virtual std::optional<double> getTimerResult() = 0;
 
     // Copies the points to the memory of the GPU, `address` gets filled in. They stay there until a lot of others need the space
-    void store(VZGeometry& geometry, std::span<VZPoint const> const first, std::span<VZPoint const> const second = {})
+    void store(VZGeometry& geometry, std::span<VZPathPoint const> const first, std::span<VZPathPoint const> const second = {})
     {
         if (first.size() + second.size() > static_cast<size_t>(maxPointCapacity / 8)) {
             jassertfalse; // this is much too large to draw
@@ -429,7 +411,7 @@ public:
     struct Style {
         VZPaint const& paint;
         VZScissor const& scissor;
-        juce::BlendMode blendMode;
+        VZBlendMode blendMode;
         VZShader::Parameters const* parameters = nullptr; // only for custom shaders
         bool opaque = false; // if it fully covers every pixel it touches (or only on the inside of a path), so it doesn't need blending
         bool evenOdd = false; // only for cells
@@ -439,7 +421,7 @@ public:
         int lineStyle = 0; // VZLineStyle
     };
 
-    void draw(Style const& style, VZGeometry const& geometry, juce::AffineTransform const& transform)
+    void draw(Style const& style, VZGeometry const& geometry, VZTransform const& transform)
     {
         if (geometry.numParts == 0 || transform.isSingularity())
             return;
@@ -451,8 +433,8 @@ public:
         }
         auto const& b = geometry.bounds;
         auto const isUpright = transform.mat01 == 0.0f && transform.mat10 == 0.0f && transform.mat00 > 0.0f && transform.mat11 > 0.0f;
-        auto area = juce::Rectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2);
-        area = isUpright ? juce::Rectangle<float>(area.getX() * transform.mat00 + transform.mat02, area.getY() * transform.mat11 + transform.mat12, area.getWidth() * transform.mat00, area.getHeight() * transform.mat11) : area.transformedBy(transform);
+        auto area = VZRectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2);
+        area = isUpright ? VZRectangle<float>(area.getX() * transform.mat00 + transform.mat02, area.getY() * transform.mat11 + transform.mat12, area.getWidth() * transform.mat00, area.getHeight() * transform.mat11) : area.transformedBy(transform);
         if (geometry.kind == VZGeometry::Kind::Line || geometry.kind == VZGeometry::Kind::WideLine)
             area = area.expanded(style.lineWidth * 0.5f * std::max(1.5f, style.miterLimit) + getPixelWidth());
         VZBounds const bounds { area.getX(), area.getY(), area.getRight(), area.getBottom() };
@@ -478,7 +460,7 @@ public:
         if (isSingle) {
             newBatch.singleCall = uniformIndex;
             if (style.opaque) {
-                newBatch.blendMode = juce::BlendMode::source;
+                newBatch.blendMode = VZBlendMode::source;
                 newBatch.cut = newBatch.cut.getIntersection((style.scissor.getBounds() / getPixelWidth()).toNearestInt() + newBatch.partsOffset); // because that ignores the clip region
                 if (style.paint.type == VZPaintType::Colour)
                     newBatch.solidColour = style.paint.innerColour;
@@ -491,14 +473,14 @@ public:
 protected:
     // Adds the custom shaders to the built-in one and compiles them, without the ones that don't work. The function returns an error,
     // or nothing if it worked
-    bool compileShaders(bool useMetal, std::function<juce::String(juce::String const& source)> const& compile);
+    bool compileShaders(bool useMetal, std::function<std::string(std::string const& source)> const& compile);
 
     // What the shaders need to know about a call. This has the std140 layout that OpenGL requires. A custom shader has 8 values, of
     // which 4 are in the space after the transforms
     struct Uniforms {
         float scissorTransform[6], values4[2]; // from the view to the scissor
         float paintTransform[6], values6[2]; // from the view to the paint
-        juce::Colour colours[4];
+        VZColour colours[4];
         float scissorExtent[2], scissorRadius;
         int type;
         float extent[2], strokeMultiplier, lineLength;
@@ -511,12 +493,12 @@ protected:
     struct Batch {
         int singleCall = -1; // set if this is a single big fill
         bool hasPaths = false; // if it draws cells
-        std::optional<juce::Colour> solidColour; // set if that is the colour of every pixel
+        std::optional<VZColour> solidColour; // set if that is the colour of every pixel
         int image = 0;
-        juce::BlendMode blendMode = juce::BlendMode::sourceOver;
-        juce::Rectangle<int> cut;
-        std::shared_ptr<juce::RectangleList<int> const> parts;
-        juce::Point<int> partsOffset;
+        VZBlendMode blendMode = VZBlendMode::sourceOver;
+        VZRectangle<int> cut;
+        std::shared_ptr<std::vector<VZRectangle<int>> const> parts;
+        VZPoint<int> partsOffset;
         int uniformBlock = 0; // only for OpenGL
         int firstChunk = 0, numChunks = 0;
         int chunkSize = 0; // the number of parts in the largest one
@@ -568,7 +550,7 @@ protected:
     // Returns the uniforms to write to and the index of the call, and fills in where they are
     virtual std::pair<Uniforms&, int> addUniforms(Batch& batch) = 0;
 
-    virtual void setScissor(juce::Rectangle<int> area) = 0;
+    virtual void setScissor(VZRectangle<int> area) = 0;
     virtual void prepareToDraw(Batch const& batch) = 0;
     virtual void draw(Batch const& batch) = 0;
 
@@ -590,7 +572,7 @@ protected:
                 deleteImage(pass.image);
                 pass.width = width;
                 pass.height = (height + 255) & ~255;
-                createImage(pass.image, juce::Image::ARGB, pass.width, pass.height, VZImageFlags::RenderTarget, nullptr);
+                createImage(pass.image, VZPixelFormat::ARGB, pass.width, pass.height, VZImageFlags::RenderTarget, nullptr);
             }
             drawPass(pass);
         }
@@ -607,7 +589,7 @@ protected:
     }
 
     // Moves everything that is still there to a larger piece of memory
-    void movePoints(VZPoint* const target, int const capacity)
+    void movePoints(VZPathPoint* const target, int const capacity)
     {
         jassert(std::has_single_bit(static_cast<unsigned>(capacity)) && capacity > pointCapacity);
         if (nextPoint > oldestPoint + static_cast<uint64_t>(pointCapacity))
@@ -662,16 +644,16 @@ protected:
         }
     }
 
-    void drawBatches(Pass const& pass, juce::Rectangle<int> const visibleArea)
+    void drawBatches(Pass const& pass, VZRectangle<int> const visibleArea)
     {
-        juce::Rectangle<int> current;
+        VZRectangle<int> current;
         for (auto const& batch : pass.batches) {
             auto const area = visibleArea.getIntersection(batch.cut);
             if (area.isEmpty())
                 continue;
 
             prepareToDraw(batch);
-            auto const drawInside = [&](juce::Rectangle<int> const part) {
+            auto const drawInside = [&](VZRectangle<int> const part) {
                 if (part.isEmpty())
                     return;
 
@@ -707,7 +689,7 @@ protected:
     }
 
     // Has to be called for everything that changes in the framebuffer
-    void addDamage(std::span<juce::Rectangle<int> const> const areas)
+    void addDamage(std::span<VZRectangle<int> const> const areas)
     {
         for (auto const& area : areas)
             addArea(damage.front(), area, 0);
@@ -715,9 +697,9 @@ protected:
 
     // Returns what is out of date in the buffer that we're about to present. Its age is the number of presents since it was last on
     // the screen, or 0 if we don't know what is in it
-    std::vector<juce::Rectangle<int>> takeDamage(int64_t const age, int64_t const maxExtraSize)
+    std::vector<VZRectangle<int>> takeDamage(int64_t const age, int64_t const maxExtraSize)
     {
-        std::vector<juce::Rectangle<int>> areas;
+        std::vector<VZRectangle<int>> areas;
         if (age < 1 || age > static_cast<int64_t>(damage.size())) {
             areas.push_back(framebufferBounds);
         } else {
@@ -731,7 +713,7 @@ protected:
         return areas;
     }
 
-    juce::Rectangle<int> framebufferBounds; // empty if there is none
+    VZRectangle<int> framebufferBounds; // empty if there is none
     float viewSize[2] {}; // of the framebuffer, in logical pixels
     int maxImageSize = 8192; // every GPU with Metal can do this, OpenGL tells us its own limit
     std::vector<Pass> passes { 1 };
@@ -750,8 +732,8 @@ private:
     };
 
     struct Layer {
-        juce::Rectangle<int> area;
-        juce::Point<int> offset; // from the framebuffer to the texture
+        VZRectangle<int> area;
+        VZPoint<int> offset; // from the framebuffer to the texture
         size_t firstCall;
         size_t pass;
     };
@@ -767,7 +749,7 @@ private:
     }
 
     // Returns where to write them, that's valid until the next call
-    VZPoint* addPoints(size_t const n, uint64_t& address)
+    VZPathPoint* addPoints(size_t const n, uint64_t& address)
     {
         // The new ones overwrite the oldest ones. Until the GPU is done with this frame and the two before it, they can't reach
         // anything that keep() returned
@@ -814,7 +796,7 @@ private:
         calls.push_back(call);
     }
 
-    void writeUniforms(Uniforms& uniforms, Style const& style, juce::AffineTransform const& transform)
+    void writeUniforms(Uniforms& uniforms, Style const& style, VZTransform const& transform)
     {
         auto const& paint = style.paint;
         auto const& scissor = style.scissor;
@@ -844,7 +826,7 @@ private:
             uniforms.values0[3] = static_cast<float>(style.lineStyle);
             if (paint.type >= VZPaintType::GradientText) {
                 uniforms.type = static_cast<int>(VZPaintType::Image);
-                uniforms.colours[3] = juce::Colour(static_cast<uint32_t>(paint.type));
+                uniforms.colours[3] = VZColour(static_cast<uint32_t>(paint.type));
             }
         }
 
@@ -892,17 +874,17 @@ private:
     std::vector<bool> shaders; // which custom ones work
     std::vector<Layer> layers; // the ones that we're in now
     std::vector<Call> calls;
-    juce::AffineTransform lastScissorTransform, toLastScissor;
+    VZTransform lastScissorTransform, toLastScissor;
 
     // The GPU can still be reading the points of earlier frames while we write new ones, so those can't end up in the same place. Nothing
     // has to wait for that, because there's always enough distance between them:
     // - One frame adds at most 1/8 of the capacity, otherwise the buffer grows (until maxPointCapacity)
     // - keep() copies a shape that is still in use to the front once it's half of the capacity behind, long before it gets overwritten
-    VZPoint* points = nullptr; // a ring buffer, the addresses keep counting
+    VZPathPoint* points = nullptr; // a ring buffer, the addresses keep counting
     uint64_t nextPoint = 1, oldestPoint = 1, uploadedPoint = 1, firstPointOfFrame = 1;
-    std::vector<VZPoint> keptPoints;
+    std::vector<VZPathPoint> keptPoints;
 
     std::atomic<int> lastImage = 0;
 
-    std::array<std::vector<juce::Rectangle<int>>, 8> damage; // what changed before each of the last presents, the next one is first
+    std::array<std::vector<VZRectangle<int>>, 8> damage; // what changed before each of the last presents, the next one is first
 };
