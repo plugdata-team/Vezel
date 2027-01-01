@@ -54,7 +54,7 @@ bool VZBackend::compileShaders(bool const useMetal, std::function<std::string(st
     auto const* const firstLine = useMetal ? "#line 1\n" : "#line 0\n"; // old versions of GLSL count from the next line
 #endif
     auto const compileCurrent = [&] {
-        std::string source = shaderSource;
+        auto source = "#define ACCURATE_EDGES " + std::to_string(VEZEL_ACCURATE_EDGES) + shaderSource;
         std::string functions, cases;
         for (size_t i = 0; i < sources.size(); i++) {
             if (shaders[i]) {

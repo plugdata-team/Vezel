@@ -583,9 +583,22 @@ float getCoverage(float d, float numPixels)
     return clamp(0.5f - d / (getPixelDistance(d) * numPixels), 0.0f, 1.0f);
 }
 
+// How much of the pixel is inside of an edge. The distance is in pixels and negative on the inside, `change` is the direction in which it gets larger
+float getEdgeCoverage(float d, vec2 change)
+{
+#    if ACCURATE_EDGES
+    change = max(abs(change) / max(length(change), 2e-6f), vec2(1e-4f));
+    float depth = max((change.x + change.y) * 0.5f - abs(d), 0.0f); // how far the edge is past the first corner of the pixel
+    float corner = min(depth, min(change.x, change.y)), area = corner * (depth - 0.5f * corner) / (change.x * change.y);
+    return d < 0.0f ? 1.0f - area : area;
+#    else
+    return clamp(0.5f - d, 0.0f, 1.0f);
+#    endif
+}
+
 float getCoverage(float d)
 {
-    return getCoverage(d, 1.0f);
+    return getEdgeCoverage(d / getPixelDistance(d), vec2(dFdx(d), dFdy(d)));
 }
 
 // The length is that of a dash and the space behind it
@@ -600,7 +613,16 @@ float strokeMask()
 {
     if (cellFlags != 0)
         return pathCoverage;
-    return min(1.0f, (1.0f - abs(fringeCoord.x * 2.0f - 1.0f)) * uniforms.strokeMultiplier) * min(1.0f, fringeCoord.y);
+    float slope = uniforms.strokeMultiplier;
+#    if ACCURATE_EDGES
+    if (slope == 0.0f)
+        return 1.0f; // this isn't a line
+    float pos = (fringeCoord.x * 2.0f - 1.0f) * slope, side = slope - 0.5f; // in pixels, from the middle of the line
+    vec2 change = vec2(dFdx(pos), dFdy(pos));
+    if (abs(pos) > side - 0.7072f)
+        return (getEdgeCoverage(pos - side, change) - getEdgeCoverage(pos + side, change)) * min(1.0f, fringeCoord.y);
+#    endif
+    return min(1.0f, (1.0f - abs(fringeCoord.x * 2.0f - 1.0f)) * slope) * min(1.0f, fringeCoord.y);
 }
 
 vec4 sampleRow(vec3 x, float y, vec3 weights)
@@ -790,8 +812,15 @@ vec4 getPaintColour()
     case ROUNDED_RECT: {
         // The outline is 1 wide
         float d = sdRoundedRect(paintPos, extent, radius);
-        vec2 coverage = clamp(0.5f - vec2(d + 1.0f, d) / getPixelDistance(d), vec2(0.0f), vec2(1.0f));
-        return mix(getColour(1), innerColour, coverage.x) * coverage.y;
+        vec2 change = vec2(dFdx(d), dFdy(d));
+#    if ACCURATE_EDGES // dFdx(d) is wrong if the next pixel is on the other side of a small shape
+        vec2 corner = abs(paintPos) - extent + radius;
+        vec2 direction = max(corner.x, corner.y) > 0.0f ? normalize(max(corner, vec2(0.0f))) : corner.x > corner.y ? vec2(1.0f, 0.0f) : vec2(0.0f, 1.0f);
+        direction *= step(vec2(0.0f), paintPos) * 2.0f - 1.0f;
+        change = vec2(dot(dFdx(paintPos), direction), dot(dFdy(paintPos), direction));
+#    endif
+        float pixelDistance = max(length(change), 2e-6f);
+        return mix(getColour(1), innerColour, getEdgeCoverage((d + 1.0f) / pixelDistance, change)) * getEdgeCoverage(d / pixelDistance, change);
     }
     case DASHED_LINE:
         return innerColour * getDashes(paintPos, radius, 0.45f);

@@ -1233,7 +1233,7 @@ private:
         uniforms = {};
         auto type = paint.type;
         std::memcpy(uniforms.extent, paint.extent, sizeof(paint.extent));
-        uniforms.strokeMultiplier = (std::max(style.lineWidth, fringe) + fringe) * 0.5f / fringe; // the slope of the antialiasing
+        uniforms.strokeMultiplier = VEZEL_ACCURATE_EDGES && style.lineWidth <= 0.0f ? 0.0f : (std::max(style.lineWidth, fringe) + fringe) * 0.5f / fringe; // the slope of the antialiasing
         uniforms.lineLength = style.evenOdd ? 1.0f : style.lineLength;
         uniforms.scissorRadius = scissor.radius;
         std::memcpy(uniforms.scissorExtent, scissor.extent, sizeof(scissor.extent));

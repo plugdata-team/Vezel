@@ -77,6 +77,14 @@
 #    define VEZEL_ACCURATE_STROKES 1
 #endif
 
+/** Config: VEZEL_ACCURATE_EDGES
+    Calculates how much of each pixel is inside of lines, circles, rounded rectangles and round clip regions, instead of estimating it.
+    Without this, slanted edges are up to 4% too light or too dark, and lines of one pixel up to 9%.
+*/
+#ifndef VEZEL_ACCURATE_EDGES
+#    define VEZEL_ACCURATE_EDGES 0
+#endif
+
 #include "source/VZTypes.h"
 #include "source/VZShader.h"
 #include "source/VZGraphics.h"
