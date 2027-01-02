@@ -44,3 +44,35 @@ Metal knows the GLSL names `vec2`, `vec3`, `vec4`, `ivec4`, `mat2` and `mat3`, s
 | `getDashes(position, period, size)` | Dashes with round ends, for strokes |
 
 [demo.h](../example/demo.h) has bigger examples: northern lights, a planet, neon knobs and glowing cables.
+
+## Coming from Shadertoy
+
+Many shaders from [Shadertoy](https://www.shadertoy.com) only need a few extra lines, if they don't use images or buffers:
+
+```cpp
+static constexpr auto wavesSource = R"(
+#define iResolution vec3(getExtent() * 2.0, 1.0)
+#define iTime getValue(0)
+
+// Put the other functions of the shader here
+
+vec4 waves()
+{
+    vec2 fragCoord = getPosition() * vec2(1.0, -1.0) + getExtent();
+    vec4 fragColor;
+
+    // And what's in mainImage() here, for example:
+    vec2 uv = fragCoord / iResolution.xy;
+    float wave = 0.5 + 0.2 * sin(uv.x * 9.0 + iTime);
+    fragColor = vec4(mix(vec3(0.1, 0.2, 0.5), vec3(0.3, 0.8, 0.9), smoothstep(wave, wave + 0.02, uv.y)), 1.0);
+
+    return vec4(fragColor.rgb, 1.0);
+}
+)";
+```
+
+- Give the time in seconds as the first number: `g.fillWithShader(waves, area, { {}, { time } })`. Vezel only draws when something changes, so repaint for as long as it has to move. You can do the same for `iMouse`, with two more numbers.
+- This is for `fillWithShader()`. `iResolution` and `fragCoord` are in the coordinates of your component, not in pixels.
+- Metal doesn't know `in`, `out`, `inout`, `mat4`, `ivec3`, `inversesqrt()`, `radians()`, `lessThan()` and arrays like `float[3](1.0, 2.0, 3.0)`. Leave out `in`, and let a function return its result instead of using `out`.
+- OpenGL ES doesn't convert whole numbers, so write `2.0 * x` instead of `2 * x`.
+- Check the license of a shader before you use it. Many don't allow commercial use.
