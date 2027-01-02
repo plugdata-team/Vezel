@@ -207,6 +207,39 @@ void testSoftwareContext()
     expect(isInside, "The software renderer reads outside of a gradient without a length");
 }
 
+void testSoftwareThreads()
+{
+    constexpr int width = 500, height = 300;
+    std::vector<std::vector<uint32_t>> results;
+    std::vector<std::unique_ptr<VZContext>> contexts;
+    for (int const numThreads : { 1, 2, 5 }) {
+        auto& context = *contexts.emplace_back(VZContext::createSoftware(numThreads));
+        auto& pixels = results.emplace_back(width * height, 0xff202020);
+        context.setFramebuffer(pixels.data(), width, height, width * 4);
+        for (int frame = 0; frame < 3; frame++) {
+            auto& g = context.beginFrame(width, height, 1.0f);
+            for (int i = 0; i < 60; i++) {
+                auto const x = static_cast<float>(i % 10) * 47.3f + static_cast<float>(frame), y = static_cast<float>(i / 10) * 41.7f;
+                VZPath path; // crosses itself
+                path.startNewSubPath(x + 70.0f, y + 30.0f);
+                for (int j = 1; j < 6 + i % 7; j++)
+                    path.lineTo(x + 30.0f + std::cos(static_cast<float>(j) * 2.4f) * 40.0f, y + 30.0f + std::sin(static_cast<float>(j) * 2.4f) * 40.0f);
+                g.setGradientFill(VZGradient(VZColour(0xc0ff8000), { x, y }, VZColour(0x8000ff80), { x + 50.0f, y + 60.0f }, i % 2 == 0));
+                if (i % 9 == 0)
+                    g.beginTransparencyLayer(0.5f);
+                g.fillPath(path);
+                g.setColour(VZColour(0xa04080ff));
+                g.strokePath(path, VZStroke(1.5f));
+                g.fillEllipse({ x, y, 30.0f, 45.0f });
+                if (i % 9 == 0)
+                    g.endTransparencyLayer();
+            }
+            context.endFrame();
+        }
+    }
+    expect(results[0] == results[1] && results[0] == results[2], "The software renderer draws something else with more threads");
+}
+
 #if VEZEL_FREETYPE
 void testFonts()
 {
@@ -298,6 +331,7 @@ int main()
     testImageUploads();
     testTextLayout();
     testSoftwareContext();
+    testSoftwareThreads();
 #if VEZEL_FREETYPE
     testFonts();
 #endif

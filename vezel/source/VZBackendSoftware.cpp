@@ -7,17 +7,25 @@
 // CPU implementation of Vezel's built-in shaders. Paths arrive as edges, pixels are
 // premultiplied BGRA, and custom shaders are unsupported.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <optional>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 class SoftwareBackend final : public VZBackend {
 public:
-    SoftwareBackend() { usesEdges = true; }
+    // Without a number it leaves half of the processor to others. More than 4 threads gain less and less
+    explicit SoftwareBackend(int const numThreads = 0)
+        : workers(static_cast<size_t>(numThreads > 0 ? numThreads : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 4)))
+    {
+        usesEdges = true;
+    }
 
     // Draws into these pixels, on top of what's there. The top row comes first
     void setFramebuffer(void* pixels, int width, int height, int bytesPerRow)
@@ -85,13 +93,15 @@ public:
             arrange(areas);
             drawLayers([&](Pass const& pass, bool) {
                 auto& texture = textures[pass.image];
-                setTarget({ texture.pixels.data(), texture.width * 4, texture.width, pass.rows.getHeight() }); // it can be higher than this frame needs
+                target = { texture.pixels.data(), texture.width * 4, texture.width, pass.rows.getHeight() }; // it can be higher than this frame needs
                 std::memset(target.data, 0, static_cast<size_t>(target.bytesPerRow) * target.height);
                 drawBatches(pass, { target.width, target.height });
+                drawShapes();
             });
-            setTarget(screen);
+            target = screen;
             for (auto const& area : areas)
                 drawBatches(passes.front(), area);
+            drawShapes();
         }
         clearBatches();
         uniformData.clear();
@@ -141,14 +151,6 @@ private:
         int bytesPerRow = 0, width = 0, height = 0;
         uint8_t* get(int x, int y) const { return data + static_cast<ptrdiff_t>(y) * bytesPerRow + x * 4; }
     };
-
-    void setTarget(Target const& newTarget)
-    {
-        target = newTarget;
-        auto const size = std::max(colours.size(), static_cast<size_t>(target.width));
-        colours.resize(size);
-        clipped.resize(size);
-    }
 
     struct Texture {
         int width = 0, height = 0, channels = 4;
@@ -213,15 +215,36 @@ private:
 
     struct Shade {
         Uniforms const& uniforms;
+        Texture const* texture;
         VZPaintType type;
+        VZBlendMode blendMode;
         uint32_t colour, other;
         Transform toPixels, scissor, paint; // the last two map pixels to local coordinates
+        Transform fromPixels {}; // only for quads
     };
 
-    struct Quad {
-        VZPathPoint const& bounds;
-        VZPathPoint const& uv;
-        Transform fromPixels;
+    // Something to draw in these pixels
+    struct Shape {
+        Area area;
+        int shade;
+        int numEdges; // 0 if it's a quad
+        VZPathPoint const* points;
+        uint8_t const* coverage = nullptr; // from a mask, for the first pixel
+        int bytesPerRow = 0;
+    };
+
+    struct NewMask {
+        Mask& mask;
+        std::span<VZPathPoint const> edges;
+        Transform transform;
+        bool isEvenOdd;
+    };
+
+    // What every thread has for itself
+    struct Worker {
+        VZRasterizer rasterizer;
+        std::vector<uint32_t> colours; // space for one row
+        std::vector<uint8_t> clipped;
     };
 
     void resizePoints(int capacity) override
@@ -242,36 +265,103 @@ private:
 
     void prepareToDraw(Batch const& batch) override
     {
-        blendMode = batch.blendMode;
         auto const found = textures.find(batch.image);
         texture = found != textures.end() ? &found->second : nullptr;
     }
 
+    // Only collects the shapes, drawShapes() does the rest
     void draw(Batch const& batch) override
     {
         forEachGeometry(batch, [&](VZGeometry const& geometry, int uniforms, int firstPoint) {
-            auto const shade = getShade(uniformData[static_cast<size_t>(uniforms)]);
+            auto shade = getShade(uniformData[static_cast<size_t>(uniforms)], batch.blendMode);
             using enum VZPaintType;
             auto const type = shade.type;
-            if (batch.effect >= 0)
+            if (batch.effect >= 0) {
+                drawShapes();
                 return drawEffect(effects[static_cast<size_t>(batch.effect)], batch.image, shade, geometry.bounds);
+            }
             if (type >= Custom)
                 return;
             if (!texture && (type == Image || type == AlphaImage || type == PixelImage || type == ColourRamp || type == ConicalRamp || type == Layer || type == Shadow))
                 return;
 
             auto const* points = memory.data() + firstPoint + geometry.getFirstPoint(0);
-            if (geometry.kind == VZGeometry::Kind::Edges)
-                drawEdges(shade, geometry, points);
-            else if (geometry.kind == VZGeometry::Kind::Quads) {
-                auto const inverse = shade.toPixels.inverted();
+            if (geometry.kind == VZGeometry::Kind::Edges) {
+                addEdges(shade, geometry, points);
+            } else if (geometry.kind == VZGeometry::Kind::Quads) {
+                shade.fromPixels = shade.toPixels.inverted();
                 for (int i = 0; i < geometry.numParts; i++)
-                    drawQuad(shade, { points[i * 2], points[i * 2 + 1], inverse });
+                    addQuad(shade, points + i * 2);
             }
+            shades.push_back(shade);
         });
     }
 
-    Shade getShade(Uniforms const& u) const
+    void addShape(Shape const& shape)
+    {
+        if (shape.area.isEmpty())
+            return;
+        auto const last = static_cast<size_t>((shape.area.getBottom() - 1) / rowsPerBand);
+        bands.resize(std::max(bands.size(), last + 1));
+        for (auto i = static_cast<size_t>(shape.area.getY() / rowsPerBand); i <= last; i++)
+            bands[i].push_back(shape);
+        numPixels += static_cast<size_t>(shape.area.getWidth()) * shape.area.getHeight();
+    }
+
+    // Every thread takes the next band of rows. Pixels don't need their neighbours, so the result doesn't depend on who draws them
+    void drawShapes()
+    {
+        for (auto& worker : workers) {
+            worker.colours.resize(std::max(worker.colours.size(), static_cast<size_t>(target.width)));
+            worker.clipped.resize(worker.colours.size());
+        }
+        constexpr size_t masksPerTask = 32;
+        run((newMasks.size() + masksPerTask - 1) / masksPerTask, [&](Worker& worker, size_t i) {
+            for (auto j = i * masksPerTask; j < std::min(newMasks.size(), (i + 1) * masksPerTask); j++)
+                fillMask(worker.rasterizer, newMasks[j]);
+        });
+        run(bands.size(), [&](Worker& worker, size_t i) {
+            auto const first = static_cast<int>(i) * rowsPerBand, end = std::min(first + rowsPerBand, target.height);
+            for (auto const& shape : bands[i])
+                drawShape(worker, shape, std::max(shape.area.getY(), first), std::min(shape.area.getBottom(), end));
+            bands[i].clear();
+        });
+        newMasks.clear();
+        shades.clear();
+        numPixels = 0;
+    }
+
+    // Calls the function for every number below the count, on several threads if it takes longer than starting them
+    void run(size_t const count, auto const& function)
+    {
+        std::atomic<size_t> next = 0;
+        auto const work = [&](Worker& worker) {
+            for (auto i = next++; i < count; i = next++)
+                function(worker, i);
+        };
+        std::vector<std::future<void>> others; // at the end this waits for them
+        if (numPixels > 50000)
+            for (size_t i = 1; i < std::min(workers.size(), count); i++)
+                others.push_back(std::async(work, std::ref(workers[i])));
+        work(workers.front());
+    }
+
+    void drawShape(Worker& worker, Shape const& shape, int const first, int const end) const
+    {
+        auto const& shade = shades[static_cast<size_t>(shape.shade)];
+        auto const& area = shape.area;
+        if (shape.coverage) {
+            for (int y = first; y < end; y++)
+                blendSpan(worker, shade, y, area.getX(), area.getWidth(), shape.coverage + static_cast<ptrdiff_t>(y - area.getY()) * shape.bytesPerRow, false);
+        } else if (shape.numEdges > 0) {
+            fill(worker.rasterizer, { area.getX(), first, area.getWidth(), end - first }, { shape.points, static_cast<size_t>(shape.numEdges) }, shade.toPixels, shade.uniforms.lineLength != 0.0f,
+                [&](int y, int x, int n, uint8_t const* coverage, bool isRun) { blendSpan(worker, shade, y, x, n, coverage, isRun); });
+        } else {
+            drawQuad(worker, shade, shape, first, end);
+        }
+    }
+
+    Shade getShade(Uniforms const& u, VZBlendMode const blendMode) const
     {
         // The GPU receives several paint types as images with the real type in the last colour.
         auto type = static_cast<VZPaintType>(u.type);
@@ -283,7 +373,7 @@ private:
         auto const width = getPixelWidth(), height = getPixelHeight();
         auto const toView = Transform::scale(width, height).translated(-u.layerOffset[0], -u.layerOffset[1]);
         auto const toPixels = matrix(u.transform).translated(u.layerOffset[0], u.layerOffset[1]).scaled(1.0f / width, 1.0f / height);
-        return { u, type, premultiply(u.colours[0]), premultiply(u.colours[1]), toPixels,
+        return { u, texture, type, blendMode, premultiply(u.colours[0]), premultiply(u.colours[1]), toPixels,
             toView.followedBy(matrix(u.scissorTransform)), toView.followedBy(matrix(u.paintTransform)) };
     }
 
@@ -348,7 +438,7 @@ private:
     }
 
     // The source already includes coverage. Source-over has its own branch-free loop.
-    uint32_t blend(uint32_t source, uint32_t destination) const
+    static uint32_t blend(VZBlendMode const blendMode, uint32_t source, uint32_t destination)
     {
         if (blendMode == VZBlendMode::source)
             return source;
@@ -367,7 +457,7 @@ private:
     static uint32_t valueAt(uint32_t value, int) { return value; }
     static uint32_t valueAt(auto const* values, int i) { return values[i]; }
 
-    void blendRow(uint32_t* __restrict row, int num, auto colour, auto coverage) const
+    static void blendRow(VZBlendMode const blendMode, uint32_t* __restrict row, int num, auto colour, auto coverage)
     {
         if (blendMode == VZBlendMode::sourceOver) {
             for (int i = 0; i < num; i++)
@@ -376,12 +466,12 @@ private:
             // Other blend modes can overwrite the destination even with transparent black.
             for (int i = 0; i < num; i++)
                 if (auto const amount = valueAt(coverage, i))
-                    row[i] = blend(scale(valueAt(colour, i), amount), row[i]);
+                    row[i] = blend(blendMode, scale(valueAt(colour, i), amount), row[i]);
         }
     }
 
     // A run has one coverage value for the entire span.
-    void blendSpan(Shade const& shade, int y, int x, int num, uint8_t const* coverage, bool isRun, Quad const* quad = nullptr)
+    void blendSpan(Worker& worker, Shade const& shade, int y, int x, int num, uint8_t const* coverage, bool isRun, VZPathPoint const* quad = nullptr) const
     {
         if (isRun && *coverage == 0)
             return;
@@ -392,39 +482,41 @@ private:
                 auto value = coverage[isRun ? 0 : i];
                 if (value && (x + i < inside.start || x + i >= inside.end))
                     value = static_cast<uint8_t>(value * getScissorCoverage(shade, x + i, y) + 0.5f);
-                clipped[static_cast<size_t>(i)] = value;
+                worker.clipped[static_cast<size_t>(i)] = value;
             }
-            coverage = clipped.data();
+            coverage = worker.clipped.data();
             isRun = false;
         }
 
         auto* const row = reinterpret_cast<uint32_t*>(target.get(x, y));
+        auto const blendMode = shade.blendMode;
         if (shade.type == VZPaintType::Colour) {
             if (!isRun)
-                return blendRow(row, num, shade.colour, coverage);
+                return blendRow(blendMode, row, num, shade.colour, coverage);
 
             auto const value = scale(shade.colour, *coverage);
             if (blendMode == VZBlendMode::source || (blendMode == VZBlendMode::sourceOver && (value >> 24) == 255))
                 std::fill_n(row, num, value);
             else
-                blendRow(row, num, value, 255u);
+                blendRow(blendMode, row, num, value, 255u);
             return;
         }
 
-        auto const flat = paintRow(shade, quad, x, y, num, colours.data());
+        auto* const colours = worker.colours.data();
+        auto const flat = paintRow(shade, quad, x, y, num, colours);
         if (!isRun)
-            return blendRow(row, num, colours.data(), coverage);
+            return blendRow(blendMode, row, num, colours, coverage);
         if (*coverage != 255 || blendMode != VZBlendMode::sourceOver)
-            return blendRow(row, num, colours.data(), *coverage);
+            return blendRow(blendMode, row, num, colours, *coverage);
 
-        auto const draw = [=, from = colours.data()](int i, int const end) {
+        auto const draw = [=](int i, int const end) {
             for (; i < end; i++)
-                row[i] = over(from[i], row[i]);
+                row[i] = over(colours[i], row[i]);
         };
-        auto const isOpaque = flat.getLength() > 0 && (colours[static_cast<size_t>(flat.start)] >> 24) == 255;
+        auto const isOpaque = flat.getLength() > 0 && (colours[flat.start] >> 24) == 255;
         draw(0, isOpaque ? flat.start : num);
         if (isOpaque) {
-            std::copy_n(colours.data() + flat.start, flat.getLength(), row + flat.start);
+            std::copy_n(colours + flat.start, flat.getLength(), row + flat.start);
             draw(flat.end, num);
         }
     }
@@ -487,8 +579,9 @@ private:
     };
 
     // Mirrors getPaintColour() in the GPU shaders, one row at a time. Returns where all pixels have the same colour, if it knows
-    Columns paintRow(Shade const& shade, Quad const* quad, int x, int y, int num, uint32_t* out) const
+    static Columns paintRow(Shade const& shade, VZPathPoint const* quad, int x, int y, int num, uint32_t* out)
     {
+        auto const* texture = shade.texture;
         auto const& u = shade.uniforms;
         auto const& p = shade.paint;
         auto const colour = shade.colour, other = shade.other;
@@ -582,9 +675,9 @@ private:
             // The position in the texture
             auto texels = row;
             if (shade.type == Shadow) {
-                auto const& [bounds, uv, inverse] = *quad;
+                auto const &bounds = quad[0], &uv = quad[1];
                 auto const texel = [&](int column) {
-                    auto const at = centre(column, y).transformedBy(inverse);
+                    auto const at = centre(column, y).transformedBy(shade.fromPixels);
                     auto const s = uv.x + (at.x - bounds.x) / (bounds.z - bounds.x) * (uv.z - uv.x);
                     auto const t = uv.y + (at.y - bounds.y) / (bounds.w - bounds.y) * (uv.w - uv.y);
                     return Point(s * texture->width, t * texture->height);
@@ -616,36 +709,38 @@ private:
         return {};
     }
 
-    void drawQuad(Shade const& shade, Quad const& quad)
+    void addQuad(Shade const& shade, VZPathPoint const* quad)
     {
-        auto const& q = quad.bounds;
+        auto const& q = *quad;
         auto const bounds = VZRectangle<float>::leftTopRightBottom(q.x, q.y, q.z, q.w).transformedBy(shade.toPixels);
         // As on the GPU, include a pixel if its centre is inside the quad.
         auto const firstPixel = [](float edge, int low, int high) {
             return static_cast<int>(std::ceil(std::clamp(edge - 0.5f, static_cast<float>(low), static_cast<float>(high))));
         };
-        auto const left = firstPixel(bounds.getX(), clip.getX(), clip.getRight());
-        auto const right = firstPixel(bounds.getRight(), clip.getX(), clip.getRight());
-        auto const top = firstPixel(bounds.getY(), clip.getY(), clip.getBottom());
-        auto const bottom = firstPixel(bounds.getBottom(), clip.getY(), clip.getBottom());
+        auto const area = Area::leftTopRightBottom(firstPixel(bounds.getX(), clip.getX(), clip.getRight()), firstPixel(bounds.getY(), clip.getY(), clip.getBottom()),
+            firstPixel(bounds.getRight(), clip.getX(), clip.getRight()), firstPixel(bounds.getBottom(), clip.getY(), clip.getBottom()));
+        addShape({ area, static_cast<int>(shades.size()), 0, quad });
+    }
 
-        if (left >= right)
-            return;
+    void drawQuad(Worker& worker, Shade const& shade, Shape const& shape, int const firstRow, int const endRow) const
+    {
+        auto const& q = *shape.points;
         auto const upright = isUpright(shade.toPixels);
-        auto const isInside = [&](int y) { return getUnclipped(shade, y, left, right).getLength() == right - left; };
+        auto const left = shape.area.getX(), num = shape.area.getWidth();
+        auto const isInside = [&](int y) { return getUnclipped(shade, y, left, left + num).getLength() == num; };
         // Without calls in the loop, processors see one long write. Otherwise a background can take twice as long
-        if (upright && shade.type == VZPaintType::Colour && blendMode == VZBlendMode::sourceOver && (shade.colour >> 24) == 255 && isInside(top) && isInside(bottom - 1)) {
-            for (int y = top; y < bottom; y++)
-                std::fill_n(reinterpret_cast<uint32_t*>(target.get(left, y)), right - left, shade.colour);
+        if (upright && shade.type == VZPaintType::Colour && shade.blendMode == VZBlendMode::sourceOver && (shade.colour >> 24) == 255 && isInside(firstRow) && isInside(endRow - 1)) {
+            for (int y = firstRow; y < endRow; y++)
+                std::fill_n(reinterpret_cast<uint32_t*>(target.get(left, y)), num, shade.colour);
             return;
         }
         auto const inside = [&](int x, int y) {
-            auto const p = centre(x, y).transformedBy(quad.fromPixels);
+            auto const p = centre(x, y).transformedBy(shade.fromPixels);
             return p.x >= q.x && p.x < q.z && p.y >= q.y && p.y < q.w;
         };
         uint8_t const full = 255;
-        for (int y = top; y < bottom; y++) {
-            auto first = left, last = right;
+        for (int y = firstRow; y < endRow; y++) {
+            auto first = shape.area.getX(), last = shape.area.getRight();
             if (!upright) {
                 while (first < last && !inside(first, y))
                     ++first;
@@ -653,7 +748,7 @@ private:
                     --last;
             }
             if (first < last)
-                blendSpan(shade, y, first, last - first, &full, true, &quad);
+                blendSpan(worker, shade, y, first, last - first, &full, true, shape.points);
         }
     }
 
@@ -708,63 +803,72 @@ private:
         size_t operator()(MaskKey const& key) const { return static_cast<size_t>(key.address * 31 + key.phase); }
     };
 
-    void drawEdges(Shade const& shade, VZGeometry const& geometry, VZPathPoint const* points)
+    static void fill(VZRasterizer& rasterizer, Area const& area, std::span<VZPathPoint const> const edges, Transform const& transform, bool const isEvenOdd, auto const& span)
     {
-        auto const edges = std::span(points, static_cast<size_t>(geometry.numParts));
+        // Only rescan short edge lists. On complex paths that would make rasterization quadratic.
+        auto const isShort = edges.size() <= 64;
+        auto const top = static_cast<float>(area.getY()), bottom = static_cast<float>(area.getBottom());
+        auto const lines = [&](auto const& line) {
+            auto const getY = [&](float x, float y) { return transform.mat10 * x + transform.mat11 * y + transform.mat12; };
+            for (auto const& e : edges) {
+                // Every band goes through all edges, so quickly skip those above and below
+                auto const y1 = getY(e.x, e.y), y2 = getY(e.z, e.w);
+                if (isShort || (std::max(y1, y2) > top && std::min(y1, y2) < bottom))
+                    line(Point(e.x, e.y).transformedBy(transform), Point(e.z, e.w).transformedBy(transform));
+            }
+        };
+        if (isShort)
+            rasterizer.fill<true>(area, isEvenOdd, lines, span);
+        else
+            rasterizer.fill<false>(area, isEvenOdd, lines, span);
+    }
+
+    static void fillMask(VZRasterizer& rasterizer, NewMask const& newMask)
+    {
+        auto& mask = newMask.mask;
+        fill(rasterizer, mask.bounds, newMask.edges, newMask.transform, newMask.isEvenOdd, [&](int y, int x, int n, uint8_t const* coverage, bool isRun) {
+            auto* out = mask.get(x - mask.bounds.getX(), y - mask.bounds.getY());
+            if (isRun)
+                std::fill_n(out, n, *coverage);
+            else
+                std::copy_n(coverage, n, out);
+        });
+    }
+
+    void addEdges(Shade const& shade, VZGeometry const& geometry, VZPathPoint const* points)
+    {
         auto const& b = geometry.bounds;
         auto const& t = shade.toPixels;
-        auto const evenOdd = shade.uniforms.lineLength != 0.0f;
         auto const local = VZRectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2);
         auto const bounds = local.transformedBy(t);
         if (!(std::abs(bounds.getX()) < 1.0e7f && std::abs(bounds.getY()) < 1.0e7f && bounds.getWidth() < 1.0e7f && bounds.getHeight() < 1.0e7f))
             return;
 
-        auto const fill = [&](Area area, Transform transform, auto span) {
-            auto const lines = [&](auto const& line) {
-                for (auto const& e : edges)
-                    line(Point(e.x, e.y).transformedBy(transform), Point(e.z, e.w).transformedBy(transform));
-            };
-            // Only rescan short edge lists. On complex paths that would make rasterization quadratic.
-            if (edges.size() <= 64)
-                rasterizer.fill<true>(area, evenOdd, lines, span);
-            else
-                rasterizer.fill<false>(area, evenOdd, lines, span);
-        };
-
+        Shape shape { .shade = static_cast<int>(shades.size()), .numEdges = geometry.numParts, .points = points };
         if (!isUpright(t) || std::max(bounds.getWidth(), bounds.getHeight()) > 128.0f) {
-            fill(bounds.getSmallestIntegerContainer().getIntersection(clip), t, [&](int y, int x, int n, uint8_t const* coverage, bool run) {
-                blendSpan(shade, y, x, n, coverage, run);
-            });
-            return;
+            shape.area = bounds.getSmallestIntegerContainer().getIntersection(clip);
+        } else {
+            // Reuse small upright shapes (especially glyphs), at whole steps of 1/16 of a pixel
+            auto const isEvenOdd = shade.uniforms.lineLength != 0.0f;
+            auto const column = static_cast<int>(std::lrint(t.mat02 * 16.0f)), row = static_cast<int>(std::lrint(t.mat12 * 16.0f));
+            auto const phase = (column & 15) | ((row & 15) << 4) | (isEvenOdd ? 256 : 0);
+            auto const [found, isNew] = masks.try_emplace(MaskKey { geometry.address, geometry.numParts, phase, t.mat00, t.mat11 });
+            auto& mask = found->second;
+            if (isNew) {
+                Transform const toMask(t.mat00, 0.0f, static_cast<float>(column & 15) / 16.0f, 0.0f, t.mat11, static_cast<float>(row & 15) / 16.0f);
+                mask.bounds = local.transformedBy(toMask).getSmallestIntegerContainer();
+                mask.pixels.resize(static_cast<size_t>(mask.bounds.getWidth()) * mask.bounds.getHeight());
+                maskBytes += mask.pixels.size();
+                newMasks.push_back({ mask, { points, static_cast<size_t>(geometry.numParts) }, toMask, isEvenOdd });
+            }
+            auto const area = mask.bounds.translated(column >> 4, row >> 4);
+            shape.area = area.getIntersection(clip);
+            if (shape.area.isEmpty())
+                return;
+            shape.coverage = mask.get(shape.area.getX() - area.getX(), shape.area.getY() - area.getY());
+            shape.bytesPerRow = area.getWidth();
         }
-
-        // Reuse small upright shapes (especially glyphs), at whole steps of 1/16 of a pixel
-        auto const column = static_cast<int>(std::lrint(t.mat02 * 16.0f)), row = static_cast<int>(std::lrint(t.mat12 * 16.0f));
-        auto const phase = (column & 15) | ((row & 15) << 4) | (evenOdd ? 256 : 0);
-        auto const [found, isNew] = masks.try_emplace(MaskKey { geometry.address, geometry.numParts, phase, t.mat00, t.mat11 });
-        auto& mask = found->second;
-        if (isNew) {
-            Transform const toMask(t.mat00, 0.0f, static_cast<float>(column & 15) / 16.0f, 0.0f, t.mat11, static_cast<float>(row & 15) / 16.0f);
-            mask.bounds = local.transformedBy(toMask).getSmallestIntegerContainer();
-            mask.pixels.resize(static_cast<size_t>(mask.bounds.getWidth()) * mask.bounds.getHeight());
-            maskBytes += mask.pixels.size();
-            fill(mask.bounds, toMask, [&](int y, int x, int n, uint8_t const* coverage, bool run) {
-                auto* out = mask.get(x - mask.bounds.getX(), y - mask.bounds.getY());
-                if (run)
-                    std::fill_n(out, n, *coverage);
-                else
-                    std::copy_n(coverage, n, out);
-            });
-        }
-
-        auto const area = mask.bounds.translated(column >> 4, row >> 4);
-        auto const part = area.getIntersection(clip);
-        if (part.isEmpty())
-            return;
-        for (int y = part.getY(); y < part.getBottom(); y++) {
-            auto const* coverage = mask.get(part.getX() - area.getX(), y - area.getY());
-            blendSpan(shade, y, part.getX(), part.getWidth(), coverage, false);
-        }
+        addShape(shape);
     }
 
     Target screen, target;
@@ -772,12 +876,14 @@ private:
     std::unordered_map<int, Texture> textures;
     std::vector<VZPathPoint> memory; // geometry
     std::vector<Uniforms> uniformData;
-    std::vector<uint32_t> colours; // scratch space for one row
-    std::vector<uint8_t> clipped;
     Area clip;
-    VZBlendMode blendMode = VZBlendMode::sourceOver;
     Texture const* texture = nullptr;
-    VZRasterizer rasterizer;
+    std::vector<Worker> workers;
+    std::vector<Shade> shades;
+    std::vector<std::vector<Shape>> bands; // what to draw in each of them, in order
+    static constexpr int rowsPerBand = 32;
+    size_t numPixels = 0;
+    std::vector<NewMask> newMasks;
     std::unordered_map<MaskKey, Mask, MaskHash> masks;
     size_t maskBytes = 0;
 };

@@ -20,8 +20,9 @@ public:
     static std::unique_ptr<VZContext> createMetal(void* metalLayer);
 #endif
 
-    // Draws on the CPU, without custom shaders. Needs setFramebuffer() before the first frame
-    static std::unique_ptr<VZContext> createSoftware();
+    // Draws on the CPU, without custom shaders. Needs setFramebuffer() before the first frame. With 0 threads it uses half of the processor, up to 4 threads.
+    // They only run while endFrame() draws something large, and this thread is one of them
+    static std::unique_ptr<VZContext> createSoftware(int numThreads = 0);
 
     // For createSoftware(): your own pixels, as BGRA with premultiplied alpha. The top row comes first, and frames draw on top of what's there
     void setFramebuffer(void* pixels, int width, int height, int bytesPerRow);

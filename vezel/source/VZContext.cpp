@@ -26,9 +26,9 @@ VZContext::VZContext(std::unique_ptr<Impl> implementation)
 
 VZContext::~VZContext() = default;
 
-std::unique_ptr<VZContext> VZContext::createSoftware()
+std::unique_ptr<VZContext> VZContext::createSoftware(int const numThreads)
 {
-    auto backend = std::make_unique<SoftwareBackend>();
+    auto backend = std::make_unique<SoftwareBackend>(numThreads);
     auto* const software = backend.get();
     return Impl::create(std::move(backend), false, software);
 }
