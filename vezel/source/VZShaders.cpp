@@ -223,6 +223,15 @@ flat out vec4 callScissor, callSize, callValues;
 #    define CELLS 2
 #    define WIDE_LINE 3
 
+// Only custom shaders draw wide lines, and apart from those they only draw quads. In Metal they all share one vertex shader
+#    ifdef __METAL_VERSION__
+constant bool drawsWideLines = true, drawsPaths = true;
+#    elif defined(CUSTOM_SHADER)
+const bool drawsWideLines = true, drawsPaths = false;
+#    else
+const bool drawsWideLines = false, drawsPaths = true;
+#    endif
+
 // Mirrors VZLineFlags
 #    define LINE_START 1
 #    define LINE_END 2
@@ -317,7 +326,7 @@ void main()
 
     if (part >= int(chunk.z) / 4) {
         // This chunk has fewer parts than the others, so there's nothing to draw
-    } else if (kind == WIDE_LINE) {
+    } else if (drawsWideLines && kind == WIDE_LINE) {
         // A part of a curve, see VZWideLineEncoder. Its corners are also those of the next part. The end of the chunk can be past the end of the curve
         Transform t = getCall(index).transform;
         vec4 p01 = getPoint(first), p23 = getPoint(first + 1), neighbours = getPoint(first + 2), info = getPoint(first + 3);
@@ -339,10 +348,10 @@ void main()
             }
         }
         pos += offset * side * halfWidth;
-    } else if (kind != LINE) {
+    } else if (!drawsPaths || kind != LINE) {
         vec4 area = getPoint(first + part * 2), info = getPoint(first + part * 2 + 1);
         bool isRight = id % 2 == 0, isBottom = id > 1;
-        if (kind == CELLS) {
+        if (drawsPaths && kind == CELLS) {
             Transform t = getCall(index).transform;
             vec2 size = getPixelSize(t, view);
             int flags = int(info.w);
