@@ -303,6 +303,7 @@ public:
             glDisable(GL_CULL_FACE);
             glDisable(GL_DEPTH_TEST);
             glDepthFunc(GL_LEQUAL);
+            glDepthMask(GL_TRUE);
             glDisable(GL_STENCIL_TEST);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glActiveTexture(GL_TEXTURE0);
