@@ -1231,8 +1231,6 @@ void addRegressionBenchmarks(Benchmarks& b)
         };
     });
 
-    // Slower ways to draw something that should only be used if there's no other option
-
     b.add("regression/uneven-scale", Benchmarks::Full, "600 lines with a different scale per axis, those get turned into a fill", [] {
         return [](auto& g, int const frame) {
             fillBackground(g);
@@ -1262,9 +1260,6 @@ void addRegressionBenchmarks(Benchmarks& b)
     });
 }
 
-// Renderers
-
-// All of these are in milliseconds. The first three are how long each step takes, one after the other
 // What was a lot slower on one GPU or driver than on the others that we tried
 void addPlatformBenchmarks(Benchmarks& b)
 {
@@ -1362,6 +1357,9 @@ void addPlatformBenchmarks(Benchmarks& b)
     }
 }
 
+// Renderers
+
+// All of these are in milliseconds. The first three are how long each step takes, one after the other
 struct FrameTimes {
     double message = 0.0; // recording, or all of the drawing if JUCE does it
     double render = 0.0; // on the render threads

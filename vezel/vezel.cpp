@@ -19,8 +19,6 @@
 #    pragma clang diagnostic ignored "-Wimplicit-int-float-conversion"
 #    pragma clang diagnostic ignored "-Wimplicit-float-conversion"
 #    pragma clang diagnostic ignored "-Wnullable-to-nonnull-conversion"
-#    pragma clang diagnostic ignored "-Wgnu-statement-expression"
-#    pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"
 #endif
 
 // These aren't separate files to the compiler, so each of them can use everything above it

@@ -21,7 +21,7 @@ VZShader::VZShader(VZString const& shaderName, VZString const& metalSource, VZSt
 
     auto& registry = getRegistry();
     if (registry.isClosed) {
-        writeToLog("Vezel: shader \"" + name + "\" has to be created before the first VZSurface, so it always uses its fallback");
+        writeToLog("Vezel: shader \"" + name + "\" has to be created before the first VZSurface or VZContext, so it always uses its fallback");
         jassertfalse;
         return;
     }

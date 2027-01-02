@@ -618,11 +618,6 @@ struct EdgeTableFiller {
         handleEdgeTablePixel(x, 255);
     }
 
-    void handleEdgeTableLineFull(int const x, int const width) const
-    {
-        handleEdgeTableLine(x, width, 255);
-    }
-
     void handleEdgeTableLine(int const x, int const width, int const alpha) const
     {
         for (int i = 0; i < width; i++)

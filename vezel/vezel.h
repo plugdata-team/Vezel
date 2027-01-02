@@ -5,7 +5,6 @@
  */
 
 #pragma once
-#define VEZEL_H_INCLUDED
 
 #ifdef __APPLE__
 #    include <TargetConditionals.h>

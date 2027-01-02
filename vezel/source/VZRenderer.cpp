@@ -1328,12 +1328,13 @@ private:
 // Keeps signed distance fields of glyphs in a texture, so the same glyph can be drawn at different sizes
 class VZGlyphAtlas {
 public:
+    static constexpr int pixelsPerEm = 32; // in the texture
+
     struct Glyph {
         int image = 0;
         float x = 0.0f, y = 0.0f, width = 0.0f, height = 0.0f; // in ems
         VZPathPoint coordinates {}; // in the image
-        VZBounds bounds {}; // of the outline itself, relative to the tile. From 0 to 1
-        float pixelsPerEm = 0.0f;
+        VZBounds bounds { 0.0f, 0.0f, 1.0f, 1.0f }; // of the outline itself, relative to the tile. From 0 to 1
         VZPath outline; // in ems
         uint64_t outlineHash = 0;
         bool hasColours = false; // then the image is only for this glyph
@@ -1377,7 +1378,6 @@ public:
     // Adds the glyph if it's new, the distance field gets rendered at a fixed size
     int getIndex(VZFont const& font, uint32_t const fontId, int const number)
     {
-        constexpr int pixelsPerEm = 32;
         constexpr int padding = 4;
         constexpr int maxTileSize = 256;
         constexpr float distanceScale = 32.0f; // also in the shaders
@@ -1403,7 +1403,6 @@ public:
         if (bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1)
             return index;
 
-        glyph.pixelsPerEm = pixelsPerEm;
         glyph.outline = std::move(outline);
         glyph.outlineHash = VZPathCache::getPathHash(glyph.outline);
 
@@ -2815,7 +2814,7 @@ struct VZRenderer::Impl final {
             }
 
             // Leaves out what is too far from the outline to be visible: more than a pixel, with half a pixel of the image for the interpolation
-            auto const margin = 1.0f / cache.runPixelsPerEm + 0.5f / info.pixelsPerEm;
+            auto const margin = 1.0f / cache.runPixelsPerEm + 0.5f / VZGlyphAtlas::pixelsPerEm;
             auto const marginX = margin / info.width, marginY = margin / info.height;
             auto const left = std::max(0.0f, info.bounds.x1 - marginX), right = std::min(1.0f, info.bounds.x2 + marginX);
             auto const top = std::max(0.0f, info.bounds.y1 - marginY), bottom = std::min(1.0f, info.bounds.y2 + marginY);

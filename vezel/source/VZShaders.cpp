@@ -631,12 +631,6 @@ float getPixelDistance(float d)
     return max(length(vec2(dFdx(d), dFdy(d))), 2e-6f);
 }
 
-// Turns the distance to an edge into 1 inside and 0 outside, with some pixels of antialiasing in between
-float getCoverage(float d, float numPixels)
-{
-    return clamp(0.5f - d / (getPixelDistance(d) * numPixels), 0.0f, 1.0f);
-}
-
 // How much of the pixel is inside of an edge. The distance is in pixels and negative on the inside, `change` is the direction in which it gets larger
 float getEdgeCoverage(float d, vec2 change)
 {
@@ -650,6 +644,7 @@ float getEdgeCoverage(float d, vec2 change)
 #    endif
 }
 
+// Turns the distance to an edge into 1 inside and 0 outside, with a pixel of antialiasing in between
 float getCoverage(float d)
 {
     return getEdgeCoverage(d / getPixelDistance(d), vec2(dFdx(d), dFdy(d)));

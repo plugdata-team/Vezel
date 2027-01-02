@@ -538,16 +538,6 @@ public:
     }
 
     // For drawDashes()
-    float getPixelScale() const
-    {
-        return graphics.getInternalContext().getPhysicalPixelScaleFactor();
-    }
-
-    void setFill(FillType const& fill)
-    {
-        graphics.setFillType(fill);
-    }
-
     void strokeDashes(Path const& path, float const width, float const dashLength, float const gapLength)
     {
         if (!canSeeOutline(path.getBounds(), width))
@@ -561,6 +551,16 @@ public:
 
 private:
     Rectangle<float> getVisiblePixels() const { return graphics.getClipBounds().toFloat().transformedBy(transforms.back()); }
+
+    float getPixelScale() const
+    {
+        return graphics.getInternalContext().getPhysicalPixelScaleFactor();
+    }
+
+    void setFill(FillType const& fill)
+    {
+        graphics.setFillType(fill);
+    }
 
     // JUCE uses less memory and time for a shape if the clip region is small. Returns false if you can't see the shape at all
     bool clipToShape(Rectangle<float> const area)

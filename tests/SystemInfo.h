@@ -75,12 +75,10 @@ void addPlatformInfo(SystemInfo& info)
     auto* const devices = MTLCopyAllDevices();
     for (id<MTLDevice> device in devices) {
         StringArray families;
-        if (@available(macOS 10.15, *)) {
-            std::pair<int, char const*> const all[] = { { 2001, "Mac1" }, { 2002, "Mac2" }, { 1007, "Apple7" }, { 1008, "Apple8" }, { 1009, "Apple9" }, { 5001, "Metal3" }, { 5002, "Metal4" } };
-            for (auto const& [family, name] : all)
-                if ([device supportsFamily:static_cast<MTLGPUFamily>(family)])
-                    families.add(name);
-        }
+        std::pair<int, char const*> const all[] = { { 2001, "Mac1" }, { 2002, "Mac2" }, { 1007, "Apple7" }, { 1008, "Apple8" }, { 1009, "Apple9" }, { 5001, "Metal3" }, { 5002, "Metal4" } };
+        for (auto const& [family, name] : all)
+            if ([device supportsFamily:static_cast<MTLGPUFamily>(family)])
+                families.add(name);
         info.add("GPU", { String::fromUTF8(device.name.UTF8String), device.isLowPower ? "integrated" : "", device.isRemovable ? "external" : "", device.isHeadless ? "no display" : "", device.hasUnifiedMemory ? "shared memory" : "own memory", String(static_cast<int64>(device.recommendedMaxWorkingSetSize >> 20)) + " MB", "families " + families.joinIntoString(" ") });
     }
     [devices release];

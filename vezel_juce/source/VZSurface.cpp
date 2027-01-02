@@ -863,7 +863,7 @@ private:
     Rectangle<int> failedFramebuffer; // render thread only
 
     // There are at most three frames: the one that the message thread draws, the pending one, and the one on the render thread.
-    // If the message thread is faster, a new frame replaces the pending one. Only the message thread clears frames
+    // If the message thread is faster, a new frame replaces the pending one
     std::mutex frameLock;
     std::unique_ptr<Frame> pendingFrame;
     std::vector<std::unique_ptr<Frame>> unusedFrames;

@@ -402,13 +402,13 @@ private:
         GLuint id = 0;
         size_t capacity = 0;
 
-        // Only reallocates if the data doesn't fit in the current buffer
-        void upload(GLenum const target, void const* data, size_t const size, size_t const sizeNeeded = 0)
+        // Only reallocates if it's larger than the current buffer
+        void upload(GLenum const target, void const* data, size_t const size, size_t const sizeNeeded)
         {
             glBindBuffer(target, id);
-            if (auto const needed = std::max(size, sizeNeeded); needed > capacity) {
-                glBufferData(target, needed, nullptr, GL_DYNAMIC_DRAW);
-                capacity = needed;
+            if (sizeNeeded > capacity) {
+                glBufferData(target, sizeNeeded, nullptr, GL_DYNAMIC_DRAW);
+                capacity = sizeNeeded;
             }
             glBufferSubData(target, 0, size, data);
         }

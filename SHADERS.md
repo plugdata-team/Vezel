@@ -20,7 +20,7 @@ g.fillWithShader(circle, { 10.0f, 10.0f, 50.0f, 50.0f }, { { juce::Colours::oran
 
 - The source needs a function with the same name as the shader, that returns a premultiplied colour. It can have more functions, but all shaders are compiled together with Vezel's own, so their names have to be unique.
 - The fallback draws with JUCE's renderers and in SVG images. It's also used if the source for the current renderer is empty or doesn't compile. You find the compile error in the log, with line numbers of your own source.
-- **Create all shaders before the first `VZSurface`**, by making them global or static. If you're too late, there's a message in the log, `isRegistered()` returns false, and it always draws the fallback.
+- **Create all shaders before the first `VZSurface` or `VZContext`**, by making them global or static. If you're too late, there's a message in the log, `isRegistered()` returns false, and it always draws the fallback.
 - `strokeWithShader()` draws along a path. The GPU follows its curves and keeps them in its memory, also when the line moves, zooms or rotates with `addTransform()`. You can keep the same `std::shared_ptr<Path>`, so it doesn't get copied. Don't change the path after you've drawn it, because the render thread can still use it.
 - `fillWithShader()` can leave out a rectangle, the `hole`. That's faster for a shape that is empty in the middle, such as an outline.
 - Every draw can have 4 colours and 8 numbers. Shaders can't read images yet.
