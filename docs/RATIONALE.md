@@ -64,8 +64,6 @@ Old computers and the Raspberry Pi are usually limited by the GPU, so there the 
 
 `VZGraphics` only makes a list of commands. Nothing changes a recording after it's finished, so another thread can draw it, almost without locks. JUCE's own renderers draw right away on the message thread. A requirement of this project: the message thread should do as little as possible, so that an app reacts quickly to the mouse, keys and changes in the layout. The commands are also where other renderers attach, such as the one that exports SVG.
 
-It isn't free. On the UHD 630, the message thread was typically busy for 1.3 to 1.4 times as long in plugdata as with NanoVG, which also had a render thread. The GPU took 3.0 times less time with Metal, and 7.4 times less with OpenGL.
-
 ### The renderers have no base class
 
 `VZGraphics::replay()` calls functions with the same names on three separate classes: `VZRenderer` for the GPU and for [the software renderer](#the-software-renderer), `VZFallbackRenderer` for `juce::Graphics`, and `VZSVGRenderer`. This is a matter of taste: no virtual functions, and no class that only exists to connect others. The price is that every new command needs three versions, and that those functions can't have overloads, because `replay()` takes their address.

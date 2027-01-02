@@ -154,7 +154,7 @@ It started with code from:
 - [MetalNanoVG](https://github.com/ollix/MetalNanoVG) by Olli Wang: the Metal backend
 - [nanovgXC](https://github.com/styluslabs/nanovgXC) by Stylus Labs: text from signed distance fields
 - [juce_bgfx](https://github.com/Archie3d/juce_bgfx) by Arthur Benilov: drawing JUCE components with NanoVG. That became [juce_nanovg](https://github.com/timothyschoen/juce_nanovg), and then plugdata's renderer
-- Alex Mitchell, who contributed a lot to plugdata's renderer and its fork of NanoVG
+- Alex Mitchell, who contributed a lot to plugdata's renderer
 
 It also uses ideas from:
 
