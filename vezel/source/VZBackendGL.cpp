@@ -830,7 +830,8 @@ private:
     }
 
     // The shader for paths can draw everything except effects and custom shaders, so that's the only built-in one a window has to wait for.
-    // Every one of them can take half a second, so the driver makes the others in the background if it can, one at a time
+    // Every one of them can take half a second, or much longer on a Raspberry Pi. So the others get made one at a time, in the background if
+    // the driver can do that. Otherwise never in the first frame, or together with one that we have to wait for
     void updateShaders()
     {
         for (int type = 0; type < NumShaders; type++) {
@@ -841,21 +842,28 @@ private:
                 addShader(static_cast<ShaderType>(type));
         }
 
-        bool hasStarted = std::ranges::any_of(newPrograms, [](GLuint const program) { return program != 0; });
+        bool isBusy = (std::exchange(isFirstFrame, false) && !canCompileInBackground) || std::ranges::any_of(newPrograms, [](GLuint const program) { return program != 0; });
         for (auto const& pass : passes) {
             for (auto const& batch : pass.batches) {
-                if (batch.shader) {
-                    if (!customShaders.contains(batch.shader))
-                        addCustomShader(batch.shader);
-                    continue;
+                if (batch.shader && !customShaders.contains(batch.shader)) {
+                    addCustomShader(batch.shader);
+                    isBusy = true;
+                } else if (batch.effect >= 0 && needsShader(EffectShader)) {
+                    startShader(EffectShader);
+                    addShader(EffectShader);
+                    isBusy = true;
                 }
+            }
+        }
+        for (auto const& pass : passes) {
+            for (auto const& batch : pass.batches) {
                 auto const type = getBestShader(batch);
-                auto const canWait = canCompileInBackground && type != EffectShader;
-                if (!needsShader(type) || (canWait && std::exchange(hasStarted, true)))
+                if (isBusy || batch.shader || !needsShader(type))
                     continue;
                 startShader(type);
-                if (!canWait)
+                if (!canCompileInBackground)
                     addShader(type);
+                isBusy = true;
             }
         }
     }
@@ -936,6 +944,7 @@ private:
     std::array<GLuint, NumShaders> newPrograms {}; // that the driver is still compiling
     std::map<std::weak_ptr<VZShader::Source const>, Shader, std::owner_less<>> customShaders;
     bool canCompileInBackground = false;
+    bool isFirstFrame = true;
     Buffer uniformBuffer;
     GLuint vertexArray = 0, indexBuffer = 0;
     GLenum pointTarget = GL_TEXTURE_2D; // or GL_TEXTURE_BUFFER, then the texture reads from pointBuffer
