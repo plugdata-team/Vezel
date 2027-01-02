@@ -5,7 +5,7 @@
 - `SharedTests.h` has the tests that are in both of them. Vezel has its own types without JUCE, so put a new test in here if it doesn't need JUCE
 - `Benchmarks.cpp` is about speed, the rest of this page explains how to use it
 - `TestBackend.h` lets all of them look at what goes to the GPU, without a GPU
-- `OffscreenBackend.h` lets the tests and benchmarks draw with a real GPU without a window, and read the pixels. Without JUCE, that only works with Metal. The software renderer doesn't need a GPU. The tests skip the others if there is none
+- `OffscreenBackend.h` lets the tests and benchmarks draw to memory with a real GPU, and read the pixels. OpenGL still needs a tiny window for that. Without JUCE, only Metal works. The software renderer doesn't need a GPU. The tests skip the others if there is none
 
 ## Building
 
@@ -17,7 +17,7 @@ cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The programs end up in `build/VezelTests_artefacts/Release` and `build/VezelBenchmarks_artefacts/Release`. You need CMake 3.22 and a compiler with C++20. On Ubuntu 22.04 or newer, this installs everything:
+The programs end up in `build/VezelTests_artefacts/Release` and `build/VezelBenchmarks_artefacts/Release`. They're called `Vezel Tests` and `Vezel Benchmarks`, the commands on this page say `VezelBenchmarks` for the second one. You need CMake 3.22 and a compiler with C++20. On Ubuntu 22.04 or newer, this installs everything:
 
 ```bash
 sudo apt install build-essential cmake git pkg-config libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libxi-dev libgl1-mesa-dev
@@ -103,7 +103,7 @@ A difference only counts if the 95% range doesn't include 1, and if it's more th
 
 ## What the times mean
 
-- **message**: recording the draw calls on the message thread. For JUCE this is all of the drawing. The compiler can inline Vezel's functions here, in an app that takes link-time optimisation. Without it, 4000 rectangles take 0.028 instead of 0.020 ms to record
+- **message**: recording the draw calls on the message thread. For JUCE this is all of the drawing, but waiting for Direct2D counts as **gpu**. The compiler can inline Vezel's functions here, in an app that takes link-time optimisation. Without it, 4000 rectangles take 0.028 instead of 0.020 ms to record
 - **render**: drawing on the render threads
 - **gpu**: how long the GPU was busy
 - **total**: these three together. In a real app they can overlap
@@ -125,7 +125,7 @@ A GPU lowers its clock if there's little to do, which makes the same frame take 
 Add it to one of the `add...Benchmarks()` functions in `Benchmarks.cpp`. The outer function makes what it needs once, the inner one draws a frame:
 
 ```cpp
-benchmarks.add("common/circles", Benchmarks::Full, "100 moving circles", [] {
+b.add("common/circles", Benchmarks::Full, "100 moving circles", [] {
     return [](auto& g, int const frame) {
         fillBackground(g);
         forGrid(100, 60.0f, 60.0f, [&](int const i, Rectangle<float> const area) {

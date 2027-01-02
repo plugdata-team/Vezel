@@ -19,9 +19,9 @@ g.fillWithShader(circle, { 10.0f, 10.0f, 50.0f, 50.0f }, { { juce::Colours::oran
 ```
 
 - The source needs a function with the same name as the shader, that returns a premultiplied colour. It can have more functions, but with other names than those of Vezel. Every shader is compiled on its own, so it can't use the functions of another one: put what they share in a string that you add to both.
-- The fallback draws with JUCE's renderers and in SVG images. It's also used if the source for the current renderer is empty or doesn't compile. Vezel finds that out when it draws the shader for the first time, so that frame leaves it out. The window then repaints itself with the fallback, but if you use a `VZContext`, you have to draw the next frame yourself. You find the compile error in the log, with line numbers of your own source.
-- You can create a shader at any time, and delete it when you don't draw it anymore. Keep it for as long as you use it, because every new one has to be compiled again. The frame that draws it for the first time waits for that, which can take a second on a slow device like a Raspberry Pi.
-- `strokeWithShader()` draws along a path. The GPU follows its curves and keeps them in its memory, also when the line moves, zooms or rotates with `addTransform()`. You can keep the same `std::shared_ptr<Path>`, so it doesn't get copied. Don't change the path after you've drawn it, because the render thread can still use it.
+- The fallback draws with JUCE's renderers, the software renderer and in SVG images. It's also used if the source for the current renderer is empty or doesn't compile. Vezel finds that out when it draws the shader for the first time, so that frame leaves it out. The window then repaints itself with the fallback, but if you use a `VZContext`, you have to draw the next frame yourself. You find the compile error in the log, with line numbers of your own source.
+- You can create a shader at any time, and delete it when you don't draw it anymore. Keep it for as long as you use it, because every new one has to be compiled again. So don't make one in `paint()`: if it doesn't compile, the window keeps repainting and never draws the fallback. The frame that draws it for the first time waits for that, which can take a second on a slow device like a Raspberry Pi.
+- `strokeWithShader()` draws along a path. The GPU follows its curves and keeps them in its memory, also when the line moves, rotates or zooms a bit with `addTransform()`. You can keep the same `std::shared_ptr<Path>`, so it doesn't get copied. Don't change the path after you've drawn it, because the render thread can still use it.
 - `fillWithShader()` can leave out a rectangle, the `hole`. That's faster for a shape that is empty in the middle, such as an outline.
 - Every draw can have 4 colours and 8 numbers. Shaders can't read images yet.
 - Clipping, transforms and opacity work without doing anything for it. Shapes with the same shader are drawn together, so many small ones are still fast.
@@ -32,7 +32,7 @@ Metal knows the GLSL names `vec2`, `vec3`, `vec4`, `ivec4`, `mat2` and `mat3`, s
 | --- | --- |
 | `getColour(i)` | A colour from the parameters, premultiplied |
 | `getValue(i)` | A number from the parameters |
-| `getPosition()` | From the middle of the area, in logical pixels |
+| `getPosition()` | From the middle of the area, before the transform. For strokes: in the coordinates of the path |
 | `getExtent()` | Half of the size of the area |
 | `getScale()` | How much the transform enlarges it, without the scale of the display |
 | `getLinePosition()` | For strokes: x goes from -0.5 to 0.5 across the line, y is the distance from the start, in thicknesses. There's half a thickness of extra space at both ends, to draw your own line ends |
@@ -43,4 +43,4 @@ Metal knows the GLSL names `vec2`, `vec3`, `vec4`, `ivec4`, `mat2` and `mat3`, s
 | `sdSegment(position, a, b)` | Distance to a line |
 | `getDashes(position, period, size)` | Dashes with round ends, for strokes |
 
-[demo.h](example/demo.h) has bigger examples: northern lights, a planet, neon knobs and glowing cables.
+[demo.h](../example/demo.h) has bigger examples: northern lights, a planet, neon knobs and glowing cables.

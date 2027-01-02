@@ -1,8 +1,8 @@
 Parts of Vezel are based on these projects, but have been changed a lot. This is not the original software.
 
 
-NanoVG (VZRenderer, VZTessellator, VZBackend, GLBackend, and the shaders in VZShaders.h)
-----------------------------------------------------------------------------------------
+NanoVG (VZRenderer.cpp, VZBackend.cpp, VZBackendGL.cpp and VZShaders.cpp)
+-------------------------------------------------------------------------
 
 Copyright (c) 2013 Mikko Mononen memon@inside.org
 
@@ -21,8 +21,8 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 
-nanovgXC (VZGlyphAtlas, and sampleGlyph() in VZShaders.h)
----------------------------------------------------------
+nanovgXC (VZGlyphAtlas in VZRenderer.cpp, and sampleGlyph() in VZShaders.cpp)
+-----------------------------------------------------------------------------
 
 Copyright (c) 2023 Stylus Labs
 
@@ -41,8 +41,8 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 
-MetalNanoVG (MetalBackend and its shaders)
-------------------------------------------
+MetalNanoVG (VZBackendMetal.mm and VZShaders.cpp)
+-------------------------------------------------
 
 Copyright (c) 2017 Ollix
 

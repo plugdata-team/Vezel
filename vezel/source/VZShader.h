@@ -15,7 +15,7 @@
 class VZGraphics;
 
 // A shader of your own, for VZGraphics::fillWithShader() and strokeWithShader(). You can make one at any time, and it gets compiled when
-// it's drawn for the first time. SHADERS.md explains how to write one
+// it's drawn for the first time. docs/SHADERS.md explains how to write one
 class VZShader final {
 public:
     // What a shader gets for every draw. The colours already include the opacity of transparency layers
