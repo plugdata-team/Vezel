@@ -2351,24 +2351,19 @@ struct VZRenderer::Impl final {
         return parameters;
     }
 
-    static VZPaintType getPaintType(size_t const shader)
+    void fillWithShader(std::shared_ptr<VZShader::Source const> const& shader, VZRectangle<float> const area, VZRectangle<float> const hole, VZShader::Parameters const& parameters)
     {
-        return static_cast<VZPaintType>(static_cast<size_t>(VZPaintType::Custom) + shader);
+        VZBackend::CustomPaint const custom { shader, withAlpha(parameters, state().alpha) };
+        drawRect(area, getPaintForRect(area, VZPaintType::Custom, 0.0f), hole, &custom);
     }
 
-    void fillWithShader(size_t const shader, VZRectangle<float> const area, VZRectangle<float> const hole, VZShader::Parameters const& parameters)
-    {
-        auto const visible = withAlpha(parameters, state().alpha);
-        drawRect(area, getPaintForRect(area, getPaintType(shader), 0.0f), hole, &visible);
-    }
-
-    void strokeWithShader(size_t const shader, std::shared_ptr<VZPath const> const& path, float const thickness, VZShader::Parameters const& parameters)
+    void strokeWithShader(std::shared_ptr<VZShader::Source const> const& shader, std::shared_ptr<VZPath const> const& path, float const thickness, VZShader::Parameters const& parameters)
     {
         auto const [width, alpha] = getVisibleWidth(thickness);
-        auto const visible = withAlpha(parameters, state().alpha * alpha);
-        VZPaint const paint { .type = getPaintType(shader), .transform = state().transform };
+        VZBackend::CustomPaint const custom { shader, withAlpha(parameters, state().alpha * alpha) };
+        VZPaint const paint { .type = VZPaintType::Custom, .transform = state().transform };
         auto style = getStyle(paint);
-        style.parameters = &visible;
+        style.custom = &custom;
         style.lineWidth = width;
 
         // The shader measures along the line, which has to be the same in all directions
@@ -2416,13 +2411,13 @@ struct VZRenderer::Impl final {
     }
 
     // Leaves out the hole if there is one, so the GPU doesn't need to shade it
-    void drawRect(VZRectangle<float> const& area, VZPaint const& paint, VZRectangle<float> const& hole = {}, VZShader::Parameters const* parameters = nullptr, VZRectangle<float> const& cover = {})
+    void drawRect(VZRectangle<float> const& area, VZPaint const& paint, VZRectangle<float> const& hole = {}, VZBackend::CustomPaint const* custom = nullptr, VZRectangle<float> const& cover = {})
     {
         auto const x1 = area.getX(), y1 = area.getY(), x2 = area.getRight(), y2 = area.getBottom();
         auto const left = hole.getX(), top = hole.getY(), right = hole.getRight(), bottom = hole.getBottom();
         auto const finalPaint = getPaint(paint);
         auto style = getStyle(finalPaint);
-        style.parameters = parameters;
+        style.custom = custom;
         style.cover = cover;
         if (hole.isEmpty())
             drawRects({ { x1, y1, x2, y2 } }, style, state().transform);

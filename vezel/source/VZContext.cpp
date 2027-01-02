@@ -7,7 +7,6 @@
 struct VZContext::Impl {
     static std::unique_ptr<VZContext> create(std::unique_ptr<VZBackend> backend, bool const isMetal = false, SoftwareBackend* const software = nullptr)
     {
-        VZShader::getRegistry().isClosed = true;
         return std::unique_ptr<VZContext>(new VZContext(std::unique_ptr<Impl>(new Impl { std::make_shared<VZRenderer>(std::move(backend)), isMetal, software })));
     }
 

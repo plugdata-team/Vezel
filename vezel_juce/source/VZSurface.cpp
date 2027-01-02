@@ -661,7 +661,10 @@ private:
             auto const startTime = std::chrono::steady_clock::now();
             currentRenderer->beginFrame(static_cast<float>(frame->bounds.getWidth()), static_cast<float>(frame->bounds.getHeight()), frame->scale, frame->isComplete(), frame->deviceDamage);
             currentRenderer->draw(frame->graphics);
+            auto const numBroken = backend.getNumBrokenShaders();
             currentRenderer->endFrame();
+            if (backend.getNumBrokenShaders() != numBroken)
+                invalidateLater(); // to draw their fallback
             if (showFrameTimes) {
                 backend.endTimer();
                 frameTimeOverlay.addFrame(getMillisecondsSince(startTime));
@@ -892,7 +895,6 @@ private:
 VZSurface::VZSurface()
     : impl(std::make_unique<Impl>(*this))
 {
-    VZShader::getRegistry().isClosed = true;
     setInterceptsMouseClicks(false, false);
     setWantsKeyboardFocus(false);
 }
@@ -1075,11 +1077,13 @@ void VZComponentPainter::draw(VZGraphics& g)
     // A repaint sets recordedScale to 0, so that makes the recording invalid as well
     auto const scale = g.getPhysicalPixelScaleFactor();
     // The same as recordedRenderer.lock() == renderer, without the atomic operations
-    auto const isRecordingValid = recordedScale == scale && !recordedRenderer.owner_before(renderer) && !renderer.owner_before(recordedRenderer);
+    auto const numBrokenShaders = renderer->getBackend().getNumBrokenShaders();
+    auto const isRecordingValid = recordedScale == scale && recordedBrokenShaders == numBrokenShaders && !recordedRenderer.owner_before(renderer) && !renderer.owner_before(recordedRenderer);
     if (!isRecordingValid) {
         // Set these before recording, otherwise a repaint() while drawing gets lost
         recordedScale = scale;
         recordedRenderer = renderer;
+        recordedBrokenShaders = numBrokenShaders;
 
         // Isn't affected by the current state
         auto newRecording = g.record([&](VZGraphics& target) {

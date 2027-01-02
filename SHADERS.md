@@ -18,13 +18,13 @@ static VZShader const circle("circle", circleSource, circleSource, [](VZGraphics
 g.fillWithShader(circle, { 10.0f, 10.0f, 50.0f, 50.0f }, { { juce::Colours::orange } });
 ```
 
-- The source needs a function with the same name as the shader, that returns a premultiplied colour. It can have more functions, but all shaders are compiled together with Vezel's own, so their names have to be unique.
-- The fallback draws with JUCE's renderers and in SVG images. It's also used if the source for the current renderer is empty or doesn't compile. You find the compile error in the log, with line numbers of your own source.
-- **Create all shaders before the first `VZSurface` or `VZContext`**, by making them global or static. If you're too late, there's a message in the log, `isRegistered()` returns false, and it always draws the fallback.
+- The source needs a function with the same name as the shader, that returns a premultiplied colour. It can have more functions, but with other names than those of Vezel. Every shader is compiled on its own, so it can't use the functions of another one: put what they share in a string that you add to both.
+- The fallback draws with JUCE's renderers and in SVG images. It's also used if the source for the current renderer is empty or doesn't compile. Vezel finds that out when it draws the shader for the first time, so that frame leaves it out. The window then repaints itself with the fallback, but if you use a `VZContext`, you have to draw the next frame yourself. You find the compile error in the log, with line numbers of your own source.
+- You can create a shader at any time, and delete it when you don't draw it anymore. Keep it for as long as you use it, because every new one has to be compiled again. The frame that draws it for the first time waits for that, which can take a second on a slow device like a Raspberry Pi.
 - `strokeWithShader()` draws along a path. The GPU follows its curves and keeps them in its memory, also when the line moves, zooms or rotates with `addTransform()`. You can keep the same `std::shared_ptr<Path>`, so it doesn't get copied. Don't change the path after you've drawn it, because the render thread can still use it.
 - `fillWithShader()` can leave out a rectangle, the `hole`. That's faster for a shape that is empty in the middle, such as an outline.
 - Every draw can have 4 colours and 8 numbers. Shaders can't read images yet.
-- Clipping, transforms and opacity work without doing anything for it. Shaders are drawn together with everything else, so many small ones are still fast.
+- Clipping, transforms and opacity work without doing anything for it. Shapes with the same shader are drawn together, so many small ones are still fast.
 
 Metal knows the GLSL names `vec2`, `vec3`, `vec4`, `ivec4`, `mat2` and `mat3`, so one source often works for both. The OpenGL version is also used for OpenGL ES 3, where you have to write `1.0` instead of `1` for a `float`. You can use the normal math functions, and these:
 

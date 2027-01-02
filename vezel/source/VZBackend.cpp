@@ -132,7 +132,7 @@ enum class VZPaintType : uint8_t {
     Layer, // everything is in pixels
     Shadow, // the texture coordinates are a position in the image
 
-    Custom // the first VZShader, the next one is Custom + 1
+    Custom // a VZShader
 };
 
 // The shaders get the same few fields for every type, the unions have a name for each use of them
@@ -482,9 +482,16 @@ public:
     }
 
     // If this is false, a custom shader has no source for this backend or it doesn't compile. Safe to call from any thread
-    bool supportsShader(int const index) const
+    bool supportsShader(VZShader::Source const& shader) const
     {
-        return index >= 0 && static_cast<size_t>(index) < shaders.size() && shaders[static_cast<size_t>(index)];
+        auto const* code = getCode(shader);
+        return code && code->works;
+    }
+
+    // Everything that was recorded before this changes can have shaders that need their fallback
+    int getNumBrokenShaders() const
+    {
+        return numBrokenShaders;
     }
 
     // Measures how long the GPU takes for the frames in between, in milliseconds
@@ -573,11 +580,16 @@ public:
         return true;
     }
 
+    struct CustomPaint {
+        std::shared_ptr<VZShader::Source const> const& shader;
+        VZShader::Parameters parameters;
+    };
+
     struct Style {
         VZPaint const& paint;
         VZScissor const& scissor;
         VZBlendMode blendMode;
-        VZShader::Parameters const* parameters = nullptr; // only for custom shaders
+        CustomPaint const* custom = nullptr; // only for custom shaders
         bool opaque = false; // if it fully covers every pixel it touches (or only on the inside of a path), so it doesn't need blending
         VZRectangle<float> cover {}; // hides everything that was drawn here before, in the coordinates of the shape. Empty if nothing does
         bool evenOdd = false; // only for cells
@@ -598,6 +610,8 @@ public:
             newBatch.partsOffset = layers.back().offset;
             newBatch.cut = newBatch.cut.getIntersection(layers.back().area) + newBatch.partsOffset;
         }
+        if (style.custom)
+            newBatch.shader = style.custom->shader;
         auto const& b = geometry.bounds;
         auto const isUpright = hasUprightScale(transform);
         auto area = transformBounds(VZRectangle<float>::leftTopRightBottom(b.x1, b.y1, b.x2, b.y2), transform);
@@ -606,7 +620,7 @@ public:
         VZBounds const bounds { area.getX(), area.getY(), area.getRight(), area.getBottom() };
 
         newBatch.isWideLine = geometry.kind == VZGeometry::Kind::WideLine;
-        newBatch.isSimple = (style.paint.type == VZPaintType::Colour || style.paint.type == VZPaintType::Layer) && !style.parameters;
+        newBatch.isSimple = (style.paint.type == VZPaintType::Colour || style.paint.type == VZPaintType::Layer);
         updateScissor(style.scissor);
         auto const [uniforms, uniformIndex] = addUniforms(newBatch);
         writeUniforms(uniforms, style, transform);
@@ -636,7 +650,7 @@ public:
                 newBatch.blendMode = VZBlendMode::source;
                 newBatch.cut = newBatch.cut.getIntersection((style.scissor.getBounds() / getPixelWidth()).toNearestInt() + newBatch.partsOffset); // because that ignores the clip region
             }
-            if (style.paint.type == VZPaintType::Colour && !style.parameters && (style.opaque || isUnclipped))
+            if (style.paint.type == VZPaintType::Colour && (style.opaque || isUnclipped))
                 newBatch.solidColour = style.paint.innerColour;
         }
 
@@ -650,9 +664,15 @@ public:
     }
 
 protected:
-    // Adds the custom shaders to the built-in one and compiles them, without the ones that don't work. The function returns an error,
-    // or nothing if it worked
-    bool compileShaders(bool useMetal, std::function<std::string(std::string const& source)> const& compile);
+    // The version of a custom shader for this backend
+    virtual VZShader::Source::Code const* getCode(VZShader::Source const&) const { return nullptr; }
+
+    void addBrokenShader(VZShader::Source const& shader, std::string const& error)
+    {
+        writeToLog("Vezel: shader \"" + shader.name + "\" doesn't work, so it uses its fallback: " + error);
+        getCode(shader)->works = false;
+        numBrokenShaders++;
+    }
 
     // What the shaders need to know about a call. This has the std140 layout that OpenGL requires. A custom shader has 8 values, of
     // which 4 are in the space after the transforms
@@ -678,6 +698,7 @@ protected:
     struct Batch {
         int singleCall = -1; // set if this is a single big fill
         int effect = -1; // in the list of effects, those are always a single fill
+        std::shared_ptr<VZShader::Source const> shader; // if it's a custom one
         bool hasPaths = false; // if it draws cells
         bool isWideLine = false;
         bool isSimple = false; // if it only has colours, layers and tiles
@@ -699,7 +720,7 @@ protected:
         // Calls without an image can be in a batch with any image
         bool matches(Batch const& other) const
         {
-            return singleCall < 0 && other.singleCall < 0 && isWideLine == other.isWideLine
+            return singleCall < 0 && other.singleCall < 0 && shader == other.shader && isWideLine == other.isWideLine
                 && uniformBlock == other.uniformBlock && blendMode == other.blendMode && cut == other.cut
                 && parts == other.parts && partsOffset == other.partsOffset
                 && (image == other.image || image == 0 || other.image == 0);
@@ -1337,9 +1358,9 @@ private:
         uniforms.scissorRadius = scissor.radius;
         std::memcpy(uniforms.scissorExtent, scissor.extent, sizeof(scissor.extent));
 
-        if (auto const* parameters = style.parameters) {
-            auto const& values = parameters->values;
-            std::ranges::copy(parameters->colours, uniforms.colours);
+        if (style.custom) {
+            auto const& [colours, values] = style.custom->parameters;
+            std::ranges::copy(colours, uniforms.colours);
             std::memcpy(uniforms.values0, values.data(), sizeof(uniforms.values0));
             std::memcpy(uniforms.values4, values.data() + 4, sizeof(uniforms.values4));
             std::memcpy(uniforms.values6, values.data() + 6, sizeof(uniforms.values6));
@@ -1395,7 +1416,7 @@ private:
         return result;
     }
 
-    std::vector<bool> shaders; // which custom ones work
+    std::atomic<int> numBrokenShaders = 0;
     std::vector<Layer> layers; // the ones that we're in now
     std::vector<Call> calls;
     std::vector<Cover> covers; // in the order of their calls

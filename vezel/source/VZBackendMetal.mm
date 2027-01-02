@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 
 // Keeps an object alive, because JUCE modules get compiled without automatic reference counting
@@ -56,20 +57,13 @@ public:
         , maxPresents(std::clamp(static_cast<int>(layer.maximumDrawableCount), 2, 3))
         , presentSemaphore(dispatch_semaphore_create(maxPresents))
     {
-        Owned<id<MTLLibrary>> library;
-        bool const compiled = compileShaders(true, [&](std::string const& source) {
-            NSError* error = nil;
-            library = Owned<id<MTLLibrary>>([device newLibraryWithSource:@(source.c_str()) options:nil error:&error]);
-            return std::string(library ? "" : error.localizedDescription.UTF8String);
-        });
-        if (!compiled)
+        auto const [library, error] = compile(getShaderSource());
+        if (!library) {
+            writeToLog("Vezel: failed to compile the built-in shaders: " + error);
             return;
+        }
 
-        auto const getFunction = [&](NSString* const name, bool const isSimple = false) {
-            auto* const constants = [[MTLFunctionConstantValues new] autorelease];
-            [constants setConstantValue:&isSimple type:MTLDataTypeBool atIndex:0];
-            return Function([library newFunctionWithName:name constantValues:constants error:nil]);
-        };
+        auto const getFunction = [&library = library](NSString* const name, bool const isSimple = false) { return MetalBackend::getFunction(library, name, isSimple); };
         vertexFunction = getFunction(@"vertexShader");
         fragmentFunction = getFunction(@"fragmentShader");
         pathFragmentFunction = getFunction(@"pathFragmentShader");
@@ -458,6 +452,21 @@ private:
         return depthTexture;
     }
 
+    // Returns what's wrong if it doesn't work
+    std::pair<Owned<id<MTLLibrary>>, std::string> compile(std::string const& source) const
+    {
+        NSError* error = nil;
+        Owned<id<MTLLibrary>> library([device newLibraryWithSource:@(source.c_str()) options:nil error:&error]);
+        return { library, library ? "" : error.localizedDescription.UTF8String };
+    }
+
+    static Function getFunction(id<MTLLibrary> const library, NSString* const name, bool const isSimple = false)
+    {
+        auto* const constants = [[MTLFunctionConstantValues new] autorelease];
+        [constants setConstantValue:&isSimple type:MTLDataTypeBool atIndex:0];
+        return Function([library newFunctionWithName:name constantValues:constants error:nil]);
+    }
+
     MTLRenderPipelineDescriptor* createPipelineDescriptor() const
     {
         auto* descriptor = [[MTLRenderPipelineDescriptor new] autorelease];
@@ -482,13 +491,8 @@ private:
         if (result.normal)
             return result;
 
-        auto const [source, destination] = getBlendFactors(mode);
         auto* descriptor = createPipelineDescriptor();
-        auto* colour = descriptor.colorAttachments[0];
-        colour.blendingEnabled = mode != VZBlendMode::source; // so the GPU can skip what is behind it
-        colour.sourceRGBBlendFactor = colour.sourceAlphaBlendFactor = source;
-        colour.destinationRGBBlendFactor = colour.destinationAlphaBlendFactor = destination;
-        colour.rgbBlendOperation = colour.alphaBlendOperation = mode == VZBlendMode::maximum ? MTLBlendOperationMax : MTLBlendOperationAdd;
+        setBlendMode(descriptor, mode);
 
         descriptor.fragmentFunction = fragmentFunction;
         result.normal = createPipeline(descriptor);
@@ -517,6 +521,48 @@ private:
             result.opaque = createPipeline(descriptor);
         }
         return result;
+    }
+
+    static void setBlendMode(MTLRenderPipelineDescriptor* const descriptor, VZBlendMode const mode)
+    {
+        auto const [source, destination] = getBlendFactors(mode);
+        auto* colour = descriptor.colorAttachments[0];
+        colour.blendingEnabled = mode != VZBlendMode::source; // so the GPU can skip what is behind it
+        colour.sourceRGBBlendFactor = colour.sourceAlphaBlendFactor = source;
+        colour.destinationRGBBlendFactor = colour.destinationAlphaBlendFactor = destination;
+        colour.rgbBlendOperation = colour.alphaBlendOperation = mode == VZBlendMode::maximum ? MTLBlendOperationMax : MTLBlendOperationAdd;
+    }
+
+    // Compiles it the first time
+    id<MTLRenderPipelineState> getCustomPipeline(std::shared_ptr<VZShader::Source const> const& source)
+    {
+        auto it = customShaders.find(source);
+        if (it == customShaders.end()) {
+            std::erase_if(customShaders, [](auto const& item) { return item.first.expired(); });
+            auto const [library, error] = compile(getShaderSource(source->name, "#line 1\n" + source->metal.text + "\n"));
+            it = customShaders.emplace(source, CustomShader { getFunction(library, @"fragmentShader") }).first;
+            if (!it->second.function)
+                addBrokenShader(*source, error);
+        }
+
+        auto& [function, customPipelines] = it->second;
+        auto& pipeline = customPipelines[usesDepth];
+        if (function && !pipeline) {
+            auto* descriptor = createPipelineDescriptor();
+            descriptor.fragmentFunction = function;
+            setBlendMode(descriptor, VZBlendMode::sourceOver); // the only one that they use
+            pipeline = createPipeline(descriptor);
+            if (!pipeline) {
+                addBrokenShader(*source, "its pipeline can't be made");
+                function = {};
+            }
+        }
+        return pipeline;
+    }
+
+    VZShader::Source::Code const* getCode(VZShader::Source const& shader) const override
+    {
+        return &shader.metal;
     }
 
     void drawPass(id<MTLCommandBuffer> const commandBuffer, Pass const& pass, id<MTLTexture> const target, VZRectangle<int> const bounds, std::span<VZRectangle<int> const> const areas, bool const clear)
@@ -601,7 +647,12 @@ private:
 
     void draw(Batch const& batch) override
     {
-        if (auto const& c = batch.solidColour) {
+        if (batch.shader) {
+            id<MTLRenderPipelineState> const pipeline = getCustomPipeline(batch.shader);
+            if (!pipeline)
+                return;
+            [encoder setRenderPipelineState:pipeline];
+        } else if (auto const& c = batch.solidColour) {
             auto const colour = getPremultiplied(*c);
             [encoder setRenderPipelineState:activePipelines->solid];
             [encoder setFragmentBytes:colour.data() length:sizeof(colour) atIndex:SingleCall];
@@ -640,6 +691,11 @@ private:
     Owned<id<MTLBuffer>> pointBuffer, indexBuffer;
     Pipelines pipelines[2][static_cast<size_t>(VZBlendMode::maximum) + 1]; // without and with a depth buffer
     Pipeline effectPipelines[2]; // compiling these can take a while, so it only happens when something needs them
+    struct CustomShader {
+        Function function;
+        Pipeline pipelines[2];
+    };
+    std::map<std::weak_ptr<VZShader::Source const>, CustomShader, std::owner_less<>> customShaders;
     static constexpr auto depthFormat = MTLPixelFormatDepth32Float;
     Owned<id<MTLDepthStencilState>> testDepth, writeDepth;
     Owned<id<MTLTexture>> depthTexture;

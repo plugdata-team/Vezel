@@ -34,9 +34,9 @@ struct TestBackend final : VZBackend {
     int numUploaded = 0; // points, in the last frame
     std::vector<VZPathPoint> memory, drawn, chunks; // everything for the GPU, and the points and chunks of the shapes in the last frame
 
-    TestBackend() { compileShaders(false, [](std::string const&) { return std::string(); }); } // all of them work
-
     using VZBackend::limitPointCapacity;
+
+    VZShader::Source::Code const* getCode(VZShader::Source const& shader) const override { return &shader.openGL; }
 
     void createImage(int id, VZPixelFormat, int, int, int, void const* data) override
     {

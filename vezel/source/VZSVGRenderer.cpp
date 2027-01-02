@@ -321,8 +321,8 @@ public:
     }
 
     // The fallback already drew these while recording
-    void fillWithShader(size_t, VZRectangle<float>, VZRectangle<float>, VZShader::Parameters const&) { }
-    void strokeWithShader(size_t, std::shared_ptr<VZPath const> const&, float, VZShader::Parameters const&) { }
+    void fillWithShader(std::shared_ptr<VZShader::Source const> const&, VZRectangle<float>, VZRectangle<float>, VZShader::Parameters const&) { }
+    void strokeWithShader(std::shared_ptr<VZShader::Source const> const&, std::shared_ptr<VZPath const> const&, float, VZShader::Parameters const&) { }
 
     void drawTexture(VZTexture::Ptr const& texture, VZTransform const& transform, VZColour const colour, VZImageQuality const quality)
     {

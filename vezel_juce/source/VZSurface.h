@@ -104,5 +104,6 @@ private:
 
     std::shared_ptr<VZGraphics const> recording;
     std::weak_ptr<VZRenderer> recordedRenderer;
+    int recordedBrokenShaders = 0;
     float recordedScale = 0.0f; // 0 if it needs to be drawn again, also if it got repainted while drawing
 };

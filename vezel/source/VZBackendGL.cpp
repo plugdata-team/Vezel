@@ -28,6 +28,7 @@ using namespace juce::gl;
 
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -113,18 +114,10 @@ public:
         glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxBlockSize);
         callsPerBlock = std::min(maxBlockSize, 65536) / static_cast<int>(sizeof(Uniforms)) & ~15;
 
-        bool const compiled = compileShaders(false, [&](std::string const& source) {
-            shaderSource = source;
-            glDeleteProgram(builtInShaders[PathShader].program);
-            startShader(PathShader);
-            return finishShader(PathShader);
-        });
-        if (!compiled)
-            return;
-
+        startShader(PathShader);
         startShader(OpaqueShader);
         blitProgram = startProgram(blitShaderSource, {});
-        if (auto const error = finishShader(OpaqueShader) + getError(blitProgram); !error.empty()) {
+        if (auto const error = finishShader(PathShader) + finishShader(OpaqueShader) + getError(blitProgram); !error.empty()) {
             writeToLog("Vezel: failed to compile OpenGL shaders: " + error);
             return;
         }
@@ -157,6 +150,8 @@ public:
     ~GLBackend() override
     {
         for (auto const& shader : builtInShaders)
+            glDeleteProgram(shader.program);
+        for (auto const& [source, shader] : customShaders)
             glDeleteProgram(shader.program);
         for (auto const program : newPrograms)
             glDeleteProgram(program);
@@ -420,14 +415,22 @@ private:
     void startShader(ShaderType const type)
     {
         static constexpr char const* options[] = { "#define PATHS\n", "#define OPAQUE_AREAS\n", "", "#define SINGLE_CALL\n", "#define SOLID_COLOUR\n", "#define SIMPLE\n", "#define SIMPLE\n#define PATHS\n", "#define SIMPLE\n#define SINGLE_CALL\n", "#define EFFECTS\n" };
-        newPrograms[type] = startProgram(shaderSource.c_str(), "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + (pointTarget != GL_TEXTURE_2D ? "#define POINT_BUFFER\n" : "") + getDriverOptions() + options[type]);
+        newPrograms[type] = startProgram(getShaderSource(), getOptions() + options[type]);
+    }
+
+    std::string getOptions() const
+    {
+        return "#define CALLS_PER_BLOCK " + std::to_string(callsPerBlock) + "\n#define POINTS_PER_ROW " + std::to_string(pointsPerRow) + "\n" + (pointTarget != GL_TEXTURE_2D ? "#define POINT_BUFFER\n" : "") + getDriverOptions();
+    }
+
+    std::string finishShader(ShaderType const type)
+    {
+        return finishShader(builtInShaders[type], std::exchange(newPrograms[type], 0));
     }
 
     // Waits for the driver if it isn't ready, and returns what's wrong with the shader
-    std::string finishShader(ShaderType const type)
+    static std::string finishShader(Shader& shader, GLuint const program)
     {
-        auto const program = std::exchange(newPrograms[type], 0);
-        auto& shader = builtInShaders[type] = {};
         if (auto const error = getError(program); !error.empty()) {
             glDeleteProgram(program);
             shader.hasFailed = true; // so it doesn't try again in every frame
@@ -464,11 +467,11 @@ private:
         return "";
     }
 
-    static GLuint startProgram(char const* source, std::string const& defines)
+    static GLuint startProgram(std::string const& source, std::string const& defines)
     {
         auto const program = glCreateProgram();
         for (auto const type : { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER }) {
-            char const* sources[] = { glslVersion, defines.c_str(), type == GL_VERTEX_SHADER ? "#define VERTEX_SHADER\n" : "#define FRAGMENT_SHADER\n", source };
+            char const* sources[] = { glslVersion, defines.c_str(), type == GL_VERTEX_SHADER ? "#define VERTEX_SHADER\n" : "#define FRAGMENT_SHADER\n", source.c_str() };
             auto const shader = glCreateShader(type);
             glShaderSource(shader, static_cast<GLsizei>(std::size(sources)), sources, nullptr);
             glCompileShader(shader);
@@ -701,9 +704,14 @@ private:
     {
         auto const width = static_cast<float>(bounds.getWidth()), height = static_cast<float>(bounds.getHeight());
         glViewport(0, 0, bounds.getWidth(), bounds.getHeight());
-        for (auto const& shader : builtInShaders)
+        auto const prepare = [&](Shader const& shader) {
             if (shader.program)
                 useShader(shader, width * getPixelWidth(), height * getPixelHeight(), 1.0f / width, 1.0f / height);
+        };
+        for (auto const& shader : builtInShaders)
+            prepare(shader);
+        for (auto const& [source, shader] : customShaders)
+            prepare(shader);
 
         if (pass.usesDepth)
             startDepthTest(bounds.getWidth(), bounds.getHeight());
@@ -821,8 +829,8 @@ private:
         return batch.isSimple ? SimpleShader : NormalShader;
     }
 
-    // The shader for paths can draw everything except effects, so that's the only one a window has to wait for. Every one of them can take
-    // half a second, so the driver makes the others in the background if it can, one at a time
+    // The shader for paths can draw everything except effects and custom shaders, so that's the only built-in one a window has to wait for.
+    // Every one of them can take half a second, so the driver makes the others in the background if it can, one at a time
     void updateShaders()
     {
         for (int type = 0; type < NumShaders; type++) {
@@ -836,6 +844,11 @@ private:
         bool hasStarted = std::ranges::any_of(newPrograms, [](GLuint const program) { return program != 0; });
         for (auto const& pass : passes) {
             for (auto const& batch : pass.batches) {
+                if (batch.shader) {
+                    if (!customShaders.contains(batch.shader))
+                        addCustomShader(batch.shader);
+                    continue;
+                }
                 auto const type = getBestShader(batch);
                 auto const canWait = canCompileInBackground && type != EffectShader;
                 if (!needsShader(type) || (canWait && std::exchange(hasStarted, true)))
@@ -845,6 +858,25 @@ private:
                     addShader(type);
             }
         }
+    }
+
+    void addCustomShader(std::shared_ptr<VZShader::Source const> const& source)
+    {
+        std::erase_if(customShaders, [](auto const& item) {
+            auto const isUnused = item.first.expired();
+            if (isUnused)
+                glDeleteProgram(item.second.program);
+            return isUnused;
+        });
+        auto const* const firstLine = VEZEL_GLES ? "#line 1\n" : "#line 0\n"; // old versions of GLSL count from the next line
+        auto const program = startProgram(getShaderSource(source->name, firstLine + source->openGL.text + "\n"), getOptions());
+        if (auto const error = finishShader(customShaders[source], program); !error.empty())
+            addBrokenShader(*source, error);
+    }
+
+    VZShader::Source::Code const* getCode(VZShader::Source const& shader) const override
+    {
+        return &shader.openGL;
     }
 
     bool needsShader(ShaderType const type) const
@@ -860,6 +892,8 @@ private:
 
     Shader const& getShader(Batch const& batch) const
     {
+        if (batch.shader)
+            return customShaders.find(batch.shader)->second;
         auto const& best = builtInShaders[getBestShader(batch)];
         return best.program || batch.effect >= 0 ? best : builtInShaders[PathShader];
     }
@@ -867,6 +901,9 @@ private:
     void draw(Batch const& batch) override
     {
         auto const& shader = getShader(batch);
+        if (!shader.program)
+            return;
+
         if (auto const& colour = batch.solidColour) {
             glUniform4fv(shader.colour, 1, getPremultiplied(*colour).data());
         } else if (batch.effect >= 0) {
@@ -897,8 +934,8 @@ private:
 
     std::array<Shader, NumShaders> builtInShaders; // the simple ones can only draw colours, layers and tiles
     std::array<GLuint, NumShaders> newPrograms {}; // that the driver is still compiling
+    std::map<std::weak_ptr<VZShader::Source const>, Shader, std::owner_less<>> customShaders;
     bool canCompileInBackground = false;
-    std::string shaderSource;
     Buffer uniformBuffer;
     GLuint vertexArray = 0, indexBuffer = 0;
     GLenum pointTarget = GL_TEXTURE_2D; // or GL_TEXTURE_BUFFER, then the texture reads from pointBuffer

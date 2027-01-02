@@ -16,15 +16,17 @@
 // EFFECTS       for the passes of VZEffects
 // POINT_BUFFER  if the points are in a buffer instead of a normal texture
 // VECTOR_CALLS  if the driver can't read single numbers from an array of structs
-// Metal compiles all of it at once, and has a function for each of the options
-// CUSTOM_FUNCTIONS and CUSTOM_CASES are where VZBackend::compileShaders() puts the source of every VZShader, and EFFECT_FUNCTIONS
-// is for the one in VZEffects.cpp
+// CUSTOM_SHADER is the function of a VZShader, which then draws everything
+// Metal compiles all of it at once, and has a function for each of the other options
+// CUSTOM_FUNCTIONS is where getShaderSource() puts the source of a VZShader, and EFFECT_FUNCTIONS is for the one in VZEffects.cpp
 static constexpr auto shaderSource = R"(
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef CUSTOM_SHADER // that only needs its own fragment shader
 #define VERTEX_SHADER
+#endif
 #define FRAGMENT_SHADER
 #define dFdx dfdx
 #define dFdy dfdy
@@ -75,7 +77,6 @@ precision highp int;
 #define PIXEL_IMAGE 12
 #define LAYER 13
 #define SHADOW 14
-#define CUSTOM 15 // and everything after it
 
 // Mirrors VZTransform, with padding
 struct Transform {
@@ -190,15 +191,17 @@ vec4 getPoint(int index)
 #define OVERLAPS 8
 #define ROTATED 16
 
-#if defined(VERTEX_SHADER) && !defined(OPAQUE_AREAS)
-#    ifdef __METAL_VERSION__
+#ifdef __METAL_VERSION__
 struct VertexOutput {
     vec4 gl_Position [[position]];
     vec4 texCoords [[center_no_perspective]], localPos [[center_no_perspective]];
     ivec2 cell [[flat]];
     int callIndex [[flat]];
 };
+#endif
 
+#if defined(VERTEX_SHADER) && !defined(OPAQUE_AREAS)
+#    ifdef __METAL_VERSION__
 #        define OUT(name) result.name
 #        define FINISH return result
 #    else
@@ -450,6 +453,7 @@ void main()
 #endif // VERTEX_SHADER
 )" // MSVC can't have more than 16380 characters in one string
 R"(
+#ifndef CUSTOM_SHADER
 // Fills with one colour, that already has its alpha in it
 #ifdef __METAL_VERSION__
 fragment vec4 solidFragmentShader(constant vec4& solidColour [[buffer(3)]])
@@ -562,6 +566,7 @@ void main()
 }
 #    endif
 #endif
+#endif // CUSTOM_SHADER
 
 #if defined(FRAGMENT_SHADER) && !defined(SOLID_COLOUR) && !defined(OPAQUE_AREAS) && !defined(EFFECTS)
 #    ifdef __METAL_VERSION__
@@ -900,7 +905,6 @@ vec4 getPaintColour()
         return sampleImage(paintPos / extent) * innerColour.a * strokeMask();
     case ALPHA_IMAGE:
         return innerColour * texture(tex, paintPos / extent).r * strokeMask();
-CUSTOM_CASES
     }
     return vec4(0.0f);
 }
@@ -1071,6 +1075,9 @@ float getScissorCoverage()
 
 vec4 shade(bool hasPaths)
 {
+#    ifdef CUSTOM_SHADER
+    return CUSTOM_SHADER() * getScissorCoverage();
+#    else
     pathCoverage = hasPaths && cellFlags != 0 ? getPathCoverage() : 1.0f;
     vec4 colour;
     if (isSimple)
@@ -1078,6 +1085,7 @@ vec4 shade(bool hasPaths)
     else
         colour = hasPaths && (uniforms.type & 0xFF) == COLOUR ? getColour(0) * strokeMask() : getPaintColour(); // most paths don't need the rest
     return colour * getScissorCoverage();
+#    endif
 }
 
 #    ifdef __METAL_VERSION__
@@ -1089,6 +1097,7 @@ fragment vec4 fragmentShader(VertexOutput in [[stage_in]], constant vec4& view [
     return FragmentShader { calls[in.callIndex], { image, settings }, view, points, in.gl_Position, in.texCoords, in.localPos, in.cell, 1.0f }.shade(false);
 }
 
+#        ifndef CUSTOM_SHADER
 fragment vec4 pathFragmentShader(VertexOutput in [[stage_in]], constant vec4& view [[buffer(0)]], constant Uniforms* calls [[buffer(1)]], device const vec4* points [[buffer(2)]],
     texture2d<float> image [[texture(0)]], sampler settings [[sampler(0)]])
 {
@@ -1100,6 +1109,7 @@ fragment vec4 singleFragmentShader(VertexOutput in [[stage_in]], constant vec4& 
 {
     return FragmentShader { call, { image, settings }, view, points, in.gl_Position, in.texCoords, in.localPos, in.cell, 1.0f }.shade(false);
 }
+#        endif
 #    else
 void main()
 {
@@ -1122,3 +1132,12 @@ void main()
 #    endif
 #endif // FRAGMENT_SHADER
 )";
+
+// For all built-in shaders, or for a custom one
+static std::string getShaderSource(std::string const& customName = {}, std::string const& customSource = {})
+{
+    auto source = "#define ACCURATE_EDGES " + std::to_string(VEZEL_ACCURATE_EDGES) + "\n" + (customName.empty() ? "" : "#define CUSTOM_SHADER " + customName + "\n") + shaderSource;
+    for (auto const& [name, code] : { std::pair<std::string, std::string_view>("CUSTOM_FUNCTIONS\n", customSource), { "EFFECT_FUNCTIONS\n", effectShaderSource } })
+        source.replace(source.find(name), name.size(), code);
+    return source;
+}

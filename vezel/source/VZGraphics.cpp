@@ -34,7 +34,7 @@ public:
     }
 
     // Whether a custom shader works, otherwise it needs its fallback
-    bool supports(int const shader) const
+    bool supports(VZShader::Source const& shader) const
     {
         return renderer && renderer->getBackend().supportsShader(shader);
     }
@@ -262,8 +262,8 @@ void VZGraphics::drawShadow(VZPath const& path, std::span<ShadowLayer const> con
 
 void VZGraphics::fillWithShader(VZShader const& shader, VZRectangle<float> const area, VZShader::Parameters const& parameters, VZRectangle<float> const hole)
 {
-    if (context.supports(shader.index))
-        addDraw(area, DrawCall::FillWithShader, static_cast<size_t>(shader.index), area, hole, parameters);
+    if (context.supports(*shader.source))
+        addDraw(area, DrawCall::FillWithShader, shader.source, area, hole, parameters);
     else
         drawFallback(shader, { .area = area }, parameters);
 }
@@ -271,8 +271,8 @@ void VZGraphics::fillWithShader(VZShader const& shader, VZRectangle<float> const
 void VZGraphics::strokeWithShader(VZShader const& shader, std::shared_ptr<VZPath const> path, float const thickness, VZShader::Parameters const& parameters)
 {
     auto const area = path->getBounds().expanded(thickness * 0.5f);
-    if (context.supports(shader.index))
-        addDraw(area.expanded(thickness * 1.5f), DrawCall::StrokeWithShader, static_cast<size_t>(shader.index), std::move(path), thickness, parameters); // sharp corners stick out
+    if (context.supports(*shader.source))
+        addDraw(area.expanded(thickness * 1.5f), DrawCall::StrokeWithShader, shader.source, std::move(path), thickness, parameters); // sharp corners stick out
     else
         drawFallback(shader, { .area = area, .path = std::move(path), .thickness = thickness }, parameters);
 }

@@ -46,8 +46,8 @@ namespace DemoShaders {
 using Shape = VZShader::Shape;
 using Parameters = VZShader::Parameters;
 
-// Northern lights. Colour 0 is the sky and the others are the light, value 0 is the time
-inline constexpr auto auroraSource = R"(
+// Both the northern lights and the planet use these
+inline constexpr auto cloudsSource = R"(
 // Goes smoothly from one random number to the next, between 0 and 1
 float getNoise(vec2 pos)
 {
@@ -67,7 +67,10 @@ float getClouds(vec2 pos)
     }
     return result;
 }
+)";
 
+// Northern lights. Colour 0 is the sky and the others are the light, value 0 is the time
+inline VZString const auroraSource = VZString(cloudsSource) + R"(
 vec4 aurora()
 {
     vec2 pos = getPosition() / getExtent().y;
@@ -86,8 +89,8 @@ inline VZShader const aurora("aurora", auroraSource, auroraSource, [](VZGraphics
     g.fillRect(shape.area);
 });
 
-// A planet with a ring. Colours 0 to 2 are its clouds and colour 3 is the ring, value 0 is the time. Uses getClouds() of the aurora
-inline constexpr auto planetSource = R"(
+// A planet with a ring. Colours 0 to 2 are its clouds and colour 3 is the ring, value 0 is the time
+inline VZString const planetSource = VZString(cloudsSource) + R"(
 vec4 planet()
 {
     vec2 pos = getPosition() / getExtent().y * 2.1f; // so the radius is 1

@@ -523,6 +523,11 @@ public:
         return image;
     }
 
+    bool usesGPU() const
+    {
+        return !renderer->getBackend().wantsEdges();
+    }
+
     struct Difference {
         int numMissing = 0; // pixels that JUCE fills completely
         int numExtra = 0; // pixels that JUCE leaves empty, or that get drawn twice
@@ -763,6 +768,51 @@ void testCrossingEdges(PixelTest& test)
     }
 }
 
+// The shaders are green and their fallbacks are red. They're made while the window already exists, and can have the same names
+void testCustomShaders(PixelTest& test)
+{
+    auto const makeShader = [](String const& result) {
+        auto const source = "float getGreen() { return " + result + "; }\nvec4 test() { return vec4(0.0, getGreen(), 0.0, 1.0); }";
+        return std::make_unique<VZShader>("test", source, source, [](VZGraphics& g, VZShader::Shape const& shape, VZShader::Parameters const&) {
+            g.setColour(Colours::red);
+            g.fillRect(shape.area);
+        });
+    };
+    Path line;
+    line.startNewSubPath(210.0f, 300.0f);
+    line.lineTo(390.0f, 300.0f);
+    auto const path = std::make_shared<Path const>(line);
+    auto const draw = [&](VZGraphics& g, VZShader const& first, VZShader const& second) {
+        g.fillWithShader(first, { 0.0f, 0.0f, 200.0f, 200.0f }, {});
+        g.fillRect(Rectangle<int>(50, 50, 100, 100));
+        for (int i = 0; i < 20; i++)
+            g.fillWithShader(i % 2 == 0 ? first : second, { 200.0f + static_cast<float>(i) * 10.0f, 0.0f, 10.0f, 10.0f }, {});
+        g.fillWithShader(second, { 0.0f, 200.0f, 200.0f, 200.0f }, {}, { 50.0f, 250.0f, 100.0f, 100.0f });
+        g.strokeWithShader(second, path, 50.0f, {});
+    };
+    auto const isSame = [&](Image const& image, int const x, int const y, Colour const expected) {
+        auto const colour = image.getPixelAt(x, y);
+        return std::abs(colour.getRed() - expected.getRed()) < 3 && std::abs(colour.getGreen() - expected.getGreen()) < 3 && std::abs(colour.getBlue() - expected.getBlue()) < 3;
+    };
+    auto const green = test.usesGPU() ? Colour(0, 255, 0) : Colours::red, darkGreen = test.usesGPU() ? Colour(0, 128, 0) : Colours::red;
+    for (int i = 0; i < 3; i++) {
+        auto const first = makeShader("1.0"), second = makeShader("0.5");
+        auto const image = test.drawWithGPU([&](auto& g) { draw(g, *first, *second); });
+        expect(isSame(image, 20, 20, green) && isSame(image, 100, 100, Colours::white) && isSame(image, 205, 5, green) && isSame(image, 215, 5, darkGreen) && isSame(image, 20, 220, darkGreen) && isSame(image, 300, 300, darkGreen), "A custom shader has the wrong colour");
+        expect(!test.usesGPU() || isSame(image, 100, 300, Colours::black), "A custom shader draws in its hole");
+    }
+
+    // The first frame finds out that it doesn't work, and after that a cached recording also needs the fallback
+    auto const working = makeShader("1.0"), broken = makeShader("missing");
+    Component component;
+    VZComponentPainter painter(component, VZComponentPainter::CacheUntilRepaint, [&](VZGraphics& g) { draw(g, *working, *broken); });
+    auto const drawCached = [&](auto& g) { painter.draw(g); };
+    auto const image = test.drawWithGPU(drawCached);
+    expect(isSame(image, 20, 20, green) && isSame(image, 20, 220, test.usesGPU() ? Colours::black : Colours::red), "A broken shader also breaks others");
+    auto const next = test.drawWithGPU(drawCached);
+    expect(isSame(next, 20, 20, green) && isSame(next, 20, 220, Colours::red), "A broken shader doesn't use its fallback");
+}
+
 void testPixels()
 {
     std::vector<std::pair<char const*, std::function<OffscreenBackend()>>> const backends {
@@ -791,6 +841,7 @@ void testPixels()
         testUnevenStrokes(test);
         testCrossingEdges(test);
         testPartialRecordings(test);
+        testCustomShaders(test);
 #if JUCE_MAJOR_VERSION >= 9
         testStartCircles(test);
 #endif
