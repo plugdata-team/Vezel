@@ -296,9 +296,10 @@ public:
     }
 
 private:
+    static int toInt(double const value) { return static_cast<int>(std::clamp(value, -1.0e9, 1.0e9)); } // so the width fits in an int too
     static int round(T const value) { return static_cast<int>(std::lrint(value)); }
-    static int floor(T const value) { return static_cast<int>(std::floor(value)); }
-    static int ceil(T const value) { return static_cast<int>(std::ceil(value)); }
+    static int floor(T const value) { return toInt(std::floor(value)); }
+    static int ceil(T const value) { return toInt(std::ceil(value)); }
 
     T x {}, y {}, w {}, h {};
 };

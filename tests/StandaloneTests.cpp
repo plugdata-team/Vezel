@@ -121,7 +121,39 @@ void testTextLayout()
         })).numVertices;
     };
     expect(draw(false) > 0 && draw(true) > draw(false), "Text isn't drawn or underlined");
+
+    for (auto const left : { 0.0f, -1.0e10f }) {
+        auto const numVertices = getBackend(drawFrame([&](VZGraphics& g) {
+            g.setFont(font);
+            g.drawText("abc", { left, 10.0f, 1.0e10f - left, 20.0f }, left < 0.0f ? VZJustification::centred : VZJustification::centredLeft);
+        })).numVertices;
+        expect(numVertices > 0, "Text in an area without a limit isn't visible");
+    }
 }
+
+void testGradientWithOneColour()
+{
+    VZGradient gradient;
+    gradient.addColour(0.0, red);
+    std::array<VZColour::Premultiplied, 256> table;
+    gradient.createLookupTable(table.data(), 256);
+    expect(std::ranges::all_of(table, [](auto const& c) { return c.red == 255 && c.green == 0 && c.blue == 0 && c.alpha == 255; }), "A gradient with one colour has others too");
+}
+
+#if VEZEL_METAL
+void testLayerLifetime()
+{
+    withAutoreleasePool([] {
+        auto* const layer = [CAMetalLayer new];
+        if (auto context = VZContext::createMetal(layer)) {
+            auto const count = [layer retainCount];
+            context = nullptr;
+            expect([layer retainCount] < count, "A Metal context doesn't keep its layer");
+        }
+        [layer release];
+    });
+}
+#endif
 
 void testSoftwareContext()
 {
@@ -330,6 +362,7 @@ int main()
     runSharedTests();
     testImageUploads();
     testTextLayout();
+    testGradientWithOneColour();
     testSoftwareContext();
     testSoftwareThreads();
 #if VEZEL_FREETYPE
@@ -338,6 +371,7 @@ int main()
     testSVGImages(createSoftwareBackend());
 #if VEZEL_METAL
     testSVGImages(createMetalBackend());
+    testLayerLifetime();
 #endif
     testSVGFiles();
     return failures == 0 ? 0 : 1;

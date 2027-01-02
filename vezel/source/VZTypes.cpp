@@ -83,7 +83,7 @@ void VZGradient::createLookupTable(VZColour::Premultiplied* const table, int con
         while (next + 1 < stops.size() && stops[next].first < position)
             next++;
         auto const& [start, colour1] = stops[next - 1];
-        auto const& [end, colour2] = stops[next];
+        auto const& [end, colour2] = stops[std::min(next, stops.size() - 1)];
         auto const proportion = end > start ? std::clamp((position - start) / (end - start), 0.0, 1.0) : 1.0;
         auto const a = colour1.getPixelARGB(), b = colour2.getPixelARGB();
         auto const mix = [&](uint8_t const from, uint8_t const to) { return static_cast<uint8_t>(from + (to - from) * proportion + 0.5); };

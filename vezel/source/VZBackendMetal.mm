@@ -50,7 +50,7 @@ private:
 class MetalBackend final : public VZBackend {
 public:
     explicit MetalBackend(CAMetalLayer* metalLayer)
-        : layer(metalLayer)
+        : layer([metalLayer retain])
         , device([metalLayer.device retain])
         , commandQueue([device newCommandQueue])
         , maxPresents(std::clamp(static_cast<int>(layer.maximumDrawableCount), 2, 3))
@@ -96,6 +96,7 @@ public:
     {
         waitUntilIdle();
         layer.device = nil;
+        [layer release];
     }
 
     // Until the GPU is done with every frame
