@@ -793,14 +793,18 @@ Image VZSVGPainter::loadImage(std::string const& data) const
 }
 
 // Draws the tile to an image with the size that it has on the screen
-void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform const& transform, float const opacity, DrawFunction const& drawTile, DrawFunction const& draw)
+void VZSVGPainter::fillWithPattern(VZGraphics& g, VZImage& image, Rect const& area, Transform const& transform, float const opacity, DrawFunction const& drawTile, DrawFunction const& draw)
 {
     auto const t = transform.followedBy(g.state().transform).scaled(g.getPhysicalPixelScaleFactor());
     auto const getSize = [](float const size) { return jlimit(1, 2048, roundToInt(size)); };
-    auto const width = getSize(area.getWidth() * std::hypot(t.mat00, t.mat10)), height = getSize(area.getHeight() * std::hypot(t.mat01, t.mat11));
-    Image image(Image::ARGB, width, height, true, SoftwareImageType());
+    auto width = getSize(area.getWidth() * std::hypot(t.mat00, t.mat10)), height = getSize(area.getHeight() * std::hypot(t.mat01, t.mat11));
+    auto const isNew = image.getWidth() != width || image.getHeight() != height;
+    if (isNew && patternPixels > 100'000'000)
+        width = height = 1; // otherwise a small file can use all memory
     auto const toImage = Transform::scale(static_cast<float>(width) / area.getWidth(), static_cast<float>(height) / area.getHeight());
-    {
+    if (isNew) {
+        image = Image(Image::ARGB, width, height, true, SoftwareImageType());
+        patternPixels += width * height;
         Graphics graphics(image);
         VZGraphics::draw(graphics, [&](VZGraphics& target) {
             target.addTransform(toImage);

@@ -658,7 +658,8 @@ private:
 
     bool matches(Element const& e, std::span<Selector const> const selectors) const
     {
-        if (!std::ranges::all_of(selectors.back().conditions, [&](auto const& condition) { return condition(e); }))
+        constexpr int maxMatches = 50'000'000; // a selector with many parts can have an endless number of combinations
+        if (++numMatches > maxMatches || !std::ranges::all_of(selectors.back().conditions, [&](auto const& condition) { return condition(e); }))
             return false;
 
         auto const others = selectors.first(selectors.size() - 1);
@@ -686,7 +687,7 @@ private:
         if (!contains(value, "var(") && !contains(value, "light-dark("))
             return value;
         std::string text(value);
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 20 && text.size() <= variableSpace; i++) {
             auto const variable = text.rfind("var(");
             auto const start = variable != text.npos ? variable : text.rfind("light-dark(");
             if (start == text.npos) break;
@@ -703,6 +704,9 @@ private:
             }
             text.replace(start, end + 1 - start, std::string(trim(result)));
         }
+        auto const size = text.size() + sizeof(text);
+        if (size > variableSpace) return {};
+        variableSpace -= size;
         return keep(std::move(text));
     }
 
@@ -1865,11 +1869,12 @@ private:
     void drawItems(VZGraphics& g, std::span<Item const> const items)
     {
         // The last blended element goes over everything before it.
-        auto end = items.size();
+        auto end = numEffects < maxEffects ? items.size() : 0;
         while (end > 0 && getBlendMode(items[end - 1].style.blendMode) == VZEffects::BlendMode::normal)
             end--;
 
         if (end > 0) {
+            ScopedValue const scopedEffects(numEffects, numEffects + 1);
             auto const& item = items[end - 1];
             g.drawBlended(
                 [&](VZGraphics& target) { drawElement(target, item.element, item.style, nullptr, item.transform); },
@@ -2294,14 +2299,19 @@ private:
         else if (attribute("patternContentUnits") == "objectBoundingBox")
             content = Transform::scale(bounds.getWidth(), bounds.getHeight());
 
-        fillWithPattern(g, area, getTransform(attribute("patternTransform")), opacity, [&](VZGraphics& target) {
+        // Shapes often share a pattern
+        std::tuple const key(&owner, content, area.withZeroOrigin(), viewport, contextFill, contextStroke);
+        auto image = key == patternKey ? patternImage : VZImage();
+        fillWithPattern(g, image, area, getTransform(attribute("patternTransform")), opacity, [&](VZGraphics& target) {
             target.addTransform(content);
             drawChildren(target, owner, style);
         }, draw);
+        patternKey = key;
+        patternImage = std::move(image);
     }
 
-    // The tile starts at the origin, and repeats with the size of the area
-    static void fillWithPattern(VZGraphics& g, Rect const& area, Transform const& transform, float opacity, DrawFunction const& drawTile, DrawFunction const& draw);
+    // The tile starts at the origin, and repeats with the size of the area. The image can have its pixels already
+    void fillWithPattern(VZGraphics& g, VZImage& image, Rect const& area, Transform const& transform, float opacity, DrawFunction const& drawTile, DrawFunction const& draw);
 
     // The outline of everything that an element draws, in the coordinates of its parent
     VZPath getOutline(Element const& e, Style const& style)
@@ -2401,6 +2411,10 @@ private:
     // use one recording and one graph, in sRGB.
     void drawFiltered(VZGraphics& g, DrawFunction const& draw, Style const& style, BoundsFunction const& bounds)
     {
+        auto const count = numEffects + static_cast<int>(std::ranges::count(style.filter, '('));
+        if (count > maxEffects) return draw(g);
+        ScopedValue const scopedEffects(numEffects, count);
+
         VZEffectDrawing list(g, draw);
         bool previousWasURL = false;
         bool plainCSS = true;
@@ -3012,24 +3026,30 @@ private:
     void drawHTML(VZGraphics& g, Element const& e, Style const& parentStyle);
 
     static constexpr int maxDepth = 100, maxElements = 200000;
+    static constexpr int maxEffects = 64; // inside of each other, because a render thread can have a stack of only 512 KB
 
     VZGraphics::SVGOptions const options;
     VZFont const defaultFont; // without JUCE, text uses this if the image doesn't have its font
     bool const hasBlendModes;
 
     std::deque<std::string> strings; // that aren't literally in the document
+    size_t variableSpace = 50'000'000; // what CSS variables can still add to them
     Element root;
     std::unordered_map<View, Element*> ids;
     std::vector<Rule> rules; // the most important ones are last
+    mutable int64_t numMatches = 0;
     using Timeline = std::unordered_map<View, std::vector<Keyframe>>;
     std::unordered_map<View, Timeline> keyframes;
     std::vector<Element*> animations;
     std::vector<EmbeddedFont> fonts;
+    std::tuple<Element const*, Transform, Rect, Point, View, View> patternKey {}; // what the last pattern looks like
+    VZImage patternImage;
+    int patternPixels = 0; // in all tiles together
     bool hasSize = false;
 
     Point viewport; // the size of the svg element that we're in, for percentages
     View contextFill = "none", contextStroke = "none"; // from the path that has the marker that we're in
-    int depth = 0, numElements = 0;
+    int depth = 0, numElements = 0, numEffects = 0;
 };
 
 void VZGraphics::drawSVG(VZString const& svg, SVGOptions const& options)

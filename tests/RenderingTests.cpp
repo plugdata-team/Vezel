@@ -93,6 +93,18 @@ void testReusedTextures()
     expect(Colour(backend.firstPixels[recorded]) == Colours::red, "A recording shows the pixels of another image");
 }
 
+void testSharedPatterns()
+{
+    // Large tiles, because smaller ones are already shared
+    auto const getNumImages = [](std::string const& shapes) {
+        return getBackend(drawFrame([&](VZGraphics& g) {
+            g.drawSVG("<svg width='400' height='400'><pattern id='a' patternUnits='userSpaceOnUse' width='300' height='300'><rect width='300' height='300'/></pattern>" + shapes + "</svg>");
+        })).created;
+    };
+    std::string const shape = "<rect width='50' height='50' fill='url(#a)'/>";
+    expect(getNumImages(shape + shape) == getNumImages(shape), "Shapes with the same pattern don't share its pixels");
+}
+
 void testRecordingReuse()
 {
     VZGraphicsContext context(nullptr);
@@ -982,6 +994,7 @@ int runMain(ArgumentList const&)
     testHiddenDraws();
     testImageUploads();
     testReusedTextures();
+    testSharedPatterns();
     testImageClips();
     testParallelText();
     testTextAcrossTiles();

@@ -691,6 +691,32 @@ void testSVG(DrawImage const& drawImage)
     }
     auto const deep = draw(start + "<rect width='50' height='50'/>" + end + "<rect width='10' height='10' fill='lime'/>");
     expect(deep(10, 10) == lime && deep(50, 50).isTransparent(), "An SVG loses its place after skipping deeply nested elements");
+
+    // Small files that would take all memory, or never finish
+    std::string const shape = "<rect width='50' height='50' fill='lime'";
+    std::string blends, filters, shapes;
+    for (int i = 0; i < 10000; i++) {
+        blends += shape + " style='mix-blend-mode: multiply'/>";
+        filters += "url(#a) ";
+    }
+    expect(draw(blends)(50, 50) == lime, "An SVG with a lot of blend modes looks different");
+    expect(draw("<filter id='a'><feOffset/></filter>" + shape + " filter='" + filters + "'/>")(50, 50) == lime, "An SVG with a lot of filters looks different");
+
+    auto const groups = start.substr(0, 3 * 60) + shape + "/>" + end.substr(0, 4 * 60);
+    for (auto const* selector : { "x g g g g g g g g g g g g g g g", ":is(:is(:is(:is(:is(:is(:is(:is(x g) g) g) g) g) g) g) g) g" })
+        expect(draw(std::string("<style>") + selector + " { fill: red }</style>" + groups)(50, 50) == lime, "An SVG with a long selector has the wrong colour");
+
+    for (int i = 0; i < 6000; i++)
+        shapes += "<rect width='10' height='10' fill='var(--a)'/>";
+    auto const variables = draw("<g style='--a: url(#" + std::string(10000, 'x') + ") lime'>" + shapes + "<rect x='40' width='10' height='10' fill='var(--a)'/></g>");
+    expect(variables(10, 10) == lime && variables(90, 10).isTransparent(), "CSS variables in an SVG have no limit");
+
+    auto const distant = draw("<pattern id='a' patternUnits='userSpaceOnUse' x='-10000000' width='0.5' height='0.5'><rect width='1' height='1'/></pattern><rect width='10' height='10' fill='url(#a)'/><rect x='40' width='10' height='10' fill='lime'/>");
+    expect(distant(90, 10) == lime, "An SVG shape after a pattern that is far away is missing");
+    auto const tiles = drawImage(400, 400, [](VZGraphics& g) {
+        g.drawSVG("<svg width='400' height='400'><pattern id='a' patternUnits='userSpaceOnUse' width='2' height='2'><rect width='2' height='2' fill='lime'/></pattern><rect width='400' height='400' fill='url(#a)'/></svg>");
+    });
+    expect(tiles(200, 200) == lime, "An SVG pattern with a lot of tiles is missing");
 }
 
 // Without JUCE, SVG images use this font

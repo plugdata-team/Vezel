@@ -203,7 +203,7 @@ VZImage VZSVGPainter::loadImage(std::string const& data) const
 }
 
 // There's nothing that can draw it to an image, so this draws the tile again and again behind a mask
-void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform const& transform, float const opacity, DrawFunction const& drawTile, DrawFunction const& draw)
+void VZSVGPainter::fillWithPattern(VZGraphics& g, VZImage&, Rect const& area, Transform const& transform, float const opacity, DrawFunction const& drawTile, DrawFunction const& draw)
 {
     auto const drawMask = [&](VZGraphics& target) {
         target.setColour(VZColours::white);
@@ -216,17 +216,18 @@ void VZSVGPainter::fillWithPattern(VZGraphics& g, Rect const& area, Transform co
     auto const visible = (shape.transformedBy(transform.inverted()) - area.getPosition());
     auto const left = std::floor(visible.getX() / area.getWidth()), right = std::ceil(visible.getRight() / area.getWidth());
     auto const top = std::floor(visible.getY() / area.getHeight()), bottom = std::ceil(visible.getBottom() / area.getHeight());
-    if ((right - left) * (bottom - top) > 20000.0f)
+    if ((right - left) * (bottom - top) > 200000.0f)
         return;
 
     auto const tile = g.record(drawTile, transform.followedBy(g.state().transform));
     g.drawMasked([&](VZGraphics& target) {
         target.addTransform(transform);
         target.beginTransparencyLayer(opacity);
-        for (auto y = top; y < bottom; y++)
-            for (auto x = left; x < right; x++) {
+        // Adding 1 to a large position can give the same number
+        for (auto row = 0.0f; row < bottom - top && left < right; row++)
+            for (auto column = 0.0f; column < right - left; column++) {
                 VZGraphics::ScopedSaveState const state(target);
-                target.addTransform(Transform::translation(area.getX() + x * area.getWidth(), area.getY() + y * area.getHeight()));
+                target.addTransform(Transform::translation(area.getX() + (left + column) * area.getWidth(), area.getY() + (top + row) * area.getHeight()));
                 target.reduceClipRegion(area.withZeroOrigin());
                 target.addDraw(area.withZeroOrigin(), VZGraphics::DrawCall::DrawRecording, tile);
             }
