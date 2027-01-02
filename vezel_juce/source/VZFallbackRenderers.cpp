@@ -670,11 +670,18 @@ public:
         return bounds;
     }
 
+    // Of the tiles that paint() shows, the next ones can have another scale
+    float getScale() const
+    {
+        return shownScale;
+    }
+
     // Everything is in physical pixels. The graphics have to stay the same until it's finished
     void draw(VZGraphics const& graphics, float const scale, Rectangle<int> const newBounds, std::vector<Rectangle<int>> const& damage)
     {
         jassert(!isBusy() && (newBounds == bounds || damage.front() == newBounds));
         bounds = newBounds;
+        newScale = scale;
 
         // With smaller tiles, too many shapes have to be drawn more than once
         auto const tileSize = static_cast<int>(std::lrint(512 * scale));
@@ -746,11 +753,13 @@ private:
         });
         std::ranges::move(newTiles, std::back_inserter(tiles));
         newTiles.clear();
+        shownScale = newScale;
         finished(renderTime);
     }
 
     std::function<void(double)> const finished;
     double renderTime = 0.0;
+    float shownScale = 1.0f, newScale = 1.0f;
     Rectangle<int> bounds;
     std::vector<Tile> tiles, newTiles; // on the screen, and the ones that are being drawn
     VZTextOutlines textOutlines;

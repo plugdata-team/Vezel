@@ -389,7 +389,7 @@ private:
         if (!isThreaded()) {
             VZGraphics::draw(g, [this](VZGraphics& vz) { vz.drawComponent(*target); });
         } else if (threadedRenderer) {
-            g.addTransform(AffineTransform::scale(1.0f / frameScale));
+            g.addTransform(AffineTransform::scale(1.0f / threadedRenderer->getScale()));
             threadedRenderer->paint(g);
         }
     }
