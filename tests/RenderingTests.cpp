@@ -61,6 +61,38 @@ void testImageUploads()
     expect(Colour(backend.firstPixels.begin()->second) == Colour(static_cast<uint8>(499), 0, 0), "The last change of an image got lost");
 }
 
+void testReusedTextures()
+{
+    auto renderer = std::make_shared<VZRenderer>(std::make_unique<TestBackend>());
+    auto& backend = static_cast<TestBackend&>(renderer->getBackend());
+    VZGraphicsContext context(renderer);
+    VZGraphics g(context);
+    auto const createImage = [] {
+        Image image(Image::ARGB, 10, 10, true, SoftwareImageType());
+        image.clear(image.getBounds(), Colours::red);
+        return image;
+    };
+
+    // The image in the recording is deleted right away, and the other one has the same pixels
+    Component component;
+    VZComponentPainter painter(component, VZComponentPainter::CacheUntilRepaint, [&](VZGraphics& target) { target.drawImageTransformed(createImage(), {}); });
+    auto image = createImage();
+    auto const drawFrame = [&] {
+        context.beginFrame(g, 1.0f);
+        painter.draw(g);
+        renderer->runTasks();
+        auto const recorded = backend.firstPixels.rbegin()->first;
+        g.drawImageTransformed(image, {});
+        renderer->runTasks();
+        return recorded;
+    };
+    auto const recorded = drawFrame();
+    image.clear(image.getBounds(), Colours::blue);
+    drawFrame();
+    expect(Colour(backend.firstPixel) == Colours::blue, "A changed image has its old pixels");
+    expect(Colour(backend.firstPixels[recorded]) == Colours::red, "A recording shows the pixels of another image");
+}
+
 void testRecordingReuse()
 {
     VZGraphicsContext context(nullptr);
@@ -949,6 +981,7 @@ int runMain(ArgumentList const&)
     testRecordingReuse();
     testHiddenDraws();
     testImageUploads();
+    testReusedTextures();
     testImageClips();
     testParallelText();
     testTextAcrossTiles();

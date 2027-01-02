@@ -58,6 +58,7 @@ struct VZGraphicsContext::ImageCache final : private ImagePixelData::Listener {
                 cached.hash = getHash(image);
                 if (auto const deleted = deletedImages.extract(cached.hash)) {
                     cached = deleted.mapped();
+                    cached.isReused = true;
                     if (!cached.texture->belongsTo(context.renderer))
                         cached.texture = nullptr;
                 }
@@ -67,7 +68,7 @@ struct VZGraphicsContext::ImageCache final : private ImagePixelData::Listener {
         bool const needsNewTexture = !cached.texture || cached.flags != flags || cached.texture->isAlphaOnly() != (alphaOnly || image.isSingleChannel());
         if (needsNewTexture || cached.isOutdated) {
             auto const source = alphaOnly && !image.isSingleChannel() ? image.convertedToFormat(Image::SingleChannel) : image;
-            auto const isUsed = cached.lastFrame == context.frame; // by an earlier command, which needs the old pixels
+            auto const isUsed = cached.lastFrame == context.frame || cached.isReused; // an earlier command, or a recording of the deleted image, needs the old pixels
             auto const shouldCopy = context.renderer ? !canUploadLater(source) : context.copyImages;
             if (needsNewTexture || context.copyImages || isUsed) {
                 if (context.renderer && cached.texture)
@@ -80,8 +81,10 @@ struct VZGraphicsContext::ImageCache final : private ImagePixelData::Listener {
                 uploads.push_back(cached.texture);
         }
 
-        if (cached.isOutdated)
+        if (cached.isOutdated) {
             cached.hash = 0;
+            cached.isReused = false;
+        }
         cached.flags = flags;
         cached.isOutdated = false;
         cached.lastFrame = context.frame;
@@ -93,6 +96,7 @@ private:
         std::shared_ptr<VZTexture> texture;
         int flags = 0;
         bool isOutdated = false;
+        bool isReused = false; // from a deleted image
         uint64_t lastFrame = 0;
         uint64_t hash = 0; // of the pixels, or 0 if we didn't look at them
     };
